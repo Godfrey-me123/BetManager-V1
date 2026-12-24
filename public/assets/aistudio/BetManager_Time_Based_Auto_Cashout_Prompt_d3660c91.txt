@@ -1,0 +1,405 @@
+BETMANAGER — IMPLEMENT TIME-BASED AUTO CASHOUT USING THE EXISTING BET HAND ONLY
+
+MAIN INSTRUCTION
+
+Inspect the existing BetManager source code carefully and implement ONLY
+the requested time-based Auto Cashout feature.
+
+Everything in the app currently works correctly. Preserve all existing
+functionality, architecture, UI, settings, betting behaviour, and logic.
+Do not perform unrelated refactoring, redesigns, cleanup, or
+replacements.
+
+The app has ONLY ONE floating hand: the existing BET HAND.
+
+The same existing BET HAND must handle both: 1. Normal BET actions. 2.
+Timed CASH OUT actions when the active bet reaches the configured time.
+
+Do not create another floating hand, another touch driver, another
+automation engine, or another independent screen-clicking controller.
+
+The cashout timer is a condition that requests a CASH OUT action through
+the existing BET HAND execution path.
+
+------------------------------------------------------------------------
+
+1. REQUIRED USER FUNCTIONALITY
+
+Add a configurable time-based Auto Cashout setting.
+
+-   Default cashout time: 6 seconds.
+-   The user must be able to change the number of seconds in Settings.
+-   Provide an enable/disable control for this feature.
+-   Save the enabled state and configured seconds persistently.
+-   The saved setting must reach the actual runtime execution logic. Do
+    not implement a settings-only control that has no effect on live
+    betting.
+-   Use the existing settings design and components. Do not redesign the
+    Settings screen.
+
+When enabled, the app should attempt to cash out an active bet after the
+configured number of seconds from the beginning of the multiplier’s
+upward movement.
+
+Exact timer start condition
+
+Do NOT start the timer: - When a bet is placed. - When the betting
+countdown begins. - When the game is waiting for the next round. - When
+a previous multiplier value is merely displayed again.
+
+Start the timer only when the app confirms that the current active round
+has entered flight and the live multiplier has started moving upward.
+
+Use the first confirmed upward multiplier movement for that active round
+as the timer start point.
+
+Example: - Configured time: 6 seconds. - Multiplier starts moving upward
+at 0.00 seconds. - The timer measures 6 seconds from that confirmed
+movement. - At 6 seconds, the app checks the current game state and
+requests a CASH OUT action through the existing BET HAND.
+
+Use a monotonic clock such as Android SystemClock.elapsedRealtime() for
+accurate elapsed-time measurement. Do not use wall-clock time.
+
+------------------------------------------------------------------------
+
+2. USE THE EXISTING BET HAND — ABSOLUTELY NO SECOND HAND
+
+This requirement is critical.
+
+The existing floating BET HAND must remain the only floating hand.
+
+Do not: - Add a Cash Out floating hand. - Add another overlay button or
+hand. - Create another touch controller. - Create another accessibility
+service. - Create another automation engine. - Introduce a separate
+click-execution pipeline. - Change the normal BET hand’s existing
+appearance or position. - Change normal betting behaviour.
+
+Instead, extend the existing BET HAND’s action handling so it can
+perform two different actions depending on the verified runtime state:
+
+-   BET: execute the existing normal betting action exactly as it does
+    now.
+-   TIMED_CASHOUT: execute a verified cashout action when the timer
+    expires and all safety conditions are satisfied.
+
+Inspect the existing action models and callbacks before modifying them.
+Reuse the current architecture and naming conventions wherever possible.
+Add only the minimum action distinction required.
+
+The timer must request the cashout action from the existing hand’s
+execution path. It must not independently click the screen.
+
+Both BET and CASH OUT actions must use the existing shared execution
+infrastructure and must never execute simultaneously.
+
+------------------------------------------------------------------------
+
+3. ACTUAL SOURCE FILES TO INSPECT AND MODIFY
+
+Use these actual files identified in the uploaded project.
+
+Primary implementation files
+
+data/engine/AutomationEngine.kt - Coordinate the timed cashout feature
+inside the existing automation lifecycle. - Track the active bet and
+active round. - Detect the first confirmed upward multiplier movement. -
+Start and manage the elapsed-time countdown. - Request the timed cashout
+action through the existing BET HAND execution path. - Prevent duplicate
+cashout requests. - Cancel or invalidate timers when the round or bet is
+no longer valid. - Do not change existing strategy evaluation, signal
+recovery, continuous recovery, stake calculation, or betting execution
+logic.
+
+service/AutoTouchDriver.kt - Reuse the existing touch and accessibility
+execution infrastructure. - Extend it only as necessary to support a
+verified cashout target through the existing action path. - Do not
+create another driver. - Do not use blind or hardcoded screen
+coordinates when a verified clickable accessibility node is available. -
+Preserve existing normal BET execution exactly.
+
+service/AccessibilityController.kt - Preserve existing normal BET button
+detection. - Add a separate, safe identification path for the actual
+CASH OUT button. - The existing code filters Cash Out buttons out of
+normal BET target detection. Do not remove this protection or allow a
+Cash Out button to become a normal BET target. - Identify and validate
+the actual visible and clickable cashout control before requesting a
+click. - Do not click unrelated buttons or controls.
+
+data/model/StrategyConfig.kt - Add the minimum configuration fields
+required for timed cashout. - Include an enabled/disabled setting. -
+Include configurable cashout seconds, defaulting to 6. - Do not
+repurpose or overwrite existing Auto Cash Out configuration fields.
+
+ui/screens/SimpleSettingsScreen.kt - Add the enable/disable control and
+seconds configuration. - Use the existing Settings UI style and
+components. - Display the default value as 6 seconds. - Validate input
+so the value is a sensible positive number. - Do not redesign the screen
+or modify unrelated settings.
+
+ui/BetManagerViewModel.kt - Connect the Settings controls to the
+existing configuration update flow. - Ensure changes are saved and
+reflected in the live runtime configuration. - Do not introduce a
+separate settings store.
+
+Supporting integration files
+
+Modify these only if required for correct integration:
+
+service/ScreenEarnerAccessibilityService.kt - Maintain the existing
+connection between the floating BET HAND, AutomationEngine, and
+accessibility execution. - Ensure the timed cashout request reaches the
+same existing hand/action pipeline. - Do not create a second hand or
+execution controller.
+
+service/ScreenMap.kt - Reuse the existing liveMultiplier, phase, and
+clickable-target information. - Extend screen-state information only if
+genuinely necessary. - Preserve existing screen recognition and phase
+detection.
+
+data/local/BetManagerRepository.kt - Persist the new configuration using
+the existing repository and configuration flow. - Preserve existing
+saved settings and stored user data.
+
+service/FloatingHandsOverlayManager.kt - Modify only if the existing BET
+HAND callback or action routing requires a minimal connection change. -
+Keep one hand. - Preserve its current appearance, behaviour,
+positioning, dragging, and visibility logic.
+
+Do not create unnecessary new files. If a new helper is genuinely
+required, first inspect whether the existing architecture already
+provides an appropriate place for that responsibility.
+
+------------------------------------------------------------------------
+
+4. ROUND AND BET IDENTIFICATION
+
+The timer must belong to the exact active bet and game round.
+
+Use the existing round identifiers, bet identifiers, and state tracking
+wherever available.
+
+Each timer must be associated with: - The active bet. - The current game
+round. - The confirmed flight-start event. - The configured cashout
+time.
+
+Never allow a timer from an old round to cash out a new round.
+
+Before executing a cashout, verify that: 1. The same betting session is
+still active. 2. The same platform and selected game are still active.
+3. The same round is still in flight. 4. The associated bet was actually
+submitted. 5. The bet has not already been settled. 6. The bet has not
+already been manually cashed out. 7. The game has not crashed or moved
+into a new round. 8. The actual CASH OUT button is currently visible,
+recognized, and clickable. 9. The cashout request has not already been
+executed or submitted for this bet.
+
+If any validation fails, cancel or reject the cashout request safely.
+
+------------------------------------------------------------------------
+
+5. SAFE CASHOUT EXECUTION
+
+When the configured elapsed time is reached:
+
+1.  Recheck the active round and bet state.
+2.  Confirm the game is still in flight.
+3.  Confirm the cashout button is present and valid.
+4.  Confirm the bet remains unsettled and has not been manually cashed
+    out.
+5.  Acquire the same shared execution lock used by the existing
+    hand/action pipeline.
+6.  Request TIMED_CASHOUT through the existing BET HAND.
+7.  Execute using the existing accessibility/touch infrastructure.
+8.  Record the action result using the existing event or logging
+    mechanism.
+
+If the existing hand is busy executing another action, do not execute a
+competing touch. Safely reject, defer only if the same round remains
+valid, or invalidate the request according to the existing execution
+architecture.
+
+Do not blindly retry a cashout after an uncertain click result. First
+inspect the current bet and game state to avoid duplicate actions.
+
+A requested cashout is not proof that the game accepted it. Only mark
+the bet as cashed out after the existing screen-state or settlement
+mechanism confirms the result.
+
+Do not create a fake win, fake settlement, or artificial multiplier
+result.
+
+------------------------------------------------------------------------
+
+6. TIMER CANCELLATION AND INVALIDATION
+
+Immediately cancel or invalidate the timer when any of these occurs:
+
+-   The game crashes.
+-   The round ends.
+-   A new round begins.
+-   The active bet is settled.
+-   The user manually cashes out.
+-   The bet is cancelled or was never successfully submitted.
+-   The user intentionally stops automation.
+-   The betting session ends.
+-   The selected game disappears.
+-   The platform is no longer the active platform.
+-   The app enters the existing game-session recovery process.
+-   The timer’s associated round or bet identifier is no longer current.
+
+Do not allow a cancelled timer to execute later.
+
+When game-session recovery returns to the game, reconcile the actual
+active round and bet state before allowing any pending cashout action.
+Do not blindly restart an old timer or cash out a different round.
+
+------------------------------------------------------------------------
+
+7. EXISTING AUTO CASH OUT SETTINGS MUST REMAIN SEPARATE
+
+The project already contains fields such as:
+
+-   isAutoCashOutEnabled
+-   gameAutoCashOutEnabled
+-   gameAutoCashOutTarget
+
+These belong to existing game Auto Cash Out functionality.
+
+Do not rename, remove, repurpose, overwrite, or silently change their
+meaning.
+
+The new time-based cashout setting must be independent.
+
+The new setting controls elapsed seconds after multiplier flight begins.
+It must not change the game’s configured multiplier target.
+
+If both existing game Auto Cash Out and the new timed cashout are
+enabled, inspect the current architecture and prevent conflicting
+cashout actions. Never submit duplicate cashout actions for the same
+bet. Preserve existing game Auto Cash Out behaviour and use the safest
+existing state-reconciliation mechanism.
+
+------------------------------------------------------------------------
+
+8. SETTINGS PERSISTENCE AND RUNTIME CONNECTION
+
+The complete settings path must work:
+
+SimpleSettingsScreen.kt → BetManagerViewModel.kt →
+BetManagerRepository.kt → StrategyConfig.kt → live AutomationEngine.kt
+configuration.
+
+Requirements: - Default timed cashout value: 6 seconds. - Save the
+enabled/disabled state. - Save the configured seconds. - Restore both
+values after app restart. - Apply updated settings to the running engine
+without requiring an app reinstall. - Do not reset existing users’ other
+settings. - Do not silently enable the new feature for existing users if
+the current configuration does not specify it. Use a safe disabled
+default unless the project already has an explicit feature-default
+convention that must be followed. - Ensure the runtime uses the latest
+saved configuration rather than a stale configuration snapshot.
+
+------------------------------------------------------------------------
+
+9. PROTECT ALL EXISTING FUNCTIONALITY
+
+The following must remain strictly intact:
+
+-   Normal BET hand.
+-   Normal betting execution.
+-   Strategy detection and pattern recognition.
+-   Pink strategy and other existing strategy logic.
+-   Signal-based recovery.
+-   Continuous recovery.
+-   Martingale and stake progression.
+-   Base stake, current stake, doubling, adding, and keeping rules.
+-   Bet placement and settlement tracking.
+-   Crash monitoring and multiplier detection.
+-   Game-session recovery after logout or accidental navigation.
+-   Platform and game detection.
+-   Existing game Auto Cash Out settings.
+-   Notifications, alarms, sounds, and vibration.
+-   Overlay appearance, dragging, positioning, and visibility.
+-   History, statistics, stored sessions, and user settings.
+
+Do not change the stake because a cashout timer starts or executes.
+
+Do not reset the Martingale progression because a cashout timer is
+cancelled.
+
+Do not create an additional bet or change the next betting signal
+because of a cashout action.
+
+The timed cashout feature must not become a new strategy or interfere
+with strategy recovery.
+
+------------------------------------------------------------------------
+
+10. TESTING AND VERIFICATION
+
+After implementation, verify the following scenarios:
+
+1.  Default setting: Timed cashout seconds display and persist as 6
+    seconds.
+2.  Custom setting: Changing to another value persists after app restart
+    and reaches the live engine.
+3.  Disabled setting: No timed cashout is requested when disabled.
+4.  Correct timer start: Timer begins at the first confirmed upward
+    multiplier movement, not at bet placement.
+5.  Correct timing: A 6-second setting triggers the cashout request
+    after approximately 6 seconds of elapsed flight time, subject to
+    screen recognition and execution latency.
+6.  Early crash: If the game crashes before the timer expires, no
+    cashout is attempted.
+7.  Manual cashout: If the user manually cashes out first, the timer is
+    invalidated.
+8.  New round: An old timer cannot cash out a new round.
+9.  Game disappears: No cashout is attempted when the game is no longer
+    available.
+10. Game recovery: Recovery does not execute an expired or stale cashout
+    request.
+11. Duplicate prevention: The same bet cannot receive repeated timed
+    cashout actions.
+12. Existing BET hand: Only one floating hand remains, and normal
+    betting still works exactly as before.
+13. Existing Auto Cash Out: Existing multiplier-based Auto Cash Out
+    remains intact and does not conflict with the new timer.
+14. Progression: Stake progression and both existing recovery systems
+    behave exactly as before.
+
+Run the available project build and relevant tests. Fix only errors
+caused by this implementation. Do not conceal unrelated pre-existing
+build errors.
+
+------------------------------------------------------------------------
+
+11. FINAL DELIVERY REPORT
+
+When finished, report:
+
+1.  The exact existing files modified.
+2.  Any new files created and why they were necessary.
+3.  Where the timer starts and how it measures elapsed time.
+4.  How the existing BET HAND executes the timed cashout.
+5.  How the settings are saved and connected to the runtime engine.
+6.  How duplicate clicks, stale timers, manual cashouts, and round
+    changes are prevented.
+7.  Whether the project builds successfully.
+8.  Any tests performed and their actual results.
+
+Do not claim a test or build succeeded unless it was actually run.
+
+FINAL RESTRICTION
+
+Implement ONLY this timed Auto Cashout feature.
+
+Do not redesign, rewrite, replace, simplify, or refactor any unrelated
+part of BetManager.
+
+There must remain exactly ONE floating hand: the existing BET HAND. It
+performs normal BET actions and, when the verified timer expires, the
+timed CASH OUT action through the same existing execution
+infrastructure.
+
+Preserve everything else exactly as it currently works.

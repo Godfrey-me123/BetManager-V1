@@ -1,0 +1,54 @@
+BETMANAGER — TASK 03: PREVENT OLD OR DUPLICATE SETTLEMENTS FROM CHANGING
+PROGRESSION
+
+OBJECTIVE Ensure each accepted bet result changes progression exactly
+once, in the correct order, including after Android process death and
+restart.
+
+SOURCE FILES TO INSPECT - AutomationEngine.kt - GameSessionModels.kt -
+BetManagerRepository.kt - StakeCalculator.kt - Any persistence
+transaction/storage implementation used by settlement
+
+INVESTIGATION Trace: - pendingBets and activeSessionSnapshot -
+settledBetSignatures - PersistedBetSnapshot - applyOutcome() -
+resolveVerifiedOutcome() - recordCurrentCrashAndSettle() -
+settleWithoutCrashRead() - all save/remove/restore operations for
+pending bets
+
+CONFIRMED RISKS TO CHECK 1. settledBetSignatures may be in-memory only
+and therefore lost on process restart. 2. Progression may be persisted
+before the pending bet is removed from the persisted session snapshot. A
+process death between writes could restore an already-applied bet. 3. An
+older pending loss may arrive after a newer win and mutate progression
+out of order. 4. A pending bet from an earlier round may remain
+unresolved while a later bet is allowed.
+
+REQUIRED CHANGES 1. Give every accepted bet a stable unique round
+signature. 2. Persist settlement identity with the progression update
+using an atomic transaction where supported, or a crash-safe equivalent.
+3. On restore, reconcile pending records against persisted settled
+signatures. 4. Never apply the same result twice. 5. Enforce progression
+ordering so an older result cannot overwrite a newer progression. 6.
+Separate evidence collection from permission to mutate progression. 7.
+Do not allow a new bet for the same game while an earlier accepted bet
+remains unresolved, unless the existing architecture proves that the
+result is safely independent. 8. Preserve unresolved evidence rather
+than inventing a win/loss or silently deleting the record. 9. Handle
+uncertain bet acceptance conservatively so duplicate taps cannot be
+generated.
+
+PRESERVE Keep existing settlement evidence rules and the current
+delayed-evidence windows unless a specific test proves a change is
+required. Do not change strategy, stake mathematics, cashout timing, or
+the UI.
+
+TESTS - Duplicate settlement cannot advance progression twice. - Older
+pending loss cannot overwrite newer verified win. - Process death after
+progression persistence but before session cleanup does not reapply the
+result. - Restored pending record already marked settled is reconciled
+safely. - Unresolved accepted bet blocks unsafe next progression/bet. -
+Different game sessions remain isolated.
+
+DELIVERABLE Explain the settlement ordering model, persistence
+guarantees, files changed, tests actually run, and build result. Do not
+use a test-only imitation of the production settlement logic.

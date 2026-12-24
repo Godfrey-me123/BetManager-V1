@@ -1,0 +1,112 @@
+package com.example.service.ocr
+
+import android.accessibilityservice.AccessibilityService
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Build
+import com.example.service.RectBounds
+import com.example.service.ScreenMap
+import com.example.service.SwitchState
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+
+/** Recognises text in a bitmap. Swappable so tests never need ML Kit. */
+fun interface OcrEngine {
+    suspend fun recognize(bitmap: Bitmap): List<OcrLine>
+}
+
+/** Google ML Kit (bundled Latin model; works offline). */
+class MlKitOcrEngine : OcrEngine {
+    private val recognizer by lazy {
+        com.google.mlkit.vision.text.TextRecognition.getClient(
+            com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS
+        )
+    }
+
+    override suspend fun recognize(bitmap: Bitmap): List<OcrLine> = suspendCancellableCoroutine { cont ->
+        val image = com.google.mlkit.vision.common.InputImage.fromBitmap(bitmap, 0)
+        recognizer.process(image)
+            .addOnSuccessListener { text ->
+                val out = mutableListOf<OcrLine>()
+                for (block in text.textBlocks) for (line in block.lines) {
+                    val b = line.boundingBox ?: continue
+                    // ML Kit Latin gives per-line confidence on recent versions; fall back to a conservative value.
+                    val conf = runCatching { line.confidence }.getOrDefault(0.8f).takeIf { it > 0f } ?: 0.8f
+                    out += OcrLine(line.text, RectBounds(b.left, b.top, b.right, b.bottom), conf)
+                }
+                if (cont.isActive) cont.resume(out)
+            }
+            .addOnFailureListener { if (cont.isActive) cont.resume(emptyList()) }
+    }
+}
+
+/**
+ * Takes a screenshot through the EXISTING accessibility service (API 30+, android:canTakeScreenshot) and OCRs it.
+ * No MediaProjection / screen-recording permission and no extra service. Produces evidence only.
+ */
+class OcrFallbackReader(
+    private val service: AccessibilityService,
+    private val engine: OcrEngine = MlKitOcrEngine(),
+    private val excludedRegionsProvider: () -> List<RectBounds> = { emptyList() },
+    private val minIntervalMs: Long = 200L,
+    private val clock: () -> Long = { System.currentTimeMillis() }
+) {
+    private var lastAtMs = 0L
+    val isSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    /** True when accessibility left something we need (so the screenshot cost is justified). */
+    fun needsOcr(map: ScreenMap): Boolean =
+        map.balance == null || map.autoCashOutState == SwitchState.UNREADABLE ||
+            map.liveMultiplier == null || map.phase == com.example.service.GamePhase.UNKNOWN
+
+    suspend fun capture(): OcrFrame? {
+        if (!isSupported) return null
+        val now = clock()
+        if (now - lastAtMs < minIntervalMs) return null
+        lastAtMs = now
+        val bmp = screenshot() ?: return null
+        return try {
+            val lines = engine.recognize(bmp)
+            OcrFrame(
+                lines = lines,
+                width = bmp.width,
+                height = bmp.height,
+                capturedAtMs = now,
+                pixels = PixelSource { b ->
+                    val r = Rect(b.left.coerceAtLeast(0), b.top.coerceAtLeast(0), b.right.coerceAtMost(bmp.width), b.bottom.coerceAtMost(bmp.height))
+                    if (r.width() <= 0 || r.height() <= 0) null else {
+                        val px = IntArray(r.width() * r.height())
+                        bmp.getPixels(px, 0, r.width(), r.left, r.top, r.width(), r.height())
+                        ArgbRegion(r.width(), r.height(), px)
+                    }
+                },
+                excludedRegions = excludedRegionsProvider()
+            )
+        } finally {
+            // bitmap stays valid for lazy pixel reads only during this call; the interpreter runs inside enrich()
+        }
+    }
+
+    private suspend fun screenshot(): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return suspendCancellableCoroutine { cont ->
+            try {
+                service.takeScreenshot(
+                    android.view.Display.DEFAULT_DISPLAY,
+                    service.mainExecutor,
+                    object : AccessibilityService.TakeScreenshotCallback {
+                        override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                            val hw = android.graphics.Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                            val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            result.hardwareBuffer.close()
+                            if (cont.isActive) cont.resume(soft)
+                        }
+                        override fun onFailure(errorCode: Int) { if (cont.isActive) cont.resume(null) }
+                    }
+                )
+            } catch (t: Throwable) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
+    }
+}

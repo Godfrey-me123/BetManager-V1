@@ -1,0 +1,66 @@
+# BETMANAGER — IMPLEMENT TIME-BASED AUTO CASHOUT & REPAIR BUILT-IN GAME AUTO CASH OUT (STRICTLY PRESERVE EVERYTHING ELSE)
+
+Inspect the existing BetManager codebase in `betmanager (5).zip` carefully and implement/repair ONLY these two features:
+1. **Time-based Auto Cashout** triggered through the **existing single BET HAND only** after a configurable number of seconds (default `6` seconds) of confirmed upward multiplier flight[cite: 13, 15].
+2. **Repair of the existing built-in Game Auto Cash Out** interaction (`gameAutoCashOutEnabled`, `gameAutoCashOutTarget`, `gameAutoCashOutMode`, `autoCashOutTimeoutMs`) so BetManager actually configures, reads back, and verifies the game's Auto Cash Out toggle and target before placing a normal bet, and resolves outcomes using verified game state rather than confusing strategy targets with game Auto Cash Out targets[cite: 14, 15].
+
+## STRICT PRESERVATION RULE
+Everything else in BetManager currently works. Keep all unrelated functionality strictly intact:
+- Do NOT create a second floating hand, second cashout hand, extra touch driver, extra accessibility service, extra automation engine, or parallel betting pipeline.
+- Do NOT redesign UI screens, refactor unrelated code, alter strategy detection/evaluation, change Pink strategy or other strategies, alter signal-based or continuous recovery, alter Martingale/stake progression math, or wipe existing settings/database records.
+- Do NOT claim Android device builds or tests succeeded unless actually run[cite: 13, 14].
+
+---
+
+## PART A: TIME-BASED AUTO CASHOUT USING THE EXISTING BET HAND ONLY
+
+1. **Settings & Persistence (`StrategyConfig.kt`, `SimpleSettingsScreen.kt`, `BetManagerViewModel.kt`, `BetManagerRepository.kt`):**
+   - Add an enable/disable toggle (default disabled unless project convention dictates otherwise) and a configurable seconds field defaulting to **6 seconds** (validated as a positive number)[cite: 13].
+   - Persist both values across app restarts and propagate updates immediately to the live `AutomationEngine` without requiring reinstall or app restart[cite: 13].
+   - Do not rename, remove, or overwrite existing `isAutoCashOutEnabled`, `gameAutoCashOutEnabled`, or `gameAutoCashOutTarget`[cite: 13].
+
+2. **Exact Timer Start (`AutomationEngine.kt`, `ScreenMap.kt`, `CrashMonitorTracker.kt`):**
+   - Measure elapsed time using a monotonic clock (`SystemClock.elapsedRealtime()`), never wall-clock time[cite: 13].
+   - Start the timer ONLY when the active bet is in flight and the live multiplier begins moving upward for that current round[cite: 13].
+   - Do NOT start on bet placement, betting countdown, inter-round waiting, or re-display of a prior multiplier[cite: 13].
+
+3. **Single BET HAND Action (`AutomationEngine.kt`, `AccessibilityController.kt`, `AutoTouchDriver.kt`, `ScreenEarnerAccessibilityService.kt`, `FloatingHandsOverlayManager.kt`):**
+   - Keep **only one floating hand** (the existing BET HAND) and extend its action handling cleanly (e.g., `BET` vs. `TIMED_CASHOUT`) through the existing shared execution lock/infrastructure[cite: 13].
+   - Keep Cash Out button detection strictly separate from normal BET button detection so Cash Out controls are never treated as normal BET targets[cite: 13].
+   - Before executing `TIMED_CASHOUT`, verify active session/platform/game, same round & bet ID, round still in flight, bet submitted and unsettled, not manually cashed out, not crashed/new round, cashout control visible/clickable, and not already requested/executed[cite: 13].
+   - Do not execute competing touches simultaneously, do not blindly retry on uncertain clicks, and only confirm cashout state from actual screen/settlement confirmation (never fake wins/payouts)[cite: 13].
+
+4. **Immediate Timer Invalidation:**
+   - Cancel/invalidate immediately on crash, round end, new round, bet settled, manual cashout, unsubmitted/cancelled bet, stop automation, session end, game/platform change, or game-session recovery[cite: 13].
+   - Never let a cashout timer alter stake progression, reset Martingale, or place an extra bet[cite: 13].
+
+---
+
+## PART B: REPAIR BUILT-IN GAME AUTO CASH OUT INTERACTION
+
+1. **Settings Connection (`StrategyConfig.kt`, `SimpleSettingsScreen.kt`, `BetManagerViewModel.kt`, `BetManagerRepository.kt`):**
+   - Connect `gameAutoCashOutEnabled` and `gameAutoCashOutTarget` (plus `gameAutoCashOutMode` where applicable) to Settings UI and live engine state immediately upon change without disturbing unrelated settings or existing timed cashout fields[cite: 13, 14].
+
+2. **Control Detection, Toggle & Target Read-Back (`AccessibilityController.kt`, `AutoTouchDriver.kt`, `ScreenMap.kt`):**
+   - Extend `AccessibilityController` (without breaking normal BET or stake-field protections) to locate the real game Auto Cash Out switch, its checked state, and its associated target input/selector within the target betting panel[cite: 14].
+   - When `gameAutoCashOutEnabled == true`: check current switch state first; if already ON, leave ON; if OFF, toggle ON and rescan to verify it is actually ON (never assume ON if unreadable or toggle blindly)[cite: 14].
+   - Compare current displayed target against `gameAutoCashOutTarget`; if different, update via accessibility/input mechanisms (or step controls if applicable) and read back to confirm numeric match before betting[cite: 14].
+   - When `gameAutoCashOutEnabled == false`, do not force-enable it; respect existing mode behavior[cite: 14].
+
+3. **Pre-Bet Gate & Sequence (`BetSequence.kt`, `AutomationEngine.kt`):**
+   - Run Auto Cash Out verification/configuration in the valid betting phase **before** placing the normal BET, keeping stake unchanged and avoiding duplicate bets[cite: 14].
+   - If enabled and verification fails (missing control, unreadable state, failed toggle/target update, read-back mismatch, or panel change), do not silently bet as if verified—surface a clear diagnostic reason and abort/handle safely[cite: 14].
+
+4. **Settlement Target Separation (`AutomationEngine.kt`, `GameSessionModels.kt`):**
+   - Keep `config.cashOutTarget` (strategy target) separate from `config.gameAutoCashOutTarget` and the actual verified pre-bet game state/target (`autoCashOutStateAtBet`, `autoCashOutTargetAtBet`, observed cashout/crash result)[cite: 14].
+   - Resolve settlement from verified game evidence and verified game Auto Cash Out state/target at bet time—never using `config.cashOutTarget` alone as proof of a built-in cashout or fabricating a win when unverified[cite: 14].
+
+---
+
+## REQUIRED FINAL REPORT
+List:
+1. Exact files modified (and any created, with justification).
+2. How the single BET HAND executes `TIMED_CASHOUT` and how elapsed time is measured and invalidated[cite: 13].
+3. How built-in Game Auto Cash Out locates, toggles, enters, and verifies the target before BET, and how settlement separates strategy target from game Auto Cash Out target[cite: 14].
+4. How settings persist and reach live `AutomationEngine` state without affecting unrelated features[cite: 13, 14].
+5. Exact build/test commands run and their actual results (or state clearly if not run)[cite: 13, 14].

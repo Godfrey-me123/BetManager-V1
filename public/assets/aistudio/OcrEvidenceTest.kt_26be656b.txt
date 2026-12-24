@@ -1,0 +1,247 @@
+package com.example
+
+import com.example.data.engine.AviatorGameAdapter
+import com.example.data.engine.BetSequence
+import com.example.data.engine.CrashMonitorTracker
+import com.example.data.model.StrategyConfig
+import com.example.data.engine.StrategyDecision
+import com.example.service.AutoTouchDriver
+import com.example.service.DriverPlatform
+import com.example.service.GamePhase
+import com.example.service.RectBounds
+import com.example.service.ScanScheduler
+import com.example.service.ScreenMap
+import com.example.service.SwitchState
+import com.example.service.UiTarget
+import com.example.service.ocr.ArgbRegion
+import com.example.service.ocr.OcrFrame
+import com.example.service.ocr.OcrLine
+import com.example.service.ocr.OcrMapEnricher
+import com.example.service.ocr.OcrNumberParser
+import com.example.service.ocr.OcrPlatformProfile
+import com.example.service.ocr.OcrScreenInterpreter
+import com.example.service.ocr.PixelSource
+import com.example.service.ocr.SwitchVisualAnalyzer
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Focused tests for the OCR fallback layer. IMPORTANT: the frames below are STRUCTURAL synthetic fixtures
+ * (text + relative geometry), not screenshots of the real Betway/BetPawa UI. Replace/extend them with real
+ * node dumps / screenshots from the device before trusting Betway coordinates.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+class OcrEvidenceTest {
+
+    private fun line(t: String, l: Int, top: Int, r: Int, b: Int, c: Float = 0.95f) =
+        OcrLine(t, RectBounds(l, top, r, b), c)
+
+    private fun ribbon(y: Int) = listOf("1.20x", "3.45x", "1.05x", "2.10x", "1.88x").mapIndexed { i, t ->
+        line(t, 40 + i * 120, y, 130 + i * 120, y + 28)
+    }
+
+    private fun flightFrame(at: Long, mult: String = "2.35x", crashed: Boolean = false, extra: List<OcrLine> = emptyList()) = OcrFrame(
+        lines = ribbon(300) + listOf(
+            line("Aviator", 400, 200, 600, 240),
+            line(mult, 380, 700, 700, 860),
+            line("Auto Cash Out", 80, 1500, 380, 1540)
+        ) + (if (crashed) listOf(line("FLEW AWAY!", 380, 640, 700, 690)) else emptyList()) + extra,
+        width = 1080, height = 2200, capturedAtMs = at
+    )
+
+    // ---------- number formats ----------
+    @Test fun `balance and amounts parse across currency formats`() {
+        assertEquals(1234.5, OcrNumberParser.parseAmount("KES 1,234.50")!!, 0.001)
+        assertEquals(1234.5, OcrNumberParser.parseAmount("1.234,50 TZS")!!, 0.001)
+        assertEquals(1234.5, OcrNumberParser.parseAmount("USD 1 234,50")!!, 0.001)
+        assertEquals(1234.0, OcrNumberParser.parseAmount("₦1,234")!!, 0.001)
+        assertEquals(12.5, OcrNumberParser.parseAmount("12,5")!!, 0.001)
+        assertNull(OcrNumberParser.parseAmount("Bet 10 Win 20"))
+        assertEquals("KES", OcrNumberParser.currencyOf("KSh 500"))
+    }
+
+    // ---------- live vs history ----------
+    @Test fun `live multiplier is distinguished from history chips`() {
+        val r = OcrScreenInterpreter.interpret(flightFrame(1000), OcrPlatformProfile.BETWAY)
+        assertEquals(GamePhase.IN_FLIGHT, r.phase)
+        assertEquals(2.35, r.liveMultiplier!!.value, 0.001)
+        assertEquals(5, r.ribbon.size)
+        assertTrue(r.ribbon.none { it == 2.35 })
+        assertNull(r.crashMultiplier)
+    }
+
+    @Test fun `no game anchor or overlay text yields no evidence`() {
+        val f = OcrFrame(listOf(line("BetManager 2.50x", 0, 0, 300, 60), line("Sale 50% off", 0, 400, 500, 450)), 1080, 2200, 1000)
+        assertTrue(OcrScreenInterpreter.interpret(f).isEmpty)
+    }
+
+    // ---------- crash recorded once ----------
+    @Test fun `actual crash needs a repeated reading and is recorded once`() {
+        val enr = OcrMapEnricher()
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome")
+        val first = enr.enrich(base.copy(timestampMs = 1000), flightFrame(1000, "3.10x", crashed = true), 1000)
+        assertNull(first.lastCrashMultiplier) // single reading is never trusted
+        val second = enr.enrich(base.copy(timestampMs = 1400), flightFrame(1400, "3.10x", crashed = true), 1400)
+        assertEquals(3.10, second.lastCrashMultiplier!!, 0.001)
+        assertEquals(GamePhase.CRASHED, second.phase)
+
+        val tracker = CrashMonitorTracker()
+        tracker.onScreenSnapshot(second.copy(phase = GamePhase.IN_FLIGHT, lastCrashMultiplier = null), 1200)
+        val a = tracker.onScreenSnapshot(second, 1400)
+        val b = tracker.onScreenSnapshot(second.copy(timestampMs = 1900), 1900)
+        assertEquals(1, a.newCrashMultipliers.size + b.newCrashMultipliers.size)
+    }
+
+    @Test fun `stale frame is ignored`() {
+        val enr = OcrMapEnricher()
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome")
+        enr.enrich(base, flightFrame(1000), 1000)
+        val m = enr.enrich(base, flightFrame(1400), 9000) // 7.6 s old
+        assertNull(m.liveMultiplier)
+    }
+
+    // ---------- balance from OCR ----------
+    @Test fun `balance from OCR is accepted only after a repeated reading`() {
+        val enr = OcrMapEnricher()
+        val extra = listOf(line("KES 1,234.50", 700, 40, 1040, 90))
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome")
+        assertNull(enr.enrich(base, flightFrame(1000, extra = extra), 1000).balance)
+        val m = enr.enrich(base, flightFrame(1400, extra = extra), 1400)
+        assertEquals(1234.5, m.balance!!, 0.001)
+        assertEquals("KES", m.currency)
+    }
+
+    // ---------- Auto Cash Out: visual + OCR ----------
+    private fun pill(w: Int, h: Int, knobAtRight: Boolean): ArgbRegion {
+        val px = IntArray(w * h) { 0xFF3A3F47.toInt() } // track
+        val kw = (w * 0.3).toInt()
+        val x0 = if (knobAtRight) w - kw - 2 else 2
+        for (y in 1 until h - 1) for (x in x0 until x0 + kw) px[y * w + x] = 0xFFFFFFFF.toInt()
+        return ArgbRegion(w, h, px)
+    }
+
+    @Test fun `switch geometry decides ON OFF and centre stays unreadable`() {
+        assertEquals(SwitchState.ON, SwitchVisualAnalyzer.analyse(pill(100, 40, true)).state)
+        assertEquals(SwitchState.OFF, SwitchVisualAnalyzer.analyse(pill(100, 40, false)).state)
+        val centre = IntArray(100 * 40) { 0xFF3A3F47.toInt() }
+        for (y in 1 until 39) for (x in 35 until 65) centre[y * 100 + x] = 0xFFFFFFFF.toInt()
+        assertEquals(SwitchState.UNREADABLE, SwitchVisualAnalyzer.analyse(ArgbRegion(100, 40, centre)).state)
+        assertEquals(SwitchState.UNREADABLE, SwitchVisualAnalyzer.analyse(ArgbRegion(100, 40, IntArray(4000) { 0xFF202020.toInt() })).state)
+    }
+
+    private fun acoFrame(at: Long, knobRight: Boolean?, target: String = "2.00x"): OcrFrame {
+        val px = knobRight?.let { k -> PixelSource { b -> pill(b.width.coerceAtLeast(12), b.height.coerceAtLeast(6), k) } }
+        return OcrFrame(
+            lines = flightFrame(at).lines + listOf(line(target, 800, 1500, 960, 1540)),
+            width = 1080, height = 2200, capturedAtMs = at, pixels = px
+        )
+    }
+
+    @Test fun `visibly ON switch and target are verified by OCR after a repeated reading`() {
+        val enr = OcrMapEnricher()
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome")
+        val one = enr.enrich(base, acoFrame(1000, true), 1000)
+        assertEquals(SwitchState.UNREADABLE, one.autoCashOutState)
+        val two = enr.enrich(base, acoFrame(1400, true), 1400)
+        assertEquals(SwitchState.ON, two.autoCashOutState)
+        assertEquals("OCR", two.autoCashOutStateSource)
+        assertEquals(2.0, two.autoCashOutTarget!!, 0.001)
+    }
+
+    @Test fun `visibly OFF switch is recognised as OFF`() {
+        val enr = OcrMapEnricher()
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome")
+        enr.enrich(base, acoFrame(1000, false), 1000)
+        assertEquals(SwitchState.OFF, enr.enrich(base, acoFrame(1400, false), 1400).autoCashOutState)
+    }
+
+    @Test fun `unreadable switch is never reported OFF`() {
+        val enr = OcrMapEnricher()
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome")
+        enr.enrich(base, acoFrame(1000, null), 1000)
+        assertEquals(SwitchState.UNREADABLE, enr.enrich(base, acoFrame(1400, null), 1400).autoCashOutState)
+    }
+
+    @Test fun `conflicting accessibility and OCR evidence becomes unverified`() {
+        val enr = OcrMapEnricher()
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome", autoCashOutState = SwitchState.ON, autoCashOutTarget = 2.0)
+        enr.enrich(base, acoFrame(1000, false, "3.00x"), 1000)
+        val m = enr.enrich(base, acoFrame(1400, false, "3.00x"), 1400)
+        assertEquals(SwitchState.UNREADABLE, m.autoCashOutState)
+        assertNull(m.autoCashOutTarget)
+        assertTrue(m.ocrEvidence!!.conflicts.isNotEmpty())
+    }
+
+    @Test fun `accessibility values are kept when OCR agrees`() {
+        val enr = OcrMapEnricher()
+        val base = ScreenMap(timestampMs = 0, packageName = "com.android.chrome", autoCashOutState = SwitchState.ON, autoCashOutTarget = 2.0)
+        enr.enrich(base, acoFrame(1000, true), 1000)
+        val m = enr.enrich(base, acoFrame(1400, true), 1400)
+        assertEquals(SwitchState.ON, m.autoCashOutState)
+        assertEquals("ACCESSIBILITY", m.autoCashOutStateSource)
+    }
+
+    // ---------- Betway vs BetPawa detection ----------
+    @Test fun `betway is detected and betpawa behaviour is unchanged`() {
+        val a = AviatorGameAdapter()
+        assertTrue(a.detectGame("com.android.chrome", "https://www.betway.co.za/aviator", emptyList(), emptyList()))
+        assertTrue(AviatorGameAdapter.isBetway("com.android.chrome", "https://www.betway.com/casino/aviator"))
+        assertFalse(AviatorGameAdapter.isBetway("com.android.chrome", "https://www.betpawa.co.tz/aviator"))
+        assertTrue(a.detectGame("com.android.chrome", "https://www.betpawa.co.tz/casino", emptyList(), emptyList()))
+        assertEquals("betway", OcrPlatformProfile.forHint("m.betway.com").id)
+        assertEquals("betpawa", OcrPlatformProfile.forHint("betpawa.co.tz").id)
+    }
+
+    // ---------- bet is blocked when game Auto Cash Out cannot be verified ----------
+    private class Plat(var map: () -> ScreenMap) : DriverPlatform {
+        override val ownPackageName = "com.aistudio.betmanager.rtxpvw"
+        val taps = mutableListOf<Pair<Float, Float>>()
+        override fun scanScreen(): ScreenMap = map()
+        override fun findNode(query: String, editableOnly: Boolean): UiTarget? = null
+        override fun findFocusedInput(): UiTarget? = null
+        override fun hasImeWindow() = false
+        override fun performNodeClick(nodeId: String) = true.also { taps += 0f to 0f }
+        override fun performSetText(nodeId: String, text: String) = true
+        override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long) = true.also { taps += x to y }
+        override fun performGlobalBack() = true
+    }
+
+    @Test fun `bet is not placed when game Auto Cash Out is unverified`() = runTest {
+        val bet = UiTarget("bet", RectBounds(520, 1100, 980, 1240), text = "Bet 20.00", isClickable = true)
+        val stake = UiTarget("stake", RectBounds(140, 1120, 380, 1200), text = "20.00", isEditable = true)
+        val plat = Plat {
+            ScreenMap(
+                timestampMs = testScheduler.currentTime, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN,
+                betButton = bet, stakeField = stake, autoCashOutState = SwitchState.UNREADABLE,
+                autoCashOutStateSource = "NONE"
+            )
+        }
+        val sched = ScanScheduler(plat, scanDispatcher = StandardTestDispatcher(testScheduler), timeProvider = { testScheduler.currentTime })
+        val seq = BetSequence(AutoTouchDriver(plat), sched, timeProvider = { testScheduler.currentTime })
+        val res = seq.execute(
+            config = StrategyConfig(baseStake = 20.0, gameAutoCashOutEnabled = true, gameAutoCashOutTarget = 2.0),
+            stake = 20.0, isRunning = true, hasActiveBet = false, handLockedForRound = false, todayProfit = 0.0,
+            decision = StrategyDecision(true, "Test", "ok")
+        )
+        assertFalse(res.placed)
+        assertTrue(plat.taps.isEmpty())
+    }
+
+    @Test fun `scheduler OCR enricher can add evidence and a failing enricher is harmless`() = runTest {
+        val plat = Plat { ScreenMap(timestampMs = 0, packageName = "com.android.chrome", phase = GamePhase.BETTING_OPEN) }
+        val ok = ScanScheduler(plat, scanDispatcher = StandardTestDispatcher(testScheduler),
+            ocrEnricher = { it.copy(balance = 55.0) })
+        assertEquals(55.0, ok.runScan(com.example.service.ScanReason.PRE_BET_S2).balance!!, 0.001)
+        val bad = ScanScheduler(plat, scanDispatcher = StandardTestDispatcher(testScheduler),
+            ocrEnricher = { error("boom") })
+        assertNull(bad.runScan(com.example.service.ScanReason.PRE_BET_S2).balance)
+        assertNotNull(bad.lastScreenMap)
+    }
+}

@@ -1,0 +1,751 @@
+package com.example.service
+
+import android.accessibilityservice.AccessibilityService
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.view.accessibility.AccessibilityEvent
+import android.widget.Toast
+import com.example.MainActivity
+import com.example.data.engine.AutomationEngine
+import com.example.data.local.BetManagerDatabase
+import com.example.data.local.BetManagerRepository
+import com.example.data.model.GameRecoveryState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+/**
+ * BetManager AccessibilityService.
+ * Throttles events via ScanScheduler, ignores system surfaces (Edge panels, SystemUI, launchers, IMEs),
+ * runs scanning off the main thread, and hosts the draggable floating BET hand + BM control overlay.
+ */
+class ScreenEarnerAccessibilityService : AccessibilityService() {
+
+    companion object {
+        var instance: ScreenEarnerAccessibilityService? = null
+            private set
+
+        @Volatile
+        var sharedEngine: AutomationEngine? = null
+            private set
+
+        fun getOrCreateEngine(repository: BetManagerRepository): AutomationEngine {
+            return sharedEngine ?: synchronized(this) {
+                sharedEngine ?: AutomationEngine(repository).also { sharedEngine = it }
+            }
+        }
+
+        /** True after EXIT / app close: overlays stay hidden and nothing runs until the app is launched again. */
+        @Volatile
+        var exited: Boolean = false
+            private set
+
+        /** Called by MainActivity every time the app is launched: leaves the exited state and restores the overlay. */
+        fun onAppLaunched() {
+            exited = false
+            runCatching { sharedEngine?.resumeAfterLaunch() }
+            instance?.restoreOverlayAfterLaunch()
+        }
+
+        enum class LaunchTargetKind {
+            BROWSER_TARGETED_URL,
+            BROWSER_DEFAULT_URL,
+            APP_PACKAGE
+        }
+
+        data class LaunchCandidate(
+            val kind: LaunchTargetKind,
+            val packageName: String?,
+            val url: String?
+        )
+
+        /**
+         * Explicit return target fallback order:
+         * - Browser games: (1) targeted browser URL intent, (2) default browser URL handler, (3) browser package launcher.
+         * - Native app games: (1) verified app package launcher, (2) targeted URL fallback if present, (3) default URL handler if present.
+         */
+        fun buildLaunchCandidates(targetPkg: String, url: String?): List<LaunchCandidate> {
+            val cleanPkg = targetPkg.trim()
+            val cleanUrl = url?.trim()?.takeIf {
+                it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+            }
+            val isBrowser = AccessibilityController.isBrowserPackage(cleanPkg)
+            val candidates = mutableListOf<LaunchCandidate>()
+            if (isBrowser) {
+                if (cleanUrl != null && cleanPkg.isNotBlank()) {
+                    candidates += LaunchCandidate(LaunchTargetKind.BROWSER_TARGETED_URL, cleanPkg, cleanUrl)
+                }
+                if (cleanUrl != null) {
+                    candidates += LaunchCandidate(LaunchTargetKind.BROWSER_DEFAULT_URL, null, cleanUrl)
+                }
+                if (cleanPkg.isNotBlank()) {
+                    candidates += LaunchCandidate(LaunchTargetKind.APP_PACKAGE, cleanPkg, null)
+                }
+            } else {
+                if (cleanPkg.isNotBlank()) {
+                    candidates += LaunchCandidate(LaunchTargetKind.APP_PACKAGE, cleanPkg, null)
+                }
+                if (cleanUrl != null && cleanPkg.isNotBlank()) {
+                    candidates += LaunchCandidate(LaunchTargetKind.BROWSER_TARGETED_URL, cleanPkg, cleanUrl)
+                }
+                if (cleanUrl != null) {
+                    candidates += LaunchCandidate(LaunchTargetKind.BROWSER_DEFAULT_URL, null, cleanUrl)
+                }
+            }
+            return candidates
+        }
+
+        fun recordLifecycleDiagnostic(context: Context, eventName: String, details: String = "") {
+            val appCtx = context.applicationContext
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching {
+                    val db = BetManagerDatabase.getInstance(appCtx)
+                    val repo = BetManagerRepository(appCtx, db.betManagerDao())
+                    repo.log(com.example.data.model.LogCategory.DETECTION, "LIFECYCLE: $eventName", details)
+                }
+            }
+        }
+
+        /**
+         * Stops monitoring & automation, hides all floating hands/panels, cancels notifications,
+         * wipes play-session progression/history, and launches ACTION_EXIT_APP when requested.
+         */
+        fun performFullExit(context: Context, relaunchExit: Boolean = true) {
+            if (exited && !relaunchExit) return
+            exited = true
+            val appCtx = context.applicationContext
+            recordLifecycleDiagnostic(appCtx, "performFullExit", "relaunchExit=$relaunchExit")
+            runCatching { AlarmAudioController.stopAlarm() }
+            runCatching { sharedEngine?.stopForExit() }
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { sharedEngine?.resetForNewSession() }
+            }
+            runCatching { instance?.hideFloatingHand() }
+            runCatching { ScreenEarnerOverlayService.clearStatusNotification(appCtx) }
+            runCatching {
+                val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancelAll()
+            }
+            if (relaunchExit) runCatching {
+                val exitIntent = Intent(appCtx, MainActivity::class.java).apply {
+                    action = MainActivity.ACTION_EXIT_APP
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                appCtx.startActivity(exitIntent)
+            }
+        }
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var stateObserverJob: Job? = null
+    private var trailingContentScanJob: Job? = null
+    private var lastNotifiedRecoveryKey: String? = null
+
+    private lateinit var repository: BetManagerRepository
+    private lateinit var engine: AutomationEngine
+    private lateinit var driver: AutoTouchDriver
+    private lateinit var scheduler: ScanScheduler
+    private var overlayManager: FloatingHandsOverlayManager? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+
+        val db = BetManagerDatabase.getInstance(applicationContext)
+        repository = BetManagerRepository(applicationContext, db.betManagerDao())
+        engine = getOrCreateEngine(repository)
+        engine.attachExitAlarmContext(applicationContext)
+
+        val platform = AndroidAccessibilityPlatform(
+            service = this,
+            onPassThroughRequested = { passThrough ->
+                val betActive = ::engine.isInitialized && engine.isBetActionActive()
+                val cashActive = ::engine.isInitialized && engine.isCashOutActionActive()
+                overlayManager?.setPassThrough(
+                    isPassThrough = passThrough,
+                    betHandDim = passThrough && (betActive || !cashActive),
+                    cashOutHandDim = passThrough && cashActive
+                )
+            },
+            isPointOverOverlay = { x, y ->
+                overlayManager?.isPointOverAnyOverlay(x, y) == true
+            }
+        )
+        driver = AutoTouchDriver(platform)
+        val ocrReader = com.example.service.ocr.OcrFallbackReader(
+            service = this,
+            excludedRegionsProvider = { overlayManager?.excludedBounds().orEmpty() }
+        )
+        val ocrEnricher = com.example.service.ocr.OcrMapEnricher()
+        scheduler = ScanScheduler(
+            platform,
+            ocrEnricher = { map ->
+                val excludedNow = overlayManager?.excludedBounds().orEmpty()
+                val mapWithOverlay = if (excludedNow.isNotEmpty()) {
+                    map.copy(excludedOverlayBounds = (map.excludedOverlayBounds + excludedNow).distinct())
+                } else {
+                    map
+                }
+                if (ocrReader.isSupported &&
+                    !AccessibilityController.isIgnoredSystemPackage(mapWithOverlay.packageName, packageName) &&
+                    ocrReader.needsOcr(mapWithOverlay)
+                ) {
+                    val frame = ocrReader.capture()
+                    try {
+                        ocrEnricher.enrich(
+                            map = mapWithOverlay,
+                            frame = frame,
+                            calibratedRois = repository.getAllNormalizedRois()
+                        )
+                    } finally {
+                        frame?.onDispose?.invoke()
+                    }
+                } else {
+                    mapWithOverlay
+                }
+            }
+        )
+        val alertManager = PatternAlertManager(applicationContext, repository)
+        val strategyNotifManager = StrategyNotificationManager(applicationContext, repository)
+        engine.attachPatternAlertManager(alertManager)
+        engine.attachStrategyNotificationManager(strategyNotifManager)
+        engine.overlayBoundsProvider = { overlayManager?.excludedBounds().orEmpty() }
+        engine.currentOrientationProvider = { resources.configuration.orientation }
+        engine.appLauncher = { targetPkg, url ->
+            var launched = false
+            for (candidate in buildLaunchCandidates(targetPkg, url)) {
+                val intent = when (candidate.kind) {
+                    LaunchTargetKind.BROWSER_TARGETED_URL ->
+                        Intent(Intent.ACTION_VIEW, android.net.Uri.parse(candidate.url)).apply {
+                            candidate.packageName?.takeIf { it.isNotBlank() }?.let { setPackage(it) }
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                            )
+                        }.takeIf { packageManager.resolveActivity(it, 0) != null }
+                    LaunchTargetKind.BROWSER_DEFAULT_URL ->
+                        Intent(Intent.ACTION_VIEW, android.net.Uri.parse(candidate.url)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }.takeIf { packageManager.resolveActivity(it, 0) != null }
+                    LaunchTargetKind.APP_PACKAGE ->
+                        candidate.packageName?.takeIf { it.isNotBlank() }?.let { pkg ->
+                            packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                            }
+                        }
+                } ?: continue
+                launched = runCatching {
+                    startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                if (launched) break
+            }
+            launched
+        }
+        engine.attachAccessibility(driver, scheduler)
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onServiceConnected", "exited=$exited")
+
+        overlayManager = FloatingHandsOverlayManager(
+            context = this,
+            repository = repository,
+            onBetHandTapped = {
+                engine.triggerManualHandBet { _, message ->
+                    serviceScope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onBetHandDraggedTo = { handBounds ->
+                engine.onBetHandDraggedAndDropped(handBounds) { _, message ->
+                    serviceScope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onToggleHandAutoBet = {
+                val next = !engine.state.value.handAutoBetEnabled
+                engine.setHandAutoBetEnabled(next)
+                serviceScope.launch(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@ScreenEarnerAccessibilityService,
+                        if (next) "BET hand Auto Bet ON" else "BET hand Auto Bet OFF",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onToggleStartStop = {
+                if (engine.state.value.isRunning) engine.stop() else engine.start()
+            },
+            onStakeStep = { dir -> stepBaseStake(dir) },
+            onOpenApp = {
+                startActivity(
+                    Intent(this, MainActivity::class.java)
+                        .putExtra(MainActivity.EXTRA_FULL_SCREEN, true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                )
+            },
+            onExitApp = {
+                performFullExit(this)
+            },
+            onToggleKeepScreenAwake = {
+                val next = !repository.isKeepScreenAwakeEnabled()
+                repository.setKeepScreenAwakeEnabled(next)
+                serviceScope.launch(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@ScreenEarnerAccessibilityService,
+                        if (next) "Never Sleep ON" else "Never Sleep OFF",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onCancelAlarm = {
+                engine.cancelActiveAlarm()
+                serviceScope.launch(Dispatchers.Main) {
+                    Toast.makeText(this@ScreenEarnerAccessibilityService, "Alarm stopped", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onSelectAfterLossMode = { mode ->
+                serviceScope.launch {
+                    val c = repository.getConfig()
+                    repository.saveConfig(c.copy(afterLoss = mode).normalized())
+                    engine.syncStakeWithConfig()
+                }
+            },
+            onSelectBettingMode = { mode ->
+                serviceScope.launch {
+                    val c = repository.getConfig()
+                    repository.saveConfig(c.copy(bettingMode = mode))
+                    engine.syncStakeWithConfig()
+                }
+            },
+            onToggleCustomStrategy = { strategy, enabled ->
+                serviceScope.launch {
+                    engine.setCustomStrategyEnabledWithBaseline(strategy, enabled)
+                }
+            },
+            onToggleAlarmHighSignal = {
+                val next = !repository.isAlarmHighSignalEnabled()
+                repository.setAlarmHighSignalEnabled(next)
+                serviceScope.launch {
+                    val s = repository.getNotificationSettings()
+                    repository.saveNotificationSettings(s.copy(highPriorityAlarmEnabled = next))
+                }
+            },
+            onTogglePreSignal = {
+                val next = !repository.isPreSignalNotificationEnabled()
+                repository.setPreSignalNotificationEnabled(next)
+                serviceScope.launch {
+                    val s = repository.getNotificationSettings()
+                    repository.saveNotificationSettings(s.copy(approachingEnabled = next))
+                }
+            },
+            onToggleAlertSound = {
+                val next = !repository.isAlertSoundEnabled()
+                repository.setAlertSoundEnabled(next)
+                serviceScope.launch {
+                    val s = repository.getNotificationSettings()
+                    repository.saveNotificationSettings(s.copy(soundEnabled = next))
+                }
+            },
+            onToggleAlertVibration = {
+                val next = !repository.isAlertVibrationEnabled()
+                repository.setAlertVibrationEnabled(next)
+                serviceScope.launch {
+                    val s = repository.getNotificationSettings()
+                    repository.saveNotificationSettings(s.copy(vibrationEnabled = next))
+                }
+            },
+            onToggleGameExitAlarm = {
+                val next = !repository.isGameExitAlarmEnabled()
+                repository.setGameExitAlarmEnabled(next)
+                engine.notifyGameExitAlarmToggled(next)
+                serviceScope.launch(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@ScreenEarnerAccessibilityService,
+                        if (next) "Game Exit Alarm ON" else "Game Exit Alarm OFF",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onToggleContinuousRecovery = {
+                serviceScope.launch {
+                    val c = repository.getConfig()
+                    val next = !c.continuousRecoveryPinkAbove10x
+                    repository.saveConfig(c.copy(continuousRecoveryPinkAbove10x = next))
+                    engine.syncStakeWithConfig(resetProgression = false)
+                    launch(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@ScreenEarnerAccessibilityService,
+                            if (next) "Continuous Recovery (Pink/10x) ON" else "Continuous Recovery (Pink/10x) OFF",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            },
+            onToggleGameAutoCashOut = {
+                serviceScope.launch {
+                    val c = repository.getConfig()
+                    val next = !c.gameAutoCashOutEnabled
+                    val updated = c.copy(gameAutoCashOutEnabled = next)
+                    repository.saveConfig(updated)
+                    launch(Dispatchers.Main) {
+                        Toast.makeText(
+                            this@ScreenEarnerAccessibilityService,
+                            if (next) "Game Auto Cash Out ON" else "Game Auto Cash Out OFF",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    if (next) {
+                        engine.verifyAndConfigureAutoCashOutNow(knownConfig = updated)
+                    }
+                }
+            },
+            onVerifyGameAutoCashOutNow = {
+                serviceScope.launch {
+                    val cfg = repository.getConfig()
+                    val ready = if (cfg.gameAutoCashOutEnabled) {
+                        engine.verifyAndConfigureAutoCashOutNow(knownConfig = cfg)
+                    } else {
+                        false
+                    }
+                    val msg = when {
+                        !cfg.gameAutoCashOutEnabled -> "Game Auto Cash Out is OFF"
+                        ready -> "Game Auto Cash Out verified"
+                        else -> engine.state.value.gameAutoCashOutMessage ?: "Checking Game Auto Cash Out..."
+                    }
+                    launch(Dispatchers.Main) {
+                        Toast.makeText(this@ScreenEarnerAccessibilityService, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onCashOutHandTapped = {
+                engine.triggerManualHandCashOut { _, message ->
+                    serviceScope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onCashOutHandDraggedTo = { handBounds ->
+                engine.onCashOutHandDraggedAndDropped(handBounds) { _, message ->
+                    serviceScope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
+        overlayManager?.isKeyboardVisibleProvider = { driver.hasImeWindow() }
+        engine.overlayController = overlayManager?.asInteractionController()
+
+        stateObserverJob?.cancel()
+        stateObserverJob = serviceScope.launch {
+            val coreFlow = combine(
+                engine.state,
+                repository.configFlow,
+                repository.lastFiveBetResultsFlow,
+                repository.todayProfitFlow(),
+                repository.keepScreenAwakeFlow
+            ) { ui, config, last, profit, keepAwake ->
+                OverlayCoreData(ui, config, last, profit, keepAwake)
+            }
+            val alertPrefsFlow = combine(
+                repository.alarmHighSignalFlow,
+                repository.preSignalNotificationFlow,
+                repository.alertSoundFlow,
+                repository.alertVibrationFlow,
+                repository.gameExitAlarmFlow
+            ) { highAlarm, preSig, sound, vibrate, exitAlarm ->
+                AlertOverlayToggles(highAlarm, preSig, sound, vibrate, exitAlarm)
+            }
+            val prefsFlow = combine(
+                repository.customStrategiesFlow,
+                alertPrefsFlow
+            ) { customStrategies, alerts ->
+                OverlayPrefsData(
+                    customStrategies = customStrategies,
+                    alarmHighSignalEnabled = alerts.alarmHighSignalEnabled,
+                    preSignalEnabled = alerts.preSignalEnabled,
+                    alertSoundEnabled = alerts.alertSoundEnabled,
+                    alertVibrationEnabled = alerts.alertVibrationEnabled,
+                    gameExitAlarmEnabled = alerts.gameExitAlarmEnabled
+                )
+            }
+
+            combine(coreFlow, prefsFlow) { core, prefs -> core to prefs }
+                .collectLatest { (d, p) ->
+                    val ui = d.ui
+                    if (d.config.showFloatingHand && !exited) overlayManager?.show() else overlayManager?.hide()
+                    val stake = ui.currentStake
+                    overlayManager?.update(
+                        OverlayInfo(
+                            isRunning = ui.isRunning,
+                            statusLine = ui.statusLine,
+                            gameLine = "${ui.gameName} · ${ui.siteUrl}",
+                            balanceText = ui.balance?.let { "%.2f %s".format(it, ui.currency) } ?: "--",
+                            stakeText = "%.2f %s".format(stake, ui.currency),
+                            baseStakeText = "%.2f %s".format(d.config.baseStake, ui.currency),
+                            lossStreak = ui.consecutiveLosses,
+                            phaseText = ui.phase.name.lowercase().replace('_', ' '),
+                            multiplierText = ui.liveMultiplier?.let { "%.2fx".format(it) } ?: "",
+                            latestCrashText = ui.latestCrashMultiplier?.let { "%.2fx".format(it) } ?: "--",
+                            monitoredCrashes = ui.monitoredCrashCount,
+                            todayProfitText = "%+.2f".format(d.profit),
+                            lastResults = d.last.mapNotNull { it.won }.reversed(),
+                            handState = ui.handState,
+                            betTargetDetected = ui.betTargetDetected,
+                            handAutoBetEnabled = ui.handAutoBetEnabled,
+                            keepScreenAwake = d.keepScreenAwake,
+                            canEditStake = !ui.isRunning,
+                            recordedMultipliers = ui.recordedMultipliers,
+                            patternSummary = ui.patternProgress.statusText,
+                            isPatternMatched = ui.isPatternMatched,
+                            isAlarmActive = ui.isAlarmActive,
+                            activeAlarmTitle = ui.activeAlarmTitle,
+                            afterLossMode = d.config.afterLoss,
+                            bettingMode = d.config.bettingMode,
+                            cashOutTarget = d.config.cashOutTarget,
+                            customStrategies = p.customStrategies,
+                            alarmHighSignalEnabled = p.alarmHighSignalEnabled,
+                            preSignalEnabled = p.preSignalEnabled,
+                            alertSoundEnabled = p.alertSoundEnabled,
+                            alertVibrationEnabled = p.alertVibrationEnabled,
+                            continuousRecoveryPinkAbove10x = d.config.continuousRecoveryPinkAbove10x,
+                            isContinuousRecoveryActive = ui.isContinuousRecoveryActive,
+                            continuousRecoveryStrategyName = ui.continuousRecoveryStrategyName,
+                            cashOutHandState = ui.cashOutHandState,
+                            cashOutHandStatusText = ui.cashOutHandStatusText,
+                            cashOutTargetDetected = ui.cashOutTargetDetected,
+                            cashOutTargetSummary = ui.cashOutTargetSummary,
+                            timedAutoCashOutEnabled = ui.timedAutoCashOutEnabled,
+                            timedAutoCashOutSeconds = ui.timedAutoCashOutSeconds,
+                            gameAutoCashOutEnabled = d.config.gameAutoCashOutEnabled,
+                            gameAutoCashOutState = ui.gameAutoCashOutState,
+                            gameAutoCashOutStatus = ui.gameAutoCashOutStatus,
+                            gameAutoCashOutRequestedTarget = ui.gameAutoCashOutRequestedTarget ?: d.config.gameAutoCashOutTarget.takeIf { d.config.gameAutoCashOutEnabled },
+                            gameAutoCashOutVerifiedTarget = ui.gameAutoCashOutVerifiedTarget ?: ui.gameAutoCashOutTarget,
+                            gameAutoCashOutSource = ui.gameAutoCashOutSource,
+                            gameAutoCashOutConfidence = ui.gameAutoCashOutConfidence,
+                            gameAutoCashOutMessage = ui.gameAutoCashOutMessage,
+                            gameAutoCashOutWarning = ui.gameAutoCashOutWarning,
+                            gameExitAlarmEnabled = p.gameExitAlarmEnabled,
+                            recoveryState = ui.recoveryState,
+                            serviceConnected = ui.serviceConnected
+                        )
+                    )
+                    val recoveryMsg = ui.recoveryStatusMessage
+                    val isRecoveredNotice = recoveryMsg == "Session resumed" || recoveryMsg == "Game recovered"
+                    if (!exited && (ui.recoveryState.isInRecoveryFlow || isRecoveredNotice)) {
+                        val notifKey = "${ui.recoveryState.name}:${recoveryMsg ?: ui.statusLine}"
+                        if (notifKey != lastNotifiedRecoveryKey) {
+                            lastNotifiedRecoveryKey = notifKey
+                            ScreenEarnerOverlayService.updateStatusNotification(
+                                context = this@ScreenEarnerAccessibilityService,
+                                isRunning = ui.isRunning,
+                                statusLine = recoveryMsg ?: ui.statusLine
+                            )
+                        }
+                    } else if (!ui.recoveryState.isInRecoveryFlow && !isRecoveredNotice) {
+                        lastNotifiedRecoveryKey = null
+                    }
+                }
+        }
+    }
+
+    private class OverlayCoreData(
+        val ui: com.example.data.engine.EngineUiState,
+        val config: com.example.data.model.StrategyConfig,
+        val last: List<com.example.data.model.RoundRecord>,
+        val profit: Double,
+        val keepScreenAwake: Boolean
+    )
+
+    private class AlertOverlayToggles(
+        val alarmHighSignalEnabled: Boolean,
+        val preSignalEnabled: Boolean,
+        val alertSoundEnabled: Boolean,
+        val alertVibrationEnabled: Boolean,
+        val gameExitAlarmEnabled: Boolean
+    )
+
+    private class OverlayPrefsData(
+        val customStrategies: List<com.example.data.model.CustomPatternStrategy>,
+        val alarmHighSignalEnabled: Boolean,
+        val preSignalEnabled: Boolean,
+        val alertSoundEnabled: Boolean,
+        val alertVibrationEnabled: Boolean,
+        val gameExitAlarmEnabled: Boolean
+    )
+
+    /** Overlay stake -/+ : only while stopped. Step scales with the base stake. */
+    private fun stepBaseStake(dir: Int) {
+        if (engine.state.value.isRunning) return
+        serviceScope.launch {
+            val c = repository.getConfig()
+            val step = when {
+                c.baseStake >= 100 -> 50.0
+                c.baseStake >= 20 -> 10.0
+                else -> 1.0
+            }
+            val newBase = maxOf(1.0, c.baseStake + dir * step)
+            repository.saveConfig(c.copy(baseStake = newBase).normalized())
+            engine.syncStakeWithConfig(resetProgression = false)
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event == null || !::scheduler.isInitialized) return
+        val pkg = event.packageName?.toString()
+        val isWindowStateChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isWindowContentChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        if (!isWindowStateChanged && !isWindowContentChanged) return
+
+        val launcherExitMonitor = isWindowStateChanged &&
+            AccessibilityController.isLauncherPackage(pkg) &&
+            ::engine.isInitialized &&
+            engine.state.value.isRunning &&
+            engine.hasIdentifiedActiveGameSession() &&
+            !engine.isBetActionActive()
+        if (!launcherExitMonitor && AccessibilityController.isIgnoredSystemPackage(pkg, packageName)) return
+
+        val targetBounds = if (::engine.isInitialized) engine.activeTargetBounds() else null
+        val cashOutBounds = if (::engine.isInitialized) engine.activeCashOutScanBounds() else null
+
+        if (isWindowStateChanged) {
+            serviceScope.launch {
+                val imeVisible = AndroidAccessibilityPlatform(this@ScreenEarnerAccessibilityService).hasImeWindow()
+                val betPending = ::engine.isInitialized && engine.isBetActionActive()
+                val allowSamePkg = ::engine.isInitialized && !betPending && engine.state.value.isRunning
+                val scan = scheduler.onWindowEvent(
+                    packageName = pkg,
+                    isWindowStateChanged = true,
+                    isImeVisible = imeVisible,
+                    preferredBetPanelBounds = targetBounds,
+                    allowSamePackageWindowTransition = allowSamePkg,
+                    preferredCashOutPanelBounds = cashOutBounds,
+                    minSamePackageIntervalMs = 250L,
+                    allowLauncherExitCheck = launcherExitMonitor
+                )
+                if (scan != null) {
+                    engine.handleScreenEvent(scan)
+                }
+            }
+            return
+        }
+
+        // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running or clearing a bet lock
+        val betPending = ::engine.isInitialized && engine.isBetActionActive()
+        if (betPending) {
+            trailingContentScanJob?.cancel()
+            return
+        }
+        val shouldScanContent = ::engine.isInitialized && (
+            engine.state.value.isRunning ||
+                engine.state.value.handAutoBetEnabled ||
+                engine.hasActiveBetLock()
+            )
+        if (!shouldScanContent) return
+
+        serviceScope.launch {
+            val scan = scheduler.onContentChangedThrottled(
+                packageName = pkg,
+                preferredBetPanelBounds = targetBounds,
+                minIntervalMs = 350L,
+                preferredCashOutPanelBounds = cashOutBounds
+            )
+            if (scan != null) {
+                trailingContentScanJob?.cancel()
+                engine.handleScreenEvent(scan)
+            } else if (trailingContentScanJob?.isActive != true) {
+                trailingContentScanJob = serviceScope.launch {
+                    delay(240L)
+                    val trailingTarget = if (::engine.isInitialized) engine.activeTargetBounds() else targetBounds
+                    val trailingCashOut = if (::engine.isInitialized) engine.activeCashOutScanBounds() else cashOutBounds
+                    val followUp = scheduler.onContentChangedThrottled(
+                        packageName = pkg,
+                        preferredBetPanelBounds = trailingTarget,
+                        minIntervalMs = 220L,
+                        preferredCashOutPanelBounds = trailingCashOut
+                    )
+                    if (followUp != null) {
+                        engine.handleScreenEvent(followUp)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        recordLifecycleDiagnostic(
+            applicationContext,
+            "AccessibilityService.onConfigurationChanged",
+            "orientation=${newConfig.orientation} widthDp=${newConfig.screenWidthDp} heightDp=${newConfig.screenHeightDp}"
+        )
+        if (!::scheduler.isInitialized) return
+        serviceScope.launch {
+            val scan = scheduler.onOrientationChanged()
+            engine.handleScreenEvent(scan)
+        }
+    }
+
+    fun showFloatingHand() {
+        if (!exited) overlayManager?.show()
+    }
+
+    fun restoreOverlayAfterLaunch() {
+        if (!::repository.isInitialized) return
+        serviceScope.launch {
+            if (repository.getConfig().showFloatingHand && !exited) overlayManager?.show()
+        }
+    }
+
+    fun showAndExpandOverlay() {
+        overlayManager?.show()
+        overlayManager?.setExpanded(true)
+    }
+
+    fun hideFloatingHand() {
+        overlayManager?.hide()
+    }
+
+    override fun onInterrupt() {
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onInterrupt", "exited=$exited")
+        if (::engine.isInitialized) {
+            engine.onAccessibilityInterrupt("accessibility interrupted")
+        }
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onUnbind", "exited=$exited")
+        cleanup()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onDestroy", "exited=$exited")
+        cleanup()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun cleanup() {
+        stateObserverJob?.cancel()
+        trailingContentScanJob?.cancel()
+        overlayManager?.hide()
+        if (::engine.isInitialized) {
+            engine.detachAccessibility()
+        }
+        ScreenEarnerOverlayService.clearStatusNotification(this)
+        instance = null
+    }
+}

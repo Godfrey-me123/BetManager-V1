@@ -1,0 +1,88 @@
+BETMANAGER — FIX AUTO CASH OUT SWITCH: DETECT, TAP AND ENABLE BEFORE TARGET EDITING
+EXACT PROBLEM
+BetManager can now:
+• Select the game's Auto tab.
+• Visually detect the Auto Cash Out section.
+• Detect the multiplier target displayed in that section.
+However, it fails to activate the actual Auto Cash Out switch.
+The target field remains disabled because the switch is OFF.
+Do not spend time improving multiplier detection or Auto tab selection. Those parts are already working.
+The only priority is correctly identifying and activating the Auto Cash Out switch, then allowing the existing target-editing process to continue.
+1. LOCATE THE ACTUAL SWITCH
+Inspect the current implementation and identify why the switch is not being tapped.
+After selecting the Auto tab:
+1. Capture a fresh screenshot.
+2. OCR the visible Auto Cash Out label.
+3. Locate the switch visually associated with that label.
+4. Determine the switch bounds independently from the text label.
+5. Use the label's position and the game's visual layout to distinguish this switch from the separate Auto Bet switch.
+6. Identify the actual switch track and movable thumb.
+7. Determine whether the switch is ON or OFF.
+Do not assume the switch is an Accessibility node. It may be rendered inside a WebView or Canvas.
+Do not use the multiplier field's coordinates as the switch coordinates.
+Do not tap the Auto Bet switch.
+2. REMOVE OVERLAY INTERFERENCE BEFORE TAPPING
+Before dispatching the tap:
+1. Check whether the BetManager floating overlay overlaps the detected switch bounds.
+2. Temporarily hide or reposition the actual floating overlay if necessary.
+3. Preserve its previous position and visibility state.
+4. Confirm the switch area is physically unobstructed.
+5. Dispatch the tap through the existing authoritative touch controller.
+Do not merely exclude overlay pixels from OCR while leaving the physical overlay covering the switch.
+3. ACTUALLY TURN THE SWITCH ON
+Implement this exact state-dependent operation:
+• If the switch is already ON, do not tap it.
+• If the switch is OFF, tap its verified centre.
+• Wait for the game to respond.
+• Capture another screenshot.
+• Re-detect the switch and its thumb/track state.
+• Confirm that it changed from OFF to ON.
+If it remains OFF, investigate whether:
+• The tap missed the switch.
+• The detected bounds were incorrect.
+• The overlay intercepted the touch.
+• The game rejected the interaction.
+• The game requires a different interaction method.
+Allow a controlled retry only after fresh detection.
+Never blindly repeat taps because a second tap could turn a successfully enabled switch OFF.
+4. ONLY THEN EDIT THE TARGET
+Once the switch is verified ON:
+1. Detect the target input again.
+2. Confirm it is now enabled and editable.
+3. Enter the exact multiplier configured in BetManager settings.
+4. Apply the value.
+5. Read the displayed value back.
+6. Verify it matches the configured target.
+Do not report the target as successfully configured while the Auto Cash Out switch remains OFF.
+5. OVERLAY RESTORATION
+Keep the overlay hidden or repositioned throughout switch activation and target editing.
+Restore it only after:
+• Switch activation is verified.
+• Target editing is completed.
+• Target value is verified.
+Restore the original overlay state even if the operation fails or is cancelled.
+6. DIAGNOSTICS
+Add specific logs:
+• ACO_LABEL_FOUND
+• ACO_SWITCH_BOUNDS_FOUND
+• ACO_SWITCH_OFF
+• ACO_SWITCH_TAP_DISPATCHED
+• ACO_SWITCH_ON_VERIFIED
+• ACO_SWITCH_TAP_MISSED
+• ACO_SWITCH_STILL_OFF
+• ACO_SWITCH_OCCLUDED
+• ACO_TARGET_UNLOCKED
+• ACO_TARGET_EDIT_VERIFIED
+Include detected switch bounds, tap coordinates and before/after state in diagnostic logs.
+Do not log ACO_SWITCH_ON_VERIFIED unless a fresh screen scan confirms the ON state.
+7. STRICT SCOPE
+• Inspect the actual current source before editing.
+• Preserve working Auto tab selection.
+• Preserve working multiplier detection and target-entry code.
+• Correct only switch identification, switch activation, overlay interference and the required execution sequence.
+• Reuse existing OCR, visual scanning, calibration and touch infrastructure.
+• Do not create another automation controller.
+• Do not modify normal betting, stake progression, recovery, Take More, Loss Protection or Safety Zone.
+• Test the actual interaction on the game where possible.
+ACCEPTANCE CONDITION
+The feature is complete only when BetManager selects Auto, finds the actual Auto Cash Out switch, removes overlay interference, turns the switch ON, visually verifies ON, confirms that the target input becomes editable, enters the user's configured multiplier and verifies the saved value.

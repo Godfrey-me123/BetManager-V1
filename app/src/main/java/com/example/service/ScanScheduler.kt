@@ -1,0 +1,189 @@
+package com.example.service
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class ScanReason {
+    START_S1,
+    PRE_BET_S2,
+    CONFIRM_S3,
+    HEARTBEAT_S4,
+    CONTEXT_CHANGE_S5
+}
+
+/**
+ * Controlled ScanScheduler (Section 3, Rule R4, Test T9).
+ * Full scans happen ONLY on:
+ * - S1: User presses Start
+ * - S2: Right before each bet attempt
+ * - S3: Confirming bet acceptance (max 3 polls @ 150ms)
+ * - S4: Slow heartbeat every 5 seconds while running
+ * - S5: Foreground package change, rotation, or keyboard close
+ *
+ * Ignores per-event content-changed storms and runs scanning off the main thread.
+ */
+class ScanScheduler(
+    private val platform: DriverPlatform,
+    private val scanDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val heartbeatIntervalMs: Long = 5000L,
+    private val timeProvider: () -> Long = { System.currentTimeMillis() },
+    /** Optional OCR fallback: may only ADD missing evidence to the map. Null = behaviour unchanged. */
+    private val ocrEnricher: (suspend (ScreenMap) -> ScreenMap)? = null
+) {
+    private var heartbeatJob: Job? = null
+    private var lastObservedPackage: String = ""
+    private var lastImeState: Boolean = false
+    private var lastScanAtMs: Long = 0L
+
+    val isHeartbeatActive: Boolean
+        get() = heartbeatJob?.isActive == true
+
+    var lastScreenMap: ScreenMap? = null
+        private set
+
+    var totalScansExecuted: Int = 0
+        private set
+
+    fun currentTimeMs(): Long = timeProvider()
+
+    fun startHeartbeat(
+        scope: CoroutineScope,
+        intervalMs: Long = heartbeatIntervalMs,
+        preferredBetPanelBoundsProvider: (() -> RectBounds?)? = null,
+        preferredCashOutPanelBoundsProvider: (() -> RectBounds?)? = null,
+        activeRecoveryProvider: (() -> Boolean)? = null,
+        recoveryIntervalMs: Long = 750L,
+        missingGameProvider: (() -> Boolean)? = null,
+        missingGameIntervalMs: Long = 5000L,
+        onHeartbeatScan: suspend (ScreenMap) -> Unit
+    ) {
+        stopHeartbeat()
+        val effectiveInterval = intervalMs.coerceAtLeast(1500L)
+        val fastRecoveryInterval = recoveryIntervalMs.coerceAtLeast(300L)
+        val missingSlowInterval = missingGameIntervalMs.coerceAtLeast(3000L)
+        heartbeatJob = scope.launch {
+            while (isActive) {
+                val recovering = activeRecoveryProvider?.invoke() == true
+                val gameMissing = missingGameProvider?.invoke() == true
+                val waitMs = when {
+                    recovering -> minOf(effectiveInterval, fastRecoveryInterval)
+                    gameMissing -> maxOf(effectiveInterval, missingSlowInterval)
+                    else -> effectiveInterval
+                }
+                delay(waitMs)
+                val map = runScan(
+                    reason = ScanReason.HEARTBEAT_S4,
+                    preferredBetPanelBounds = preferredBetPanelBoundsProvider?.invoke(),
+                    preferredCashOutPanelBounds = preferredCashOutPanelBoundsProvider?.invoke()
+                )
+                onHeartbeatScan(map)
+            }
+        }
+    }
+
+    fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
+    suspend fun runScan(
+        reason: ScanReason,
+        preferredBetPanelBounds: RectBounds? = null,
+        preferredCashOutPanelBounds: RectBounds? = null,
+        skipOcr: Boolean = false
+    ): ScreenMap = withContext(scanDispatcher) {
+        val a11yMap = when {
+            preferredCashOutPanelBounds != null -> platform.scanScreenWithPanels(
+                preferredBetPanelBounds = preferredBetPanelBounds,
+                preferredCashOutPanelBounds = preferredCashOutPanelBounds
+            )
+            preferredBetPanelBounds != null -> platform.scanScreenWithPanel(preferredBetPanelBounds)
+            else -> platform.scanScreen()
+        }
+        val map = if (skipOcr) {
+            a11yMap
+        } else {
+            ocrEnricher?.let { enrich ->
+                try {
+                    enrich(a11yMap)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    a11yMap // OCR is a best-effort supplement; never break the accessibility scan
+                }
+            } ?: a11yMap
+        }
+        lastScreenMap = map
+        lastObservedPackage = map.packageName
+        lastImeState = map.hasImeWindow
+        lastScanAtMs = timeProvider()
+        totalScansExecuted++
+        map
+    }
+
+    private var lastContentDispatchAtMs: Long = 0L
+
+    /**
+     * Evaluates incoming AccessibilityEvents without causing scan storms (Section 3).
+     * Content-changed events are ignored in onWindowEvent unless a context shift (package/keyboard)
+     * or an explicitly requested same-package window transition during active monitoring occurred.
+     */
+    suspend fun onWindowEvent(
+        packageName: String?,
+        isWindowStateChanged: Boolean,
+        isImeVisible: Boolean,
+        preferredBetPanelBounds: RectBounds? = null,
+        allowSamePackageWindowTransition: Boolean = false,
+        preferredCashOutPanelBounds: RectBounds? = null,
+        minSamePackageIntervalMs: Long = 250L,
+        allowLauncherExitCheck: Boolean = false
+    ): ScreenMap? {
+        val isLauncher = allowLauncherExitCheck && AccessibilityController.isLauncherPackage(packageName)
+        if (!isLauncher && AccessibilityController.isIgnoredSystemPackage(packageName, platform.ownPackageName)) {
+            return null
+        }
+
+        val packageChanged = !packageName.isNullOrBlank() && packageName != lastObservedPackage
+        val keyboardClosed = lastImeState && !isImeVisible
+        val samePackageWindowShift = allowSamePackageWindowTransition &&
+            !packageName.isNullOrBlank() &&
+            (timeProvider() - lastScanAtMs) >= minSamePackageIntervalMs.coerceAtLeast(50L)
+
+        return if (isWindowStateChanged && (packageChanged || keyboardClosed || samePackageWindowShift)) {
+            runScan(ScanReason.CONTEXT_CHANGE_S5, preferredBetPanelBounds, preferredCashOutPanelBounds)
+        } else {
+            // Section 3: Ignore content-changed events and avoid continuous scanning.
+            null
+        }
+    }
+
+    /**
+     * Live throttled scan for TYPE_WINDOW_CONTENT_CHANGED while actively monitoring or locked on a bet,
+     * ensuring fast crash multipliers and pattern triggers aren't skipped between 5s heartbeats.
+     */
+    suspend fun onContentChangedThrottled(
+        packageName: String?,
+        preferredBetPanelBounds: RectBounds? = null,
+        minIntervalMs: Long = 900L,
+        preferredCashOutPanelBounds: RectBounds? = null
+    ): ScreenMap? {
+        if (AccessibilityController.isIgnoredSystemPackage(packageName, platform.ownPackageName)) {
+            return null
+        }
+        val now = timeProvider()
+        if ((now - lastScanAtMs) < minIntervalMs || (now - lastContentDispatchAtMs) < minIntervalMs) {
+            return null
+        }
+        lastContentDispatchAtMs = now
+        return runScan(ScanReason.CONTEXT_CHANGE_S5, preferredBetPanelBounds, preferredCashOutPanelBounds)
+    }
+
+    suspend fun onOrientationChanged(): ScreenMap =
+        runScan(ScanReason.CONTEXT_CHANGE_S5)
+}

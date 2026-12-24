@@ -1,0 +1,47 @@
+BETMANAGER — TASK 07: CORRECT FALSE GAME EXIT, RECOVERY AND GAME
+IDENTITY
+
+OBJECTIVE Prevent temporary loading, redraw, reconnect, keyboard, or
+accessibility gaps from being misinterpreted as a confirmed game exit.
+Preserve the correct game session and prevent data mixing between
+games/platforms.
+
+SOURCE FILES - GameSessionRecoveryManager.kt - AutomationEngine.kt -
+AccessibilityController.kt - GameAdapters.kt - AutoTouchDriver.kt
+
+INVESTIGATION Trace all transitions into GAME_MISSING/recovery,
+loading/error classification, exit-alarm confirmation, game identity
+resolution, host matching, and session restoration. Inspect
+hasActiveRecoveryFlow() and determine whether it reflects the real state
+or returns a constant.
+
+REQUIRED CHANGES 1. Distinguish confirmed game exit from temporary
+loading, browser redraw, reconnect, missing accessibility nodes,
+keyboard visibility, permission controller, and navigation. 2. Apply a
+bounded grace/confirmation period to transient loading and reconnect
+states. 3. Do not immediately declare GAME_MISSING for a temporary
+loading/redraw state. 4. Preserve the active game session during
+temporary interruptions. 5. Resume only the matching game session when
+the same game returns. 6. Do not infer Aviator solely from a BetPawa,
+Betway, or other provider identity. 7. Prefer explicit game URL and
+game-specific evidence. 8. Correct host matching so unrelated domains
+sharing a suffix such as co.tz are not considered the same host. 9.
+Correct hasActiveRecoveryFlow() if it is a constant stub; read the
+actual recovery state. 10. Do not add automatic lobby navigation or game
+reopening unless explicitly supported by the existing design and
+separately approved.
+
+PRESERVE Keep successful v25 session restoration, existing valid game
+detection, alarm behaviour for confirmed exits, and game-specific
+progression separation. Do not replace the recovery manager with a new
+state machine.
+
+TESTS - Temporary loading does not immediately cause GAME_MISSING. -
+Confirmed exit enters recovery after the intended confirmation. -
+Keyboard/permission-controller visibility does not falsely exit the
+game. - Same game restores the correct session. - Different games do not
+share progression/session. - Domains sharing a public suffix are not
+treated as the same host. - Recovery guard reports the actual state.
+
+DELIVERABLE List exact state transitions corrected, files changed, tests
+run, and build result.

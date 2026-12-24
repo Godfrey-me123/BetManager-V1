@@ -1,0 +1,309 @@
+BETMANAGER — FEATURE: INDEPENDENT AUTOMATIC GAME ACO SETUP + BETTING ENGINE RELIABILITY
+PRIMARY OBJECTIVE
+Correct the relationship between external Game Auto Cash Out configuration and BetManager's betting/cashout automation.
+The current implementation successfully detects the Auto tab, activates the external Auto Cash Out switch and edits the configured multiplier. However, this setup is incorrectly attached to the cashout hand and timed cashout functionality.
+This architecture is wrong.
+We need two independent responsibilities:
+SYSTEM A — AUTOMATIC GAME ACO CONFIGURATION
+• Detect the game UI.
+• Detect the betting area and Auto Cash Out controls.
+• Select the Auto tab when necessary.
+• Enable the external Auto Cash Out switch.
+• Set the multiplier to the exact value configured in BetManager settings.
+• Verify the switch and target.
+• Notify the betting engine when configuration is ready.
+SYSTEM B — NORMAL BETTING AND RECOVERY
+• Use the existing betting hand and betting executor.
+• Follow saved strategies.
+• Place bets only during valid betting phases.
+• Handle confirmed wins and losses.
+• Apply existing recovery progression correctly.
+• Reset stake after confirmed wins according to existing settings.
+• Never place bets during flight or outside authorised strategies.
+These systems must be independent, but coordinated through one shared game-state and configuration-readiness interface.
+
+───
+
+PHASE 1 — REMOVE THE WRONG DEPENDENCY
+Inspect the existing implementation, especially:
+• AutoTouchDriver.kt
+• BetSequence.kt
+• AutomationEngine.kt
+• AccessibilityController.kt
+• ScreenEarnerAccessibilityService.kt
+• FloatingHandsOverlayManager.kt
+• CrashMonitorTracker.kt
+• BetManagerViewModel.kt
+• Existing timed cashout and cashout-hand classes.
+• Existing Game Auto Cash Out configuration methods.
+Find why setting the external game's Auto Cash Out target is attached to the cashout hand or timed cashout execution.
+Identify all calls, dependencies, callbacks and state variables that create this connection.
+Required correction
+Remove the dependency between:
+1. External Game Auto Cash Out configuration.
+2. BetManager's cashout hand.
+3. BetManager's timed cashout functionality.
+The external Game Auto Cash Out configuration must work without activating, displaying or depending on the cashout hand.
+Do not let timed cashout control the external game's Auto Cash Out switch or target field.
+Important: Do not accidentally disable the game's external Auto Cash Out feature when disabling BetManager's internal cashout functions.
+
+───
+
+PHASE 2 — CREATE AN INDEPENDENT AUTOMATIC ACO SETUP FLOW
+Create or repair an independent configuration workflow using the existing detection, OCR, calibration and touch infrastructure.
+It must start automatically when:
+• A supported game is detected.
+• The game UI becomes available.
+• The relevant betting area is detected.
+• The game is reopened after an exit.
+• The external Auto Cash Out configuration is found to be missing, OFF or different from the configured target.
+Do not wait for a betting signal.
+Do not wait for the user to drag the cashout hand.
+Do not wait for the first bet.
+Do not require timed cashout to be enabled.
+Automatic execution sequence
+1. Detect the active game and its game viewport.
+2. Detect the relevant betting panel.
+3. Detect the Auto tab.
+4. Select the Auto tab when necessary and permitted.
+5. Detect the Auto Cash Out label and its actual switch.
+6. Check the switch state.
+7. If OFF, enable it.
+8. Verify that it is ON.
+9. Read the desired multiplier from the existing BetManager setting.
+10. Detect the now-editable target field.
+11. Enter the configured multiplier.
+12. Verify the displayed target value.
+13. Mark Game ACO configuration READY.
+14. Notify the existing betting engine that the required configuration is ready.
+Do not mark READY based on attempted taps or text entry.
+The final switch state and multiplier must be independently verified.
+
+───
+
+PHASE 3 — AUTOMATIC RECHECK AND RECONFIGURATION
+ACO setup must not happen only once.
+It must be checked whenever the game is detected or its configuration may have changed.
+Required behaviour:
+• On initial game detection, automatically configure ACO.
+• When the game is exited, invalidate the active game's readiness state.
+• When the game is reopened, detect it again and automatically restore the required ACO configuration.
+• When the relevant betting panel changes, recheck its configuration.
+• When the Auto Cash Out switch is OFF, turn it ON and verify.
+• When the external target differs from the BetManager setting, correct it and verify.
+• When the setting is already correct and ON, do not unnecessarily toggle or rewrite it.
+• If detection confidence is lost, perform a fresh scan.
+• If configuration fails, notify the user and do not report READY.
+Use the existing game/session identification system to avoid confusing one game's settings with another.
+Maintain separate configuration status for different games and betting panels where required.
+Avoid endless scanning, duplicate configuration tasks and repeated tapping.
+Use one controlled configuration worker with cancellation and retry protection.
+
+───
+
+PHASE 4 — OVERLAY AND CASHOUT HAND INDEPENDENCE
+The external ACO configuration must not use the cashout hand.
+During configuration:
+• Temporarily hide or reposition the BetManager overlay if it blocks a target.
+• Ensure the Auto Cash Out switch can receive the tap.
+• Ensure the target input can receive focus and keyboard input.
+• Keep the overlay out of the way until configuration and verification finish.
+• Restore the overlay safely afterward.
+Do not permanently remove the betting hand.
+Do not let the floating hand intercept configuration taps.
+Do not use the cashout hand's position as the target field's coordinates.
+Do not make the ACO configuration dependent on cashout hand visibility.
+Internal cashout separation
+Disable the unwanted internal cashout and timed cashout execution paths as requested.
+Inspect every call site before changing them.
+Preserve the external game's Auto Cash Out configuration.
+Do not delete unrelated cashout infrastructure if it is shared with another necessary operation.
+The external game ACO switch and target must remain functional independently of internal timed cashout.
+
+───
+
+PHASE 5 — BETTING HAND MUST REMAIN FULLY FUNCTIONAL
+After removing the incorrect dependency, inspect and test the existing betting hand.
+It must continue to work correctly.
+Do not replace the existing betting system or create a second executor.
+Strategy authorisation
+The betting hand may execute only when an existing enabled strategy produces a valid signal.
+Rules:
+• No strategy signal = no bet.
+• Disabled strategy = no bet.
+• Unverified game state = no bet.
+• Unknown game phase = no bet.
+• Game in flight = no bet.
+• Betting window closed = no bet.
+• Configuration required but not verified = no bet.
+• An unresolved previous bet = no new bet.
+Never allow the ACO configuration worker to initiate bets.
+Never allow an ACO setup success event to bypass strategy authorisation.
+Correct game phase detection
+Before every bet:
+1. Confirm the active game.
+2. Confirm the correct betting panel.
+3. Confirm that betting is currently open.
+4. Confirm the round has not entered flight.
+5. Confirm the strategy signal is still valid.
+6. Confirm the stake is ready and matches the calculated stake.
+7. Confirm there is no unresolved previous bet.
+8. Dispatch the bet through the existing authoritative betting executor.
+Do not tap the shared game button using stale state.
+Remember that the same physical game button may mean BET, CANCEL or CASHOUT depending on the game phase.
+Its action must always be derived from fresh verified state.
+Never place a new bet during flight.
+
+───
+
+PHASE 6 — LOSS RECOVERY AND WIN RESET MUST WORK CORRECTLY
+Inspect the existing stake progression and settlement implementation.
+Preserve the configured recovery behaviour and correct any regressions caused by the ACO separation.
+After a confirmed loss
+• Identify the actual accepted stake of the losing bet.
+• Apply the existing configured recovery progression.
+• Calculate the next stake correctly.
+• Do not lose the recovery sequence when the game is exited or reopened.
+• Do not use an old cached stake.
+• Do not advance progression for a bet that was never placed.
+• Do not advance progression for an unresolved outcome.
+After a confirmed win
+• Record the confirmed win exactly once.
+• Reset the next stake to the configured base stake when resetAfterWin is enabled.
+• Do not continue an old loss progression after a qualifying confirmed win.
+• Do not wait for a separate cashout hand or timed cashout event to recognise the confirmed game result.
+Settlement safety
+• One bet must have one authoritative settlement.
+• Do not settle the same bet twice.
+• Do not treat a timeout as a confirmed loss.
+• Do not treat an unconfirmed result as a win.
+• Preserve pending settlement protection.
+• Never allow a new bet while the previous bet's outcome remains unresolved.
+The ACO setup workflow must not modify the recovery ledger or stake progression.
+
+───
+
+PHASE 7 — AVOID MISSED BETTING OPPORTUNITIES WITHOUT UNSAFE BETS
+Improve coordination so the app does not miss valid opportunities because the ACO setup worker or an old cashout task is unnecessarily blocking the betting engine.
+Requirements:
+• Run ACO setup immediately after game detection.
+• Do not wait for a betting strategy signal to configure ACO.
+• Do not restart configuration when an already verified configuration is still valid.
+• Avoid blocking the betting executor with unnecessary scanning or UI work.
+• Notify the betting engine immediately after successful configuration.
+• Cancel stale configuration work when the game changes.
+• Avoid duplicate tasks for the same game and panel.
+• Keep state transitions synchronised.
+However, never prioritise speed over safety.
+Never place a bet during flight, outside a valid strategy signal, with an incorrect stake, or while the previous bet is unresolved.
+The goal is to avoid missed legitimate betting opportunities, not to force bets into unsafe conditions.
+
+───
+
+PHASE 8 — SINGLE AUTHORITATIVE ARCHITECTURE
+Maintain this separation:
+Game ACO configuration worker
+• Detects.
+• Selects.
+• Enables.
+• Edits.
+• Verifies.
+• Reports readiness.
+Strategy engine
+• Decides whether a betting signal is valid.
+Betting executor
+• Executes authorised bets.
+Existing touch controller
+• Performs the actual touch interactions.
+Game-state and settlement system
+• Tracks phases, accepted bets, wins and losses.
+Use shared state and clear interfaces between these components.
+Do not introduce:
+• A second betting engine.
+• A second touch driver.
+• A second recovery calculator.
+• Competing timed tasks.
+• Duplicate game-state sources.
+• ACO logic inside the cashout hand.
+Make the ACO worker independent without allowing it to become another betting controller.
+
+───
+
+PHASE 9 — TESTING
+Test the following scenarios.
+External ACO setup
+1. Game opens with Auto Cash Out OFF.
+2. Game opens with Auto Cash Out ON and correct target.
+3. Game opens with Auto Cash Out ON but incorrect target.
+4. Auto tab initially inactive.
+5. Game exits and reopens.
+6. Target configuration is lost after reopening.
+7. Overlay blocks the switch.
+8. Overlay blocks the target input.
+9. ACO setup succeeds without the cashout hand.
+10. ACO setup succeeds while timed cashout is disabled.
+11. Repeated game detection does not create duplicate setup workers.
+12. ACO failure produces the correct warning.
+Betting hand
+13. Valid strategy signal during betting window.
+2. No strategy signal.
+3. Strategy disabled.
+4. Game already in flight.
+5. Betting window closed.
+6. Incorrect calculated stake displayed.
+7. Bet accepted and confirmed lost.
+8. Recovery stake calculated correctly.
+9. Bet accepted and confirmed won.
+10. Base stake reset after win when enabled.
+11. No bet placed.
+12. Unresolved bet.
+13. Game exits while settlement is pending.
+14. Game reopens with recovery state preserved.
+15. Strategy signal occurs immediately after ACO becomes READY.
+16. ACO setup and betting tasks run without competing touch actions.
+Test the actual device/game interaction where possible. Separate simulated tests from real-device results.
+
+───
+
+PHASE 10 — FINAL REPORT
+Report:
+1. Why ACO setup was attached to the cashout hand and timed cashout.
+2. Exact dependencies removed.
+3. Exact internal cashout/timed cashout paths disabled.
+4. How independent ACO configuration starts.
+5. How game exit and reopening trigger reconfiguration.
+6. How ACO readiness is communicated to the betting engine.
+7. How betting hand behaviour was preserved.
+8. How loss progression and win reset were tested.
+9. How duplicate tasks and conflicting touch actions were prevented.
+10. Exact files modified.
+11. Test results.
+12. Build and compilation results.
+13. Remaining limitations.
+Do not claim successful testing without actual evidence.
+STRICT DEVELOPMENT RULES
+• Inspect the actual current project first.
+• Correct the existing implementation instead of rebuilding.
+• Preserve working Auto tab detection, switch activation and target editing.
+• Remove only the incorrect dependency on cashout hand and timed cashout.
+• Do not disable the external game's Auto Cash Out feature.
+• Do not remove the betting hand.
+• Do not change unrelated strategy logic.
+• Do not weaken game-phase verification.
+• Do not bypass strategy authorisation.
+• Do not allow betting during flight.
+• Do not advance recovery on unconfirmed outcomes.
+• Do not reset recovery on game exit.
+• Do not create competing automation controllers.
+• Complete this feature and test it before moving to another feature.
+FINAL ACCEPTANCE CONDITIONS
+A. Independent configuration
+BetManager detects a game and automatically configures external Game Auto Cash Out without waiting for a betting signal, cashout hand or timed cashout.
+B. Repeated configuration
+Every time the game is exited and reopened, BetManager detects the game again and checks whether Auto Cash Out needs configuration. It restores the configured ON state and target when necessary.
+C. Betting independence
+Disabling the internal cashout hand and timed cashout does not disable external Game Auto Cash Out setup.
+D. Betting reliability
+The existing betting hand continues to place authorised bets, recover correctly after confirmed losses and reset after confirmed wins.
+E. Absolute betting safety
+No bets during flight, no bets outside enabled strategy signals, no bets with incorrect stakes and no new bets while a previous outcome remains unresolved.

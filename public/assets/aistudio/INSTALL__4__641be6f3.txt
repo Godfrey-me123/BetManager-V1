@@ -1,0 +1,21 @@
+BetManager (betmanager_10) - OCR fallback + Betway + Auto Cash Out verification.
+NOT compiled, NOT run (no Android SDK / no network in my workspace). Static checks only (brace balance, signatures read by eye).
+Copy each .txt to the path below, dropping ".txt". Root = app/
+
+NEW  (src/main/java/com/example/service/ocr/)
+  OcrModels.kt  OcrNumberParser.kt  SwitchVisualAnalyzer.kt  OcrScreenInterpreter.kt  OcrMapEnricher.kt  OcrFallbackReader.kt
+NEW TEST (src/test/java/com/example/)
+  OcrEvidenceTest.kt
+CHANGED
+  src/main/java/com/example/service/ScreenMap.kt                      (+autoCashOutStateSource, autoCashOutTargetSource, ocrEvidence; defaults keep old code compiling)
+  src/main/java/com/example/service/ScanScheduler.kt                  (optional ocrEnricher param, default null = unchanged)
+  src/main/java/com/example/service/ScreenEarnerAccessibilityService.kt (builds reader+enricher, passes to ScanScheduler)
+  src/main/java/com/example/service/AccessibilityController.kt        (Betway site name, ZAR/BWP, additive balance fallback only when legacy rules find nothing)
+  src/main/java/com/example/data/engine/GameAdapters.kt               (Betway in AviatorGameAdapter; BetPawa rules untouched)
+  src/main/java/com/example/data/engine/BetSequence.kt                (abort message distinguishes OFF vs unverifiable, shows source/conflicts; logic unchanged)
+  src/main/java/com/example/data/engine/CrashMonitorTracker.kt        (4 s duplicate-crash guard)
+  src/main/res/xml/accessibility_service_config.xml                   (+ android:canTakeScreenshot="true")
+  build.gradle.kts                                                    (+ com.google.mlkit:text-recognition:16.0.1)
+Full diff: CHANGES.diff.txt.  After installing, re-enable the accessibility service once (the new screenshot flag only applies after re-enabling).
+
+NOT touched: strategy, stake calc, Martingale, recovery, timed cash-out, hand/overlay, notifications, DB, settlement logic.

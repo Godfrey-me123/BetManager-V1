@@ -1,0 +1,210 @@
+URGENT BETMANAGER FIX — RESET TO BASE IMMEDIATELY AFTER EVERY WIN, DOUBLE AFTER EVERY CONSECUTIVE LOSS
+
+CRITICAL PROBLEM
+
+BetManager is incorrectly retaining an elevated recovery stake after a winning round. This is a severe stake progression bug.
+
+I want the stake progression to follow one simple, strict rule:
+
+- WON = immediately reset to base stake.
+- LOST = double the stake just placed.
+- Consecutive losses = continue doubling from the previous actual stake.
+- Any confirmed win breaks the loss sequence and resets progression.
+
+Do not allow recovery deficit, previous accumulated losses, partial recovery or an old pending stake to override this rule.
+
+1. REQUIRED STAKE PROGRESSION
+
+Example with a base stake of 20:
+
+Round | Actual stake | Result | Next stake
+1     | 20           | LOST   | 40
+2     | 40           | LOST   | 80
+3     | 80           | LOST   | 160
+4     | 160          | WON    | 20
+5     | 20           | LOST   | 40
+6     | 40           | WON    | 20
+
+Another example:
+
+Round | Actual stake | Result | Next stake
+1     | 50           | LOST   | 100
+2     | 100          | WON    | 50
+3     | 50           | LOST   | 100
+
+This behaviour must be consistent in every betting path.
+
+2. FIX THE SOURCE OF TRUTH
+
+Inspect "StakeCalculator.kt" and every place where the next stake is calculated, stored, restored or reused.
+
+The progression must use:
+
+- The original configured base stake.
+- The actual stake placed in the previous confirmed bet.
+- The confirmed outcome of that bet.
+
+Required logic:
+
+On confirmed WIN:
+
+- Set next stake to the original base stake immediately.
+- Set "consecutiveLosses = 0".
+- Set "recoveryDeficit = 0".
+- Clear any stale elevated recovery stake.
+- Persist the reset before another bet can be prepared.
+- Do not wait for accumulated losses to be recovered.
+- Do not preserve the previous stake because of partial recovery.
+
+On confirmed LOSS:
+
+- Set next stake to twice the actual stake placed in that losing bet.
+- Increment consecutive loss count exactly once.
+- Preserve the existing configured stop-after-N-losses setting.
+- Persist the updated progression before another bet can be prepared.
+
+Use the actual stake of the confirmed losing bet, not a stale calculated value or an older recovery value.
+
+3. PREVENT OLD STAKE FROM RETURNING
+
+Trace all possible sources of stale stake values:
+
+- In-memory recovery state.
+- Database progression records.
+- Pending settlement records.
+- Prepared stake fast path.
+- Cached stake values.
+- ViewModel state.
+- AutomationEngine state.
+- App restart restoration.
+- Delayed outcome callbacks.
+- Manual outcome resolution.
+
+After a confirmed win, none of these paths may restore the old elevated recovery stake.
+
+Ensure that a late callback from an earlier loss cannot overwrite a newer confirmed win reset.
+
+Use reliable bet identity and progression ordering to prevent stale updates.
+
+4. SETTLEMENT MUST COMPLETE BEFORE THE NEXT STAKE IS USED
+
+Never prepare or place another bet while a previous bet is unresolved.
+
+When an outcome is confirmed:
+
+1. Identify the exact accepted bet.
+2. Apply its result exactly once.
+3. Update and persist stake progression.
+4. Verify the updated progression.
+5. Only then allow another qualifying strategy signal to prepare a bet.
+
+A pending win must remain eligible for balance and win-evidence verification even if the round number has advanced.
+
+Do not guess outcomes from timeouts.
+
+Do not treat a timeout or missed event as a loss.
+
+5. AUDIT ALL STAKE CALCULATION PATHS
+
+Search the entire project for:
+
+- "onWin"
+- "onLoss"
+- "resetAfterWin"
+- "consecutiveLosses"
+- "recoveryDeficit"
+- "currentStake"
+- "baseStake"
+- "nextStake"
+- "previousStake"
+- "pendingSettlementBets"
+- Stake persistence and restoration functions.
+
+Identify every location that can override the stake after a confirmed outcome.
+
+Do not fix only one function while another execution path continues restoring an old stake.
+
+6. REQUIRED TESTS
+
+Implement and run tests proving:
+
+1. Base 20 + WIN -> next stake 20.
+2. Base 20 + LOSS -> next stake 40.
+3. Stake 40 + LOSS -> next stake 80.
+4. Stake 80 + WIN -> next stake 20.
+5. Stake 160 + WIN -> next stake 20.
+6. Win with non-zero recovery deficit -> next stake 20.
+7. Win below 2x -> next stake 20.
+8. Loss after a reset -> double from base.
+9. Restart after a confirmed win -> restored stake is base.
+10. Late callback from an older loss cannot overwrite a newer win reset.
+11. Duplicate settlement cannot double the progression.
+12. Pending settlement blocks another bet until the result is applied.
+
+7. STRICT CHANGE CONTROL
+
+- Inspect the actual project before editing.
+- Identify the exact cause of the old stake being reused.
+- Fix all affected paths.
+- Preserve the existing strategy signals and betting conditions.
+- Preserve the existing percentage-growth calculation.
+- Preserve the configured stop-after-N-losses setting.
+- Preserve existing UI and unrelated functionality.
+- Do not add a new recovery algorithm.
+- Do not introduce unrelated features.
+- Do not replace working architecture unnecessarily.
+
+8. FINAL REPORT
+
+Show:
+
+1. Exact root cause.
+2. Every modified file and its project path.
+3. The old incorrect progression and corrected progression.
+4. How stale stake restoration is prevented.
+5. Test results.
+6. Actual compilation result.
+
+Do not claim tests passed unless they were actually executed.
+
+FINAL RULE: A confirmed win ALWAYS resets the next stake to the original base stake. A confirmed loss ALWAYS doubles the actual stake placed in that losing round. The next bet must use the latest persisted progression, never a stale recovery stake.
+
+---
+
+CRITICAL CLARIFICATION — USE THE CURRENT BET'S ACTUAL STAKE AND OUTCOME
+
+The source of truth for stake progression must be the current accepted bet that has just finished, not an older bet, cached stake, previous recovery record or stale pending settlement.
+
+For every completed round:
+
+1. Identify the exact current accepted bet using its unique bet/attempt ID.
+2. Read the actual stake that was placed for that bet.
+3. Confirm the actual outcome of that same bet using its crash and settlement evidence.
+4. Calculate the next stake from that current bet's actual stake and confirmed outcome.
+
+Required rules
+
+- Current bet WON: Immediately reset the next stake to the original configured base stake.
+- Current bet LOST: Double the actual stake placed in that current losing bet.
+- Current bet unresolved: Do not calculate or place another bet yet.
+- NO BET: Do not change stake progression.
+
+Examples
+
+Current bet | Current result | Next stake
+20          | LOST           | 40
+40          | LOST           | 80
+80          | WON            | Base stake (20)
+20          | LOST           | 40
+40          | WON            | Base stake (20)
+
+Prevent stale data
+
+- Never calculate the next stake from an older bet when a newer accepted bet has completed.
+- Never allow an old delayed callback to overwrite progression already updated by a newer confirmed outcome.
+- Never use a pending bet's old stake as the current stake after that bet has been resolved.
+- Store the actual placed stake against each bet ID.
+- Apply each outcome to its matching bet only once.
+- Persist the new progression before allowing the next bet.
+
+Important: The current crash determines the current round's outcome. The actual stake of that same round determines the next progression after a loss. A win resets to base regardless of previous recovery deficit.

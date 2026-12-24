@@ -1,0 +1,57 @@
+BETMANAGER — TASK 04: IMMEDIATELY PRE-EDIT THE NEXT STAKE AFTER VERIFIED
+SETTLEMENT
+
+OBJECTIVE Immediately after a verified loss (and after any other outcome
+that changes the intended next stake), send the newly calculated
+authoritative stake to the game’s stake input field. The floating BET
+hand and website input must show the same amount before the next
+qualifying strategy signal arrives.
+
+SOURCE FILES TO INSPECT - AutomationEngine.kt - StakeCalculator.kt -
+BetSequence.kt - AutoTouchDriver.kt - FloatingHandsOverlayManager.kt -
+BetManagerRepository.kt - GameSessionModels.kt
+
+INVESTIGATION Trace the production path from applyOutcome() through
+progression persistence, floating-hand publication, maybePreEditStake(),
+synchronizeStakeField(), and the next BetSequence. Identify why
+post-settlement editing currently waits for a later screen scan or
+pre-edit scheduling.
+
+REQUIRED CHANGES 1. After a verified settlement changes progression,
+save the new authoritative stake first. 2. Publish that same value
+immediately to the floating BET hand. 3. Request immediate stake-field
+synchronization using the existing
+AutoTouchDriver.synchronizeStakeField(). 4. Reuse sequenceMutex,
+fieldSyncMutex, existing cancellation/handover logic, accessibility
+ACTION_SET_TEXT, and read-back verification. 5. Do not hold
+progressionLock while performing screen operations or waiting for
+accessibility responses. 6. Use a fresh valid ScreenMap and confirm the
+same game/session is active. 7. Coalesce queued edits: if progression
+changes while an edit is pending, the newest authoritative stake
+supersedes older queued values. 8. An old pre-edit must never overwrite
+a newer stake. 9. If the field is unavailable or screen unsafe, retain a
+pending synchronization requirement and retry on the next valid scan.
+10. Never claim the field is synchronized until read-back confirms it.
+11. Do not edit while an earlier accepted bet is unresolved or the game
+panel is unsafe. 12. Editing the stake must never trigger a Bet click.
+
+NEXT BET When a configured signal qualifies, read the latest
+authoritative progression, verify that the game field matches it, and
+use the existing fast path if already verified. Re-synchronize only if
+necessary. Keep the final progression-version check before Bet dispatch.
+
+PRESERVE Do not change progression mathematics, strategy rules, signal
+timing, Auto Cash Out, touch safety, or the existing fast accessibility
+editing path. Do not add another editor or calculator.
+
+TESTS - Verified loss updates the floating hand immediately. - Same
+stake is sent to the game field without waiting for the next signal. -
+Matching verified field avoids redundant text replacement. - Newer
+queued stake supersedes older queued edit. - Temporarily missing field
+retains pending sync and retries. - Failed read-back never marks
+synchronized. - Immediate pre-edit never places a bet. - Existing locks
+prevent concurrent edits. - Next qualifying signal uses the same
+authoritative value.
+
+DELIVERABLE Report exact event-to-edit call chain, files changed, tests
+run, and build result.

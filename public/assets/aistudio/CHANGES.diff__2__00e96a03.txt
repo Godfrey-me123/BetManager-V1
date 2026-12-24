@@ -1,0 +1,250 @@
+--- app/src/main/java/com/example/service/ScreenMap.kt.orig	2026-12-01 13:39:03.599530266 +0300
++++ app/src/main/java/com/example/service/ScreenMap.kt	2026-12-01 13:39:03.673983065 +0300
+@@ -142,7 +142,11 @@
+     val platformScreenType: PlatformScreenType = PlatformScreenType.UNKNOWN,
+     val detectedGameId: String? = null,
+     val visibleTexts: List<String> = emptyList(),
+-    val clickableTargets: List<UiTarget> = emptyList()
++    val clickableTargets: List<UiTarget> = emptyList(),
++    /** Where the Auto Cash Out state/target came from: "ACCESSIBILITY", "OCR" or "NONE" (never from saved settings). */
++    val autoCashOutStateSource: String = "ACCESSIBILITY",
++    val autoCashOutTargetSource: String = "ACCESSIBILITY",
++    val ocrEvidence: com.example.service.ocr.OcrEvidenceSummary? = null
+ ) {
+     val gameWindowFound: Boolean
+         get() = packageName.isNotBlank() &&
+--- app/src/main/java/com/example/service/ScanScheduler.kt.orig	2026-12-01 13:39:03.601665263 +0300
++++ app/src/main/java/com/example/service/ScanScheduler.kt	2026-12-01 13:40:14.412746111 +0300
+@@ -32,7 +32,9 @@
+     private val platform: DriverPlatform,
+     private val scanDispatcher: CoroutineDispatcher = Dispatchers.Default,
+     private val heartbeatIntervalMs: Long = 5000L,
+-    private val timeProvider: () -> Long = { System.currentTimeMillis() }
++    private val timeProvider: () -> Long = { System.currentTimeMillis() },
++    /** Optional OCR fallback: may only ADD missing evidence to the map. Null = behaviour unchanged. */
++    private val ocrEnricher: (suspend (ScreenMap) -> ScreenMap)? = null
+ ) {
+     private var heartbeatJob: Job? = null
+     private var lastObservedPackage: String = ""
+@@ -74,11 +76,20 @@
+         reason: ScanReason,
+         preferredBetPanelBounds: RectBounds? = null
+     ): ScreenMap = withContext(scanDispatcher) {
+-        val map = if (preferredBetPanelBounds != null) {
++        val a11yMap = if (preferredBetPanelBounds != null) {
+             platform.scanScreenWithPanel(preferredBetPanelBounds)
+         } else {
+             platform.scanScreen()
+         }
++        val map = ocrEnricher?.let { enrich ->
++            try {
++                enrich(a11yMap)
++            } catch (e: kotlinx.coroutines.CancellationException) {
++                throw e
++            } catch (e: Exception) {
++                a11yMap // OCR is a best-effort supplement; never break the accessibility scan
++            }
++        } ?: a11yMap
+         lastScreenMap = map
+         lastObservedPackage = map.packageName
+         lastImeState = map.hasImeWindow
+--- app/src/main/java/com/example/service/ScreenEarnerAccessibilityService.kt.orig	2026-12-01 13:39:03.603759656 +0300
++++ app/src/main/java/com/example/service/ScreenEarnerAccessibilityService.kt	2026-12-01 13:39:03.679361626 +0300
+@@ -112,7 +112,16 @@
+             }
+         )
+         driver = AutoTouchDriver(platform)
+-        scheduler = ScanScheduler(platform)
++        val ocrReader = com.example.service.ocr.OcrFallbackReader(this)
++        val ocrEnricher = com.example.service.ocr.OcrMapEnricher()
++        scheduler = ScanScheduler(
++            platform,
++            ocrEnricher = { map ->
++                if (ocrReader.isSupported && !AccessibilityController.isIgnoredSystemPackage(map.packageName, packageName) &&
++                    ocrReader.needsOcr(map)
++                ) ocrEnricher.enrich(map, ocrReader.capture()) else map
++            }
++        )
+         val alertManager = PatternAlertManager(applicationContext, repository)
+         val strategyNotifManager = StrategyNotificationManager(applicationContext, repository)
+         engine.attachPatternAlertManager(alertManager)
+--- app/src/main/java/com/example/data/engine/GameAdapters.kt.orig	2026-12-01 13:39:03.606130307 +0300
++++ app/src/main/java/com/example/data/engine/GameAdapters.kt	2026-12-01 13:39:03.685118993 +0300
+@@ -43,6 +43,7 @@
+     override val supportedPlatforms: List<String> = listOf(
+         "SportyBet",
+         "BetPawa",
++        "Betway",
+         "Chrome Web",
+         "Mobile Browser",
+         "Spribe Aviator"
+@@ -62,11 +63,21 @@
+             lowerUrl.contains("spribe") ||
+             lowerUrl.contains("betpawa") ||
+             lowerUrl.contains("sportybet") ||
++            lowerUrl.contains("betway") ||
+             combined.contains("aviator") ||
+             combined.contains("spribe") ||
+             combined.contains("flew away") ||
+             lowerPkg.contains("betpawa") ||
+-            lowerPkg.contains("sportybet")
++            lowerPkg.contains("sportybet") ||
++            lowerPkg.contains("betway")
++    }
++
++    companion object {
++        /** True when the screen belongs to Betway. BetPawa rules are untouched; Betway only adds a profile id. */
++        fun isBetway(packageName: String, url: String?, pageHints: List<String> = emptyList()): Boolean {
++            val hay = (listOf(packageName, url.orEmpty()) + pageHints).joinToString(" ").lowercase(Locale.US)
++            return hay.contains("betway") && !hay.contains("betpawa")
++        }
+     }
+ }
+ 
+--- app/src/main/java/com/example/service/AccessibilityController.kt.orig	2026-12-01 13:39:03.608316197 +0300
++++ app/src/main/java/com/example/service/AccessibilityController.kt	2026-12-01 13:39:03.686144312 +0300
+@@ -902,12 +902,13 @@
+     ): String {
+         val urlNode = nodes.firstOrNull {
+             val t = it.target.primaryText().lowercase()
+-            t.contains("betpawa") || t.contains("sportybet") || it.target.viewId.contains("url_bar")
++            t.contains("betpawa") || t.contains("sportybet") || t.contains("betway") || it.target.viewId.contains("url_bar")
+         }
+         val text = fullUrl ?: urlNode?.target?.primaryText().orEmpty()
+         return when {
+             text.contains("betpawa", ignoreCase = true) || platformHost?.contains("betpawa") == true -> "BetPawa"
+             text.contains("sportybet", ignoreCase = true) || platformHost?.contains("sportybet") == true -> "SportyBet"
++            text.contains("betway", ignoreCase = true) || platformHost?.contains("betway") == true -> "Betway"
+             !platformHost.isNullOrBlank() -> platformHost.take(28)
+             text.isNotBlank() && text.contains(".") -> text.substringAfter("://", text).substringBefore("/").take(28)
+             else -> "BetPawa"
+@@ -1067,7 +1068,7 @@
+         nodes: List<ScannedNode>,
+         betButton: UiTarget?
+     ): Pair<Double?, String> {
+-        val currencies = listOf("TZS", "KES", "UGX", "GHS", "ZMW", "NGN", "USD", "EUR")
++        val currencies = listOf("TZS", "KES", "UGX", "GHS", "ZMW", "NGN", "ZAR", "BWP", "USD", "EUR")
+         var detectedCurrency = "TZS"
+         if (betButton != null) {
+             val betText = betButton.primaryText().uppercase()
+@@ -1091,6 +1092,22 @@
+                 if (parsed != null) return parsed to detectedCurrency
+             }
+         }
++        // Additive fallback (only reached when the legacy rules found nothing): separated currency/amount nodes and
++        // European/space-separated formats such as "1.234,50" or "1 234,50".
++        val lowered = { n: ScannedNode -> n.target.primaryText().lowercase() }
++        val skipWords = listOf("bet", "win", "cash", "auto", "stake", "bonus")
++        val labelled = headerNodes.firstOrNull { lowered(it).contains("balance") }
++        val pool = if (labelled != null) {
++            headerNodes.filter { abs(it.target.bounds.centerY - labelled.target.bounds.centerY) <= 60f || it === labelled }
++        } else headerNodes.filter { com.example.service.ocr.OcrNumberParser.currencyOf(it.target.primaryText()) != null }
++        for (node in pool.filter { n -> skipWords.none { lowered(n).contains(it) } }) {
++            val parsed = com.example.service.ocr.OcrNumberParser.parseAmount(
++                node.target.primaryText().replace(Regex("(?i)balance"), " ")
++            ) ?: continue
++            val cur = com.example.service.ocr.OcrNumberParser.currencyOf(node.target.primaryText())
++                ?: pool.firstNotNullOfOrNull { com.example.service.ocr.OcrNumberParser.currencyOf(it.target.primaryText()) }
++            return parsed to (cur ?: detectedCurrency)
++        }
+         return null to detectedCurrency
+     }
+ 
+--- app/src/main/java/com/example/data/engine/BetSequence.kt.orig	2026-12-01 13:39:03.610547153 +0300
++++ app/src/main/java/com/example/data/engine/BetSequence.kt	2026-12-01 13:39:03.686701445 +0300
+@@ -152,7 +152,13 @@
+             val postSwitchScan = scheduler.runScan(ScanReason.PRE_BET_S2, preferredBetBounds)
+             val postSwitchState = postSwitchScan.autoCashOutState
+             if (postSwitchState != com.example.service.SwitchState.ON) {
+-                return abort(stake, "Game Auto Cash Out switch unverified or OFF (state=${postSwitchState.name})", LogCategory.ERROR)
++                val why = if (postSwitchState == com.example.service.SwitchState.OFF) "is OFF" else "could not be verified from the game screen"
++                return abort(
++                    stake,
++                    "Game Auto Cash Out switch $why (state=${postSwitchState.name}, source=${postSwitchScan.autoCashOutStateSource}" +
++                        (postSwitchScan.ocrEvidence?.conflicts?.takeIf { it.isNotEmpty() }?.let { ", conflicts=$it" } ?: "") + ")",
++                    LogCategory.ERROR
++                )
+             }
+             verifiedAutoCashOutState = postSwitchState
+ 
+--- app/src/main/java/com/example/data/engine/CrashMonitorTracker.kt.orig	2026-12-01 13:39:03.612686447 +0300
++++ app/src/main/java/com/example/data/engine/CrashMonitorTracker.kt	2026-12-01 13:39:03.687119859 +0300
+@@ -40,8 +40,17 @@
+     private var pendingCrashFromBanner: Double? = null
+     private var lastBannerCrashRecordedAtMs: Long = 0L
+     private var initialBannerObserved: Boolean = false
++    private var lastRecordedCrash: Double? = null
++    private var lastRecordedAtMs: Long = 0L
++
++    /** A round lasts several seconds; the same value recorded again within this window is the same crash. */
++    private fun isDuplicateRecord(value: Double, nowMs: Long): Boolean =
++        lastRecordedCrash != null && abs(lastRecordedCrash!! - value) < 0.009 &&
++            (nowMs - lastRecordedAtMs) in 0..DUPLICATE_WINDOW_MS
+ 
+     fun resetSession() {
++        lastRecordedCrash = null
++        lastRecordedAtMs = 0L
+         status = CrashMonitorStatus.IDLE
+         monitoredCrashCount = 0
+         latestCrashMultiplier = null
+@@ -106,11 +115,14 @@
+                         var consumedPending = false
+ 
+                         for (crashMult in chronologicalNew) {
++                            if (isDuplicateRecord(crashMult, nowMs)) continue
+                             if (withinWindow && !consumedPending && pending != null && abs(pending - crashMult) < 0.009) {
+                                 consumedPending = true
+                                 continue
+                             }
+                             newlyRecorded += crashMult
++                            lastRecordedCrash = crashMult
++                            lastRecordedAtMs = nowMs
+                             monitoredCrashCount++
+                             latestCrashMultiplier = crashMult
+                             status = CrashMonitorStatus.TRACKING_LIVE
+@@ -149,12 +161,14 @@
+                     abs(pendingCrashFromBanner!! - bannerCrash) < 0.009 &&
+                     (nowMs - lastBannerCrashRecordedAtMs) < 15_000L
+ 
+-                if (bannerCrash != null && !alreadyPending &&
++                if (bannerCrash != null && !alreadyPending && !isDuplicateRecord(bannerCrash, nowMs) &&
+                     (previousPhase != GamePhase.CRASHED || pendingCrashFromBanner == null)
+                 ) {
+                     pendingCrashFromBanner = bannerCrash
+                     lastBannerCrashRecordedAtMs = nowMs
+                     newlyRecorded += bannerCrash
++                    lastRecordedCrash = bannerCrash
++                    lastRecordedAtMs = nowMs
+                     monitoredCrashCount++
+                     latestCrashMultiplier = bannerCrash
+                     status = CrashMonitorStatus.TRACKING_LIVE
+@@ -235,5 +249,9 @@
+ 
+     private fun approxEq(a: Double, b: Double): Boolean = abs(a - b) < 0.009
+ 
++    private companion object {
++        const val DUPLICATE_WINDOW_MS = 4_000L
++    }
++
+     private fun formatMult(v: Double): String = String.format(java.util.Locale.US, "%.2f", v)
+ }
+--- app/src/main/res/xml/accessibility_service_config.xml.orig	2026-12-01 13:39:03.615044395 +0300
++++ app/src/main/res/xml/accessibility_service_config.xml	2026-12-01 13:39:03.682569741 +0300
+@@ -5,5 +5,6 @@
+     android:accessibilityFeedbackType="feedbackGeneric"
+     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
+     android:canPerformGestures="true"
++    android:canTakeScreenshot="true"
+     android:canRetrieveWindowContent="true"
+     android:notificationTimeout="300" />
+--- app/build.gradle.kts.orig	2026-12-01 13:39:03.617457590 +0300
++++ app/build.gradle.kts	2026-12-01 13:39:03.684098421 +0300
+@@ -130,6 +130,8 @@
+   // implementation(libs.googleid)
+   // implementation(libs.firebase.appcheck.recaptcha)
+   // implementation(libs.firebase.appcheck.debug)
++  // OCR fallback (bundled Latin model, works offline)
++  implementation("com.google.mlkit:text-recognition:16.0.1")
+   implementation(libs.kotlinx.coroutines.android)
+   implementation(libs.kotlinx.coroutines.core)
+   // implementation(libs.logging.interceptor)

@@ -1,0 +1,109 @@
+package com.example.service.ocr
+
+import com.example.service.GamePhase
+import com.example.service.ScreenMap
+import com.example.service.SwitchState
+import kotlin.math.abs
+
+/**
+ * Merges OCR evidence into an accessibility-built ScreenMap.
+ *
+ * Priority (spec section 6): 1) fresh accessibility values are kept as they are,
+ * 2) OCR fills only MISSING values, and only when fresh + confident + repeated by the previous frame,
+ * 3) an OCR value that contradicts a readable accessibility value is never trusted: the field is downgraded
+ *    to "unreadable" (state) / null (target) so the existing "do not bet without verified Auto Cash Out" rule aborts safely.
+ * Nothing here taps, types or navigates; the engine stays the only actor.
+ */
+class OcrMapEnricher(
+    private val maxFrameAgeMs: Long = 2_000L,
+    private val repeatWindowMs: Long = 3_500L,
+    private val highConfidence: Float = 0.85f,
+    private val fillConfidence: Float = 0.75f
+) {
+    private var prev: OcrReading? = null
+    private var prevAtMs: Long = 0L
+
+    fun reset() { prev = null; prevAtMs = 0L }
+
+    fun enrich(map: ScreenMap, frame: OcrFrame?, nowMs: Long = frame?.capturedAtMs ?: map.timestampMs): ScreenMap {
+        if (frame == null || nowMs - frame.capturedAtMs > maxFrameAgeMs || nowMs < frame.capturedAtMs - 50L) return map
+        val hint = listOfNotNull(map.siteUrl, map.platformHost, map.fullUrl, map.packageName).joinToString(" ")
+        val cur = OcrScreenInterpreter.interpret(frame, OcrPlatformProfile.forHint(hint))
+        val before = prev
+        val repeated = before != null && (frame.capturedAtMs - prevAtMs) in 0..repeatWindowMs
+        prev = cur
+        prevAtMs = frame.capturedAtMs
+        if (cur.isEmpty) return map
+
+        val used = mutableListOf<String>()
+        val conflicts = mutableListOf<String>()
+        var m = map
+
+        fun <T> same(a: Evidence<T>?, b: Evidence<T>?, eq: (T, T) -> Boolean) =
+            repeated && a != null && b != null && eq(a.value, b.value)
+        val dEq = { a: Double, b: Double -> abs(a - b) < 0.0051 }
+
+        // phase
+        if (m.phase == GamePhase.UNKNOWN && cur.phase != GamePhase.UNKNOWN && repeated && before!!.phase == cur.phase) {
+            m = m.copy(phase = cur.phase); used += "phase"
+        }
+        // live multiplier: never a historical chip (interpreter already excludes the ribbon row)
+        if (m.liveMultiplier == null && cur.liveMultiplier != null && cur.phase == GamePhase.IN_FLIGHT) {
+            val prevLive = before?.liveMultiplier
+            val risingOrSame = repeated && prevLive != null && cur.liveMultiplier.value >= prevLive.value - 0.01
+            if (cur.liveMultiplier.confidence >= highConfidence || risingOrSame) {
+                m = m.copy(liveMultiplier = cur.liveMultiplier.value, phase = if (m.phase == GamePhase.UNKNOWN) GamePhase.IN_FLIGHT else m.phase)
+                used += "liveMultiplier"
+            }
+        }
+        // actual crash multiplier (needs a repeated reading so a half-drawn number is never recorded)
+        if (m.lastCrashMultiplier == null && same(before?.crashMultiplier, cur.crashMultiplier, dEq)) {
+            m = m.copy(lastCrashMultiplier = cur.crashMultiplier!!.value, phase = GamePhase.CRASHED); used += "crash"
+        }
+        // history ribbon only when accessibility has none and two frames agree
+        if (m.ribbonMultipliers.isEmpty() && cur.ribbon.size >= 3 && repeated && before!!.ribbon == cur.ribbon) {
+            m = m.copy(ribbonMultipliers = cur.ribbon); used += "ribbon"
+        }
+        // balance
+        if (m.balance == null && cur.balance != null && cur.balance.confidence >= fillConfidence &&
+            same(before?.balance, cur.balance, dEq)
+        ) {
+            m = m.copy(balance = cur.balance.value, currency = cur.currency ?: m.currency); used += "balance"
+        }
+        // Auto Cash Out state
+        val ocrState = cur.autoCashOutState
+        if (ocrState != null) {
+            if (m.autoCashOutState == SwitchState.UNREADABLE) {
+                if (ocrState.confidence >= fillConfidence && same(before?.autoCashOutState, ocrState) { a, b -> a == b }) {
+                    m = m.copy(autoCashOutState = ocrState.value, autoCashOutStateSource = EvidenceSource.OCR.name); used += "autoCashOutState"
+                }
+            } else if (ocrState.value != m.autoCashOutState && ocrState.confidence >= highConfidence) {
+                conflicts += "autoCashOutState a11y=${m.autoCashOutState} ocr=${ocrState.value}"
+                m = m.copy(autoCashOutState = SwitchState.UNREADABLE, autoCashOutStateSource = EvidenceSource.NONE.name)
+            }
+        }
+        // Auto Cash Out target
+        val ocrTarget = cur.autoCashOutTarget
+        if (ocrTarget != null) {
+            val a11y = m.autoCashOutTarget
+            if (a11y == null) {
+                if (ocrTarget.confidence >= fillConfidence && same(before?.autoCashOutTarget, ocrTarget, dEq)) {
+                    m = m.copy(autoCashOutTarget = ocrTarget.value, autoCashOutTargetSource = EvidenceSource.OCR.name); used += "autoCashOutTarget"
+                }
+            } else if (abs(a11y - ocrTarget.value) > 0.05 && ocrTarget.confidence >= highConfidence) {
+                conflicts += "autoCashOutTarget a11y=$a11y ocr=${ocrTarget.value}"
+                m = m.copy(autoCashOutTarget = null, autoCashOutTargetSource = EvidenceSource.NONE.name)
+            }
+        }
+        // cash-out confirmation / payout (supporting evidence for the existing settlement logic)
+        if (m.cashedOutMultiplier == null && same(before?.cashedOutMultiplier, cur.cashedOutMultiplier, dEq)) {
+            m = m.copy(cashedOutMultiplier = cur.cashedOutMultiplier!!.value); used += "cashedOutMultiplier"
+        }
+        if (m.winBannerAmount == null && same(before?.payout, cur.payout, dEq)) {
+            m = m.copy(winBannerAmount = cur.payout!!.value); used += "payout"
+        }
+
+        return if (used.isEmpty() && conflicts.isEmpty()) m
+        else m.copy(ocrEvidence = OcrEvidenceSummary(frame.capturedAtMs, used, conflicts))
+    }
+}

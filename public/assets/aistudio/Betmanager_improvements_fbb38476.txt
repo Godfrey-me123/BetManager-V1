@@ -1,0 +1,532 @@
+BETMANAGER — COMPLETE AUTO CASH OUT IMPLEMENTATION
+
+HYBRID VISUAL DETECTION, CALIBRATION, CONTROL, AND STATE VERIFICATION
+
+PRIMARY OBJECTIVE
+
+Fix and complete BetManager's external Game Auto Cash Out functionality.
+
+The current implementation incorrectly reports:
+
+• Game ACO: Not Detected.
+• Auto Cash Out controls hidden.
+• Auto Cash Out unavailable.
+
+These reports occur even when the game's Auto tab, Auto Cash Out toggle and target multiplier are visibly displayed.
+
+The underlying problem is that some games, including Aviator, render their controls inside WebView or Canvas surfaces that do not expose their internal elements through Android AccessibilityNodeInfo.
+
+Do not attempt to solve this by improving tree selectors alone.
+
+Implement a hybrid resolution pipeline combining:
+
+1. Accessibility tree hints.
+2. Visual scanning and OCR.
+3. User-calibrated normalized screen regions.
+4. Overlay exclusion.
+5. Action verification through fresh visual scans.
+
+Inspect and repair the existing project. Do not rebuild the application.
+
+───
+
+PHASE 1 — AUDIT EXISTING DETECTION AND CONTROL SYSTEM
+
+Inspect the actual source code before making changes.
+
+Prioritize:
+
+• "AccessibilityController.kt"
+• "AutoTouchDriver.kt"
+• "ScreenEarnerAccessibilityService.kt"
+• "FloatingHandsOverlayManager.kt"
+• "BetSequence.kt"
+• "AutomationEngine.kt"
+• "CrashMonitorTracker.kt"
+• Existing OCR and image recognition classes.
+• Existing calibration and game adapter classes.
+• Existing notification and status UI components.
+
+Find:
+
+1. Where Game Auto Cash Out detection starts.
+2. Why missing Accessibility nodes are interpreted as missing game controls.
+3. Whether OCR is already integrated.
+4. Whether screenshots or image-based recognition are already available.
+5. Whether the application can obtain the actual game viewport bounds.
+6. How BetManager's floating overlay bounds can be identified.
+7. Whether normalized calibration coordinates are already stored.
+8. Whether "setVerifiedAutoCashOutTarget()" is connected to the actual betting flow.
+
+Identify existing reusable components and disconnected methods.
+
+Do not create duplicate scanners, touch controllers or automation loops.
+
+───
+
+PHASE 2 — IMPLEMENT A TARGETSPEC RESOLVER
+
+Create or extend a central "TargetSpec" resolver to describe the controls BetManager needs to recognise.
+
+Required control identifiers:
+
+• "tab_bet"
+• "tab_auto"
+• "toggle_auto_bet"
+• "toggle_auto_cash_out"
+• "input_aco_value"
+• "btn_bet"
+• "btn_exit"
+
+Each target specification should support:
+
+• Control identifier.
+• Expected control type.
+• Expected text or label.
+• Expected displayed value.
+• Expected visual appearance or state.
+• Relative screen zone.
+• Confidence threshold.
+• Current detection source.
+• Verified screen bounds.
+• Optional calibrated ROI.
+
+Examples:
+
+Target| Expected identification
+tab_bet| Bet
+tab_auto| Auto
+toggle_auto_bet| Auto Bet
+toggle_auto_cash_out| Auto Cash Out
+input_aco_value| Numeric multiplier such as 1.10
+btn_bet| Bet
+btn_exit| Exit or recognised exit control
+
+Allow different games to use different labels and layouts.
+
+Do not assume every game uses identical text or positions.
+
+A target must not be considered detected merely because similar text appears somewhere on the screen. Validate its visual context and expected relative position.
+
+───
+
+PHASE 3 — HYBRID RESOLUTION PIPELINE
+
+Implement this resolution order.
+
+LEVEL 1 — ACCESSIBILITY TREE
+
+Use AccessibilityNodeInfo for:
+
+• Application and package identification.
+• Game container identification.
+• WebView and screen boundaries where available.
+• Accessible controls exposed by the game.
+• Non-game interface hints.
+• Existing reliable control labels.
+
+Important:
+
+The absence of a control inside a Canvas or WebView is NOT proof that the control does not exist.
+
+If the inner game tree is empty, continue to visual scanning.
+
+Use a diagnostic code:
+
+"TREE_EMPTY"
+
+This means the tree did not expose the required inner control. It must not mean that the control is unavailable.
+
+LEVEL 2 — VISUAL AND OCR SCANNING
+
+Scan the actual game viewport using the existing image-processing architecture.
+
+Reuse the OCR or visual recognition technology already present in the project. Do not introduce another AI engine unnecessarily.
+
+Use available methods such as:
+
+• ML Kit OCR, if already integrated.
+• OpenCV template matching, if already available.
+• Visual state and shape recognition.
+• Text and numeric recognition.
+• Relative-position analysis.
+
+The scan should identify:
+
+1. Bet and Auto tab headers.
+2. Which tab is currently selected.
+3. Auto Bet switch.
+4. Auto Cash Out switch.
+5. Target multiplier input.
+6. Relevant game action controls.
+
+For the Auto Cash Out switch, identify both the label and the corresponding switch appearance.
+
+Determine ON/OFF from visual evidence such as:
+
+• Switch position.
+• Track/thumb appearance.
+• Recognised colour or state.
+• Relevant game-specific visual convention.
+
+Do not use colour alone as universal proof because games may use different themes.
+
+For the target multiplier, identify the numeric value in the correct Auto Cash Out input region, not any similar number elsewhere on the screen.
+
+LEVEL 3 — USER-CALIBRATED ROI
+
+If visual scanning cannot confidently identify a control, use the existing calibration system or extend it.
+
+Allow the user to manually identify the required control by positioning the floating hand or selecting its screen region.
+
+Store normalized coordinates relative to the actual game viewport:
+
+• X position.
+• Y position.
+• Width.
+• Height.
+
+Do not store coordinates as fixed device pixels.
+
+When the screen changes:
+
+• Recalculate coordinates using the current viewport.
+• Account for aspect ratio.
+• Account for orientation.
+• Clamp the ROI inside valid viewport bounds.
+• Validate that the calibrated region still corresponds to the expected control.
+
+If calibration is no longer reliable, request recalibration.
+
+Do not automatically execute a tap using an unverified or invalid ROI.
+
+───
+
+PHASE 4 — BETMANAGER OVERLAY EXCLUSION
+
+This is mandatory.
+
+BetManager's own floating overlay can cover game controls or introduce false OCR results.
+
+The visual detection system must distinguish the game interface from BetManager's interface.
+
+Inspect "FloatingHandsOverlayManager.kt" and the actual overlay implementation.
+
+Implement overlay exclusion using the best available approach:
+
+1. Obtain the current screen bounds of BetManager's floating windows.
+2. Obtain the game viewport bounds.
+3. Exclude the overlay rectangles from OCR and visual matching.
+4. If possible, capture or crop the game area outside the overlay.
+5. If the overlay covers the target control, report that the target is occluded.
+6. Allow the user to move or temporarily hide the overlay when necessary.
+7. Re-scan after the overlay has moved or disappeared.
+
+Do not mistake words such as Hide, BetManager, or overlay controls for game controls.
+
+Do not attempt to interpret BetManager's own floating buttons as the game's BET, Auto or Auto Cash Out controls.
+
+Use this diagnostic:
+
+"OVERLAY_OCCLUDED"
+
+Do not claim that the game control is hidden when it is actually covered by BetManager's overlay.
+
+Respect Android screenshot and accessibility restrictions. Do not claim to have excluded overlay pixels unless the implementation actually performs that exclusion.
+
+───
+
+PHASE 5 — TAB-AWARE AUTO CASH OUT DETECTION
+
+Implement correct tab-aware detection.
+
+The Auto Cash Out controls may only become visible after selecting the Auto tab.
+
+Required sequence:
+
+1. Scan the game viewport.
+2. Identify the Bet and Auto tabs where possible.
+3. Determine which tab is active.
+4. If Auto is active, scan for Auto Cash Out controls.
+5. If Bet is active, do not report Auto Cash Out controls as missing.
+6. Report:
+
+"TAB_NOT_ACTIVE"
+
+7. If the existing user setting allows automatic tab switching, select the verified Auto tab.
+2. Wait for the interface to update.
+3. Capture a fresh screen.
+4. Scan again for the Auto Cash Out switch and target input.
+
+If automatic tab switching is disabled, notify the user that the Auto tab must be selected manually.
+
+Never tap an uncertain tab position.
+
+Do not assume the Auto tab was selected simply because a tap was attempted.
+
+───
+
+PHASE 6 — ENABLE AUTO CASH OUT
+
+Once the correct Auto Cash Out switch is detected:
+
+1. Read its current state.
+2. If already ON, do not tap it.
+3. If OFF, tap its verified bounds.
+4. Wait for the game interface to update.
+5. Capture a fresh image.
+6. Scan the same target region again.
+7. Confirm the switch is now ON.
+
+If the state is uncertain, do not blindly tap repeatedly.
+
+Use a controlled retry only after fresh detection.
+
+If activation fails, report:
+
+"VERIFY_MISMATCH"
+
+The system must never report Auto Cash Out enabled based only on a successful tap operation.
+
+───
+
+PHASE 7 — EDIT THE TARGET MULTIPLIER
+
+Connect the existing BetManager target setting to the external game's numeric input.
+
+Required process:
+
+1. Read the desired target from BetManager.
+2. Detect the correct target field.
+3. Verify that the field belongs to Auto Cash Out.
+4. Select the field using verified bounds.
+5. Clear the existing value safely.
+6. Enter the requested value.
+7. Apply or confirm the input.
+8. Wait for the game interface to update.
+9. Capture a fresh image.
+10. OCR the displayed target again.
+11. Compare the detected numeric value with the requested value.
+
+Support decimal values, including:
+
+• 1.10
+• 1.50
+• 1.80
+• 2.00
+• 2.50
+• 3.00
+
+Use numeric comparison with appropriate precision rather than strict text comparison.
+
+Do not confuse the target field with the current game multiplier, stake amount or another numeric field.
+
+If the value cannot be verified, do not report success.
+
+Reuse and repair "setVerifiedAutoCashOutTarget()" where appropriate.
+
+Do not leave this method disconnected from the real configuration flow.
+
+───
+
+PHASE 8 — CENTRAL VERIFICATION GATE
+
+Create one authoritative verification process.
+
+The game configuration can only become READY after confirming:
+
+• Correct game viewport identified.
+• Correct Auto tab identified and active.
+• Correct Auto Cash Out switch identified.
+• Switch confirmed ON.
+• Correct target input identified.
+• Requested target entered.
+• Actual displayed target read back.
+• Actual value matches the requested value.
+• No unresolved overlay obstruction.
+• No unresolved detection ambiguity.
+
+Use explicit states:
+
+• "NOT_DETECTED"
+• "TREE_EMPTY"
+• "SCAN_REQUIRED"
+• "TAB_NOT_ACTIVE"
+• "NEEDS_CALIBRATION"
+• "OVERLAY_OCCLUDED"
+• "SCAN_LOW_CONFIDENCE"
+• "CONFIGURING"
+• "SWITCH_ENABLED"
+• "TARGET_VERIFIED"
+• "READY"
+• "VERIFY_MISMATCH"
+• "VERIFICATION_FAILED"
+
+Do not treat these states as interchangeable.
+
+In particular:
+
+"TREE_EMPTY" does not mean "NOT_DETECTED".
+
+"TAB_NOT_ACTIVE" does not mean the Auto Cash Out control does not exist.
+
+"SCAN_LOW_CONFIDENCE" does not mean the control is unavailable.
+
+Only declare "READY" when the required visual or calibrated state verification succeeds.
+
+───
+
+PHASE 9 — WARNING AND NOTIFICATION SYSTEM
+
+Connect real diagnostic outcomes to the existing notification system.
+
+Examples:
+
+Tree cannot see controls
+
+"Accessibility cannot read the game's internal controls. Switching to visual detection."
+
+Auto tab inactive
+
+"Auto Cash Out controls are in the Auto tab. Select the Auto tab or enable automatic tab selection."
+
+Overlay blocking control
+
+"BetManager's floating window is covering the Auto Cash Out control. Move or hide the overlay."
+
+Visual scan unsuccessful
+
+"Auto Cash Out could not be identified visually. Manual calibration is required."
+
+Switch activation failed
+
+"Could not verify that Game Auto Cash Out is ON. Dependent automatic betting is paused."
+
+Target mismatch
+
+"Game Auto Cash Out target does not match the requested value. Requested: 1.10x. Detected: [actual value]."
+
+Success
+
+"Game Auto Cash Out enabled and verified. Target: 1.10x."
+
+Notifications must correspond to actual verification outcomes.
+
+Avoid repeated identical notifications flooding the user.
+
+Show useful diagnostic information in the existing status UI.
+
+───
+
+PHASE 10 — BETTING INTEGRATION
+
+Integrate this functionality with the existing betting architecture.
+
+Preserve:
+
+• One authoritative betting executor.
+• One authoritative touch controller.
+• Existing strategy authorisation.
+• Existing bet sequence.
+• Existing settlement handling.
+• Existing game session management.
+
+Do not create another betting or touch execution system.
+
+When external Auto Cash Out is required by the configured betting mode, block the affected betting operation until its configuration is verified.
+
+Do not interfere with ordinary BET, CANCEL or CASHOUT actions.
+
+Do not use the shared game action button to configure Auto Cash Out.
+
+Do not confuse external game Auto Cash Out with BetManager's internal cashout functionality.
+
+Normal Betting isolation:
+
+When Take More and Loss Protection are OFF, this feature must not introduce additional stake mutations, progression changes or unrelated delays. Preserve existing normal betting behaviour.
+
+───
+
+PHASE 11 — TESTING
+
+Create tests for:
+
+1. Empty Accessibility tree but visible game controls.
+2. Visual OCR successfully detects Auto tab.
+3. Bet tab active.
+4. Auto tab active.
+5. Auto tab switching enabled.
+6. Auto tab switching disabled.
+7. BetManager overlay covering the switch.
+8. Overlay moved away.
+9. Switch already ON.
+10. Switch OFF and successfully enabled.
+11. Switch activation failure.
+12. Target 1.10 entered and verified.
+13. Target mismatch.
+14. OCR low-confidence result.
+15. Calibrated ROI fallback.
+16. Different screen aspect ratios.
+17. Screen orientation changes.
+18. Game panel changes.
+19. Unknown game requiring calibration.
+20. Repeated scans do not repeatedly toggle the switch.
+21. Unverified configuration blocks dependent betting.
+22. Existing normal betting remains unchanged.
+
+Separate automated unit/integration test results from actual device and game testing.
+
+Do not claim successful real-game verification using mocked screen images alone.
+
+───
+
+PHASE 12 — FINAL REPORT
+
+Report:
+
+1. Original root cause.
+2. Exact source files modified.
+3. Existing detection methods reused.
+4. New or repaired visual scanning methods.
+5. How overlay exclusion works.
+6. How tab selection works.
+7. How the switch is enabled and verified.
+8. How the target is edited and read back.
+9. Diagnostic codes implemented.
+10. Warning notifications implemented.
+11. Betting safety integration.
+12. Automated tests and results.
+13. Build and compilation results.
+14. Remaining real-device limitations.
+
+If the existing OCR or screenshot infrastructure cannot support a requirement, explain the exact limitation and implement the best supported fallback. Do not pretend the feature is complete.
+
+STRICT RULES
+
+• Inspect the actual source before editing.
+• Make targeted changes only.
+• Do not rebuild the app.
+• Do not rely solely on AccessibilityNodeInfo.
+• Do not interpret missing WebView/Canvas nodes as missing controls.
+• Do not use universal fixed coordinates.
+• Do not scan BetManager's own overlay as game content.
+• Do not execute uncertain taps.
+• Verify every important action by reading the resulting game state.
+• Reuse existing OCR, image recognition, calibration and touch infrastructure.
+• Do not introduce competing controllers or automation loops.
+• Preserve unrelated features and existing settings.
+• Complete and test this feature before starting future features.
+
+FINAL ACCEPTANCE CONDITION
+
+When the Auto tab and Auto Cash Out controls are visibly present inside a game Canvas/WebView, BetManager must be able to identify them even if the Accessibility tree cannot see them, exclude its own overlay from detection, select the correct tab when permitted, enable Auto Cash Out, edit the requested multiplier, verify the actual displayed state and value, and issue accurate warnings whenever any step fails.MANDATORY CONFIGURATION RULE
+
+BetManager must automatically configure the external game's Auto Cash Out to match the user's saved BetManager settings.
+
+• If the external Auto Cash Out switch is OFF, turn it ON.
+• If it is already ON, leave it ON.
+• Always compare the external game's target with BetManager's configured target.
+• If they differ, edit the external target to match BetManager's configured target.
+• Verify both the ON state and exact numeric target by rescanning the game interface.
+• Do not mark configuration READY until both values are confirmed.
+• If either operation fails, issue a warning and block betting that requires this configuration.

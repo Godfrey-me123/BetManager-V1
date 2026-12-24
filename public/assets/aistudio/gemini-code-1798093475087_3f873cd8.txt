@@ -1,0 +1,25 @@
+BETMANAGER — STEPWISE BET PIPELINE, ACO RETRY & ZERO-UNNECESSARY-BLOCKING PROMPT
+
+Inspect the existing BetManager codebase and implement ONLY this execution flow while keeping unrelated features, UI screens, strategies, cashout mechanics, and the single BET HAND architecture intact:
+
+1. STRICT STEPWISE BET EXECUTION (IN ORDER)
+   Execute each bet cycle in this exact sequence until the bet click is dispatched:
+   - Step 1 (ACO Setup): Configure/verify built-in Game Auto Cash Out (switch + target). If setup or read-back fails, retry within the pre-bet budget. If ACO was already verified/set up earlier in the session and the current re-check fails or times out, do NOT hard-abort the bet—fall back to the last verified ACO state/target and record a diagnostic warning.
+   - Step 2 (Stake Edit): Set/verify the required stake (including current recovery/Martingale stake) on the bet panel.
+   - Step 3 (Strategy Gate): Confirm the qualifying signal/rule authorization (or configured mode) before betting.
+   - Step 4 (Bet Dispatch): Click/dispatch the BET action.
+
+2. NEVER BLOCK ON STALE OR NON-EXISTENT LOCKS
+   - Treat only a genuinely confirmed active bet or confirmed in-flight round as a hard duplicate-bet blocker.
+   - Clear or bypass stale/unconfirmed locks, expired pending-settlement artifacts, non-READY ACO gates when a verified target already exists, and post-return recovery holds that would otherwise cause missed bets.
+   - Do not block subsequent signal-driven bets just because an earlier round's settlement or ACO re-scan is slow or uncertain.
+
+3. SIGNAL-DRIVEN CONTINUATION & RECOVERY
+   - As long as qualifying signals arrive (and no confirmed active bet/flight lock is holding the current round), keep betting without stopping.
+   - On confirmed loss: advance recovery/Martingale progression once through the existing single progression writer.
+   - On confirmed win: reset progression to base stake according to existing recovery/reset rules.
+   - Never let a missed/failed tap advance or corrupt recovery state.
+
+4. PRESERVATION & REPORT
+   - Do not create new engines, extra touch drivers, extra accessibility services, or a second floating hand.
+   - Report exact files/functions changed, how ACO fallback works when already configured, how stale locks are cleared, and focused unit test results.

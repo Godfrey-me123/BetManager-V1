@@ -1,0 +1,53 @@
+BETMANAGER — TASK 01: PROTECT THE GAME EXIT CONTROL DURING KEYBOARD
+DISMISSAL
+
+OBJECTIVE Prevent BetManager from accidentally leaving Aviator or
+another game when dismissing the Android keyboard. The supplied Aviator
+screenshot identifies a game exit X at the bottom-left of the game
+screen. Treat that control as protected.
+
+SOURCE FILES TO INSPECT - AutoTouchDriver.kt -
+AccessibilityController.kt - AutomationEngine.kt - Any Android
+accessibility/gesture implementation used by these files
+
+INVESTIGATION Trace every route that can send Android Back, an
+accessibility global action, a coordinate tap, or a gesture during
+keyboard dismissal, layout settling, stake editing, or recovery.
+Identify the actual production call chain. Do not assume the exit X was
+pressed unless logs or code prove a tap could reach it.
+
+REQUIRED CHANGES 1. Dismiss the keyboard only after positively
+confirming that the Android IME is visible. 2. If the IME is already
+closed, do not send Back and do not tap anywhere to imitate keyboard
+dismissal. 3. Keep the final IME visibility check as close as possible
+to dispatch. 4. Do not send repeated Back actions while waiting for
+layout changes. 5. Never use the game’s bottom-left X as a fallback or
+keyboard-dismissal target. 6. Centralize touch safety validation and
+apply it immediately before gesture dispatch. 7. Reject out-of-screen,
+stale, unverified, or protected-zone coordinates. Do not clamp invalid
+coordinates to a screen edge. 8. Keep Bet and Cash Out target validation
+separate. 9. After keyboard dismissal, confirm the same game is still
+present before continuing automation. 10. If the target is uncertain,
+refuse the action and log the reason.
+
+IMPORTANT Do not invent fixed coordinates for the exit X. Use current
+screen dimensions, viewport bounds, accessibility evidence, and the
+supplied screenshot to establish a conservative protected region. If the
+protected region cannot be reliably established, fail safely rather than
+guessing.
+
+PRESERVE - Existing safe keyboard-dismissal behaviour. - Current Bet and
+Cash Out target selection where valid. - Current fast stake-entry
+path. - Existing recovery/session preservation. - Existing touch-safety
+checks; strengthen them rather than removing them.
+
+TESTS - IME visible: at most one guarded dismissal action. - IME already
+closed: no Back and no coordinate tap. - IME visibility changes
+immediately before dispatch: unsafe Back is refused. - Bottom-left
+protected region cannot receive a BetManager gesture. - Out-of-screen
+and stale coordinates are rejected, not clamped. - Valid Bet and Cash
+Out targets still work. - Game identity is checked after dismissal.
+
+DELIVERABLE Report exact root cause(s), files changed, tests actually
+run, and build result. Do not claim the exit X was being pressed unless
+proven. Do not rewrite unrelated automation code.

@@ -1,0 +1,78 @@
+BETMANAGER 20 - THREE TARGETED CHANGES ONLY
+
+SCOPE RESTRICTION (READ FIRST - STRICT)
+Deal ONLY with the three changes below (A, B, C). Everything else stays strictly intact.
+- Inspect the exact current source first. Do not rebuild the app and do not rewrite working code.
+- Do NOT work on Auto Cashout (including the Auto Cash Out setup step inside BetSequence).
+- Do NOT change betting strategies or signal definitions.
+- Do NOT change stake progression formulas, recovery logic, or applyOutcome / settlement logic.
+- Do NOT redesign the UI. Do NOT refactor unrelated code. Do NOT rename or move files/functions.
+- Do NOT touch notifications, pattern alerts, overlay, calibration, settings or any other feature.
+- Preserve all working behavior. If a change would affect anything outside A, B, C, stop and report instead of doing it.
+- Make the smallest edit that fixes each item. Every changed line must be traceable to A, B or C.
+
+=====================================================================
+CHANGE A - Bet tap is slow after a fast stake edit
+=====================================================================
+Files: service/AutoTouchDriver.kt, data/engine/BetSequence.kt (execute: stake sync step through the tap step).
+
+Findings:
+- setVerifiedNumericField has a fast ACTION_SET_TEXT path (~15ms focus + polls at 20/45/70ms), so typing the stake takes ~100ms.
+- If that fast path fails verification it falls back to a real touch tap on the field. That opens the keyboard and sets usedTouchTap=true.
+- In BetSequence.execute, the fast path (fastPathNoLayoutSettle) is taken only when !syncResult.usedTouchTap, the keyboard is closed, phase is BETTING_OPEN and the Bet button is enabled. Otherwise the slow path runs:
+  closeKeyboardAndWaitLayoutSettleDetailed(...): Back press, then delay(maxOf(settleIntervalMs,110L)), then full scans every 90ms until the Bet bounds match twice (timeout up to 1200ms), then another re-scan, stake re-verify and Bet-button re-find, then clickTarget(... debounceMs = 400L, debounceGroup = "bet").
+- The touch fallback inside setVerifiedNumericField also has delay(35),(35),(25),(50), poll waits 20/35/50/65, and a second attempt with delay(50).
+
+Required:
+1. In setVerifiedNumericField, make the fast set-text path accept the live node text on the first matching poll and use shorter waits. Fall back to the touch tap only if performSetText returns false or the read-back is still wrong after the fast polls.
+2. After a keyboard-based entry, replace the multi-scan layout-settle loop with ONE post-Back scan. Tap as soon as the keyboard is closed and the Bet button is found and enabled. Keep the 16px bounds check only as a single comparison against the pre-keyboard Bet bounds, not a polling loop. Remove the unconditional delay(maxOf(settleIntervalMs,110L)).
+3. Use verifyStakeImmediatelyBeforeTap (focused node / sync read-back) before the tap instead of an extra fresh scan.
+4. Lower the Bet clickTarget debounceMs from 400 to about 150 ONLY if duplicate-tap protection still holds (exactly-once bet rules in BetSequence / executeBetForMap must stay unchanged).
+5. Keep: the verified-stake-before-tap requirement, the stake value, the confirmation loop, the single-GLOBAL_ACTION_BACK rule (never press Back twice), and the pre-tap budget logic.
+Tests: add/adjust tests (StakeSynchronizationTest, BetSequence tests) that measure scans and virtual-time delay between stake write and tap. Target: < ~250ms on the fast path, < ~500ms after keyboard close.
+
+=====================================================================
+CHANGE B - Never force the user back into the game; only ring the alarm and store the session
+=====================================================================
+Files: data/engine/GameSessionRecoveryManager.kt, data/engine/AutomationEngine.kt (processScreenMap ~lines 2082-2171; hasActiveRecoveryFlow ~396 and its users ~4884, ~4966), service/AutoTouchDriver.kt (openSavedGameUrl ~775, openUrlInPackage ~460), service/ScreenEarnerAccessibilityService.kt (onAccessibilityEvent launcher-exit monitor ~465, recovering flag ~475/529).
+
+Findings:
+- processScreenMap calls recoveryManager.evaluate(..., driver = driver, ...). evaluate -> attemptReopenStep then ACTS on its own:
+  (1) driver.openSavedGameUrl(...) relaunches the saved game URL via startActivity;
+  (2) driver.clickTarget(... RECOVERY_NAV_TAP) taps the matching game card;
+  (3) driver.clickTarget(... lobbyNav) taps lobby navigation.
+  It uses retries, cooldowns and the states GAME_MISSING -> RECOVERY_PENDING -> VERIFYING_GAME -> RECOVERY_FAILED.
+- The exit alarm (AlarmAudioController.startAlarm in processScreenMap) and session persistence (activeSessionSnapshot, repository.saveGameSessionSnapshot) already exist and are correct.
+
+Required:
+1. In GameSessionRecoveryManager.evaluate / attemptReopenStep remove every automatic navigation action: openSavedGameUrl, the game-card clickTarget and the lobbyNav clickTarget. evaluate must only classify state (SESSION_ACTIVE / GAME_MISSING / left-game) and return blockAutoBet / pauseCrashTracking so betting is paused while the user is out. No retries, cooldowns, REOPENING_GAME or RECOVERY_FAILED escalation.
+2. Keep the exit alarm exactly as is (AlarmAudioController.startAlarm, exitAlarmTriggeredForDeparture, the repository.isGameExitAlarmEnabled() gate). Change only the title text so it no longer tells the user to return (e.g. "Left game screen - <game>").
+3. Keep persisting the session snapshot (platform, game, URL, stake/progression state). When the user returns by themselves and the game is found again, the state goes back to SESSION_ACTIVE and auto-bet unblocks, with NO reset of progression or recovery state.
+4. Remove the "recovery flow" scan boosting that exists only to drive automatic reopening, or make hasActiveRecoveryFlow() false when there is no automatic recovery, without breaking pause/resume.
+5. The engine must never call startActivity, Back or taps to leave or re-enter the game. performFullExit (the user's own Exit button) is unchanged.
+Tests: update GameSessionRecoveryTest and ContinuousRecoveryVerificationTest (they currently assert reopen/nav taps) to assert: no driver tap or URL launch when the game is lost; the alarm triggers once; the snapshot is saved; auto-bet resumes when the game screen returns.
+
+=====================================================================
+CHANGE C - Clear session: fresh start every time the user starts betting
+=====================================================================
+Files: data/engine/AutomationEngine.kt (start() ~1017-1120 and the stop path ~1405-1430 that already calls repository.clearSessionData()), data/local/BetManagerRepository.kt (clearSessionData ~239, clearHistoryData ~262), data/engine/CrashMonitorTracker.kt (resetSession).
+
+Findings:
+- start() already clears some in-memory data (liveRecordedMultipliers, sessionObservedCrashKeys, crashTracker.resetSession()) but then loads initialHistoricalCrashKeys from repository.getCrashRecords(), so old recorded data from earlier games carries into the new run.
+- clearSessionData() currently only clears prefs (stake/progression keys, consumed triggers, calibrated bounds, game session snapshot). It does NOT delete DB records, even though its KDoc says it does. clearHistoryData() deletes rounds, crash records, multiplier records, pattern occurrences, notification history and logs.
+
+Required:
+1. Add a "clear session" operation that runs when the user presses Start (normal start only: start(fromReconnect = false), and only when the engine was not already running). It must NOT run on accessibility reconnect (fromReconnect = true), NOT on a resume after an accidental exit, and NOT while a bet is active (activeBet != null or pendingSettlementBets non-empty). In those cases keep everything.
+2. The start-time clear removes all data recorded from the previous game session: rounds, crash records, multiplier records, pattern occurrences, plus the in-memory buffers (liveRecordedMultipliers, consumedPatternSignatures, settledBetSignatures, roundBetAcceptedSignatures, initialHistoricalCrashKeys, sessionObservedCrashKeys, crashTracker.resetSession(), lastActiveObservedGameId). Do this before initialHistoricalCrashKeys is read so the new run starts with no inherited crash history.
+3. Do NOT clear on start: user settings, strategies/rules, alarm and notification preferences, overlay positions, calibrated bounds, notification history and logs (unless the user asks), the stored game-session snapshot of the CURRENT run (it is re-created from the live game, and Change B depends on it), and stake progression / recovery state (consecutive losses, deficit, current stake). Those must still be restored by getAuthoritativeProgression exactly as today. If you believe progression should also reset on start, STOP and ask; do not decide it yourself.
+4. Implement it by reusing/adding one small repository function (e.g. clearRecordedGameData() using the existing dao.clearRounds / clearCrashRecords / clearMultiplierRecords / clearPatternOccurrences) and one call from start(). Keep clearHistoryData() as the explicit manual deletion and do not auto-call it. Fix the clearSessionData() KDoc so it states what it really does. Do not change what the stop path already clears.
+5. Use the single existing progression writer; do not add another one. No duplicate managers or loops.
+Tests: add Robolectric/repository tests that (a) normal start wipes rounds, crash, multiplier and pattern records and the in-memory buffers, (b) fromReconnect start and start during an active bet wipe nothing, (c) settings, strategies and stake progression survive a start, (d) the session snapshot saved after the start still persists.
+
+=====================================================================
+REPORT FORMAT (required)
+=====================================================================
+- Exact files and functions changed, grouped by A, B, C.
+- Tests actually executed (command + result). List separately anything that could not be run. Do not claim any item complete without test output.
+- Confirm that nothing outside A, B, C was modified (show the diff file list).
+- State anything still unverified.

@@ -1,0 +1,60 @@
+BETMANAGER — TASK 06: PREVENT MISSED QUALIFYING SIGNALS WITHOUT LATE OR
+DUPLICATE BETS
+
+OBJECTIVE Make signal qualification, eligibility, execution, expiry, and
+diagnostics explicit. The app must act on every valid configured signal
+that remains eligible, without betting on every round or replaying
+expired signals.
+
+SOURCE FILES - StrategyEvaluator.kt - PatternDetectionEngine.kt -
+CrashMonitorTracker.kt - AutomationEngine.kt - BetSequence.kt - relevant
+strategy/session models
+
+INVESTIGATION Trace how each observed multiplier becomes a history item,
+how patterns are updated, how strategy qualification is decided, and how
+a qualifying signal reaches BetSequence. Identify every gate that can
+defer, suppress, duplicate, or expire a signal.
+
+REQUIRED CHANGES 1. Give each observed round and qualifying signal a
+stable identity. 2. Evaluate the existing configured strategy without
+changing its meaning. 3. When qualified, record the signal’s round
+identity, game identity, progression version, intended stake, and
+eligibility deadline. 4. If preparation is briefly busy, preserve the
+signal only while that same round’s betting window remains open. 5.
+Execute at most once for that signal. 6. Expire it when the betting
+window closes. 7. Never replay an expired signal in a later round. 8. Do
+not allow a signal created under an old progression version to bet with
+a stale stake. 9. Do not let colour change alone trigger a bet. 10. Do
+not convert the strategy into every-round betting. 11. Keep unresolved
+prior-bet and touch-safety gates intact.
+
+DIAGNOSTICS Record exact reasons: - Strategy did not qualify. - Pattern
+history incomplete. - Duplicate round/signal. - Betting window closed. -
+Previous bet unresolved. - Stake synchronization pending/failed. -
+Progression version changed. - Game temporarily unavailable. - Touch
+target unsafe. - Bet dispatched but acceptance unconfirmed. - Execution
+lock active. - Signal expired before execution.
+
+Each record should include game, round/signal identity, timestamp,
+observed pattern, stake, progression version, and reason where
+available.
+
+CRASH HISTORY Inspect CrashMonitorTracker history re-anchoring. Preserve
+conservative duplicate detection, but report when a ribbon shift/redraw
+causes entries to be discarded or cannot be reconciled. Do not silently
+invent missing multipliers.
+
+TESTS - Configured qualifying signal produces one eligible execution. -
+Non-qualifying signal produces no bet. - Duplicate signal cannot execute
+twice. - Still-valid signal survives brief preparation contention. -
+Expired signal cannot execute in a later round. - Progression version
+change invalidates or safely refreshes signal stake. - Every suppression
+gate records an exact reason. - Ribbon redraw/shift and batches of new
+entries do not silently lose reconciliable history.
+
+PRESERVE Do not change user strategy definitions, thresholds, pattern
+meanings, colour rules, or betting timing except to correct a confirmed
+defect. Do not add a second strategy evaluator.
+
+DELIVERABLE Provide a signal lifecycle diagram or concise trace, files
+changed, tests run, and build result.

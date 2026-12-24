@@ -1,0 +1,42 @@
+BETMANAGER — TASK 08: CORRECT SETTLEMENT EVIDENCE WITHOUT CHANGING
+CASHOUT EXECUTION
+
+OBJECTIVE Ensure wins and losses are based on reliable game evidence. A
+cashout click is a request, not proof that the game accepted or paid it.
+An unrelated balance increase must not be mistaken for a payout.
+
+SOURCE FILES - AutomationEngine.kt - GameAdapters.kt - relevant
+screen-map and settlement models
+
+INVESTIGATION Trace: - isBetAlreadyCashedOut() -
+executeManualCashOutForMap() - markManualCashOutExecuted() -
+isSignatureCashedOut() - resolveVerifiedOutcome() -
+recordCurrentCrashAndSettle() - settleWithoutCrashRead() -
+applyOutcome()
+
+REQUIRED CHANGES 1. Keep cashout-requested distinct from
+cashout-confirmed. 2. Do not treat successful touch dispatch alone as
+proof of win or loss. 3. Prefer explicit cashout multiplier, game win
+banner, or payout evidence tied to the known bet. 4. Do not treat any
+positive balance increase alone as conclusive payout if unrelated
+credits/bonuses are possible. 5. Use pre-bet and post-stake balance
+evidence only when the observations are reliable and attributable to the
+round. 6. If evidence is incomplete or conflicting, keep the result
+pending. 7. A confirmed stake deduction without payout must follow
+existing settlement rules and must not be confused with a cashout
+request. 8. Preserve direct manual game cashout detection where adapters
+expose reliable evidence.
+
+PRESERVE Do not change Auto Cash Out target, timing, touch execution, or
+strategy. Do not redesign cashout. Correct only result interpretation
+and evidence attribution.
+
+TESTS - Floating cashout touch dispatched but not accepted does not
+prove a win. - Direct game cashout with reliable marker confirms win. -
+Delayed payout evidence resolves the correct pending round. - Unrelated
+balance increase does not automatically confirm win. -
+Missing/conflicting evidence remains pending. - Confirmed loss follows
+existing configured progression. - Duplicate settlement remains blocked.
+
+DELIVERABLE Document evidence precedence, files changed, tests run, and
+build result.

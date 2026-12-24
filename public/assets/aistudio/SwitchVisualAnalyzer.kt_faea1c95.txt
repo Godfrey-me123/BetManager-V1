@@ -1,0 +1,56 @@
+package com.example.service.ocr
+
+import com.example.service.SwitchState
+
+/**
+ * Decides a toggle's state from its geometry (where the knob sits inside the track), NOT from colour alone.
+ * Heuristic: find the contiguous run of near-white columns (the knob). Knob in the right part => ON,
+ * left part => OFF, middle / no knob / several knobs => UNREADABLE.
+ * Needs on-device calibration per platform; ambiguity always yields UNREADABLE, never a guess.
+ */
+object SwitchVisualAnalyzer {
+    data class Result(val state: SwitchState, val confidence: Float)
+
+    fun analyse(region: ArgbRegion): Result {
+        val w = region.width
+        val h = region.height
+        if (w < 12 || h < 6 || region.pixels.size < w * h) return Result(SwitchState.UNREADABLE, 0f)
+
+        val whiteCols = BooleanArray(w)
+        for (x in 0 until w) {
+            var white = 0
+            for (y in 0 until h) if (isNearWhite(region.pixels[y * w + x])) white++
+            whiteCols[x] = white.toFloat() / h >= 0.5f
+        }
+        val runs = mutableListOf<IntRange>()
+        var start = -1
+        for (x in 0..w) {
+            val on = x < w && whiteCols[x]
+            if (on && start < 0) start = x
+            if (!on && start >= 0) { runs += start until x; start = -1 }
+        }
+        val knobRuns = runs.filter { it.count() >= w * 0.12 && it.count() <= w * 0.6 }
+        if (knobRuns.size != 1) return Result(SwitchState.UNREADABLE, 0f)
+
+        // The track must exist on at least one side of the knob (non-white pixels), otherwise this is just a white box.
+        val knob = knobRuns[0]
+        val centre = (knob.first + knob.last) / 2f / (w - 1)
+        val trackLeft = knob.first >= w * 0.1f
+        val trackRight = (w - 1 - knob.last) >= w * 0.1f || centre >= 0.5f
+        if (!trackLeft && !trackRight) return Result(SwitchState.UNREADABLE, 0f)
+
+        val conf = (kotlin.math.abs(centre - 0.5f) * 2f).coerceIn(0f, 1f)
+        return when {
+            centre >= 0.62f -> Result(SwitchState.ON, conf)
+            centre <= 0.38f -> Result(SwitchState.OFF, conf)
+            else -> Result(SwitchState.UNREADABLE, conf)
+        }
+    }
+
+    private fun isNearWhite(argb: Int): Boolean {
+        val r = (argb shr 16) and 0xFF
+        val g = (argb shr 8) and 0xFF
+        val b = argb and 0xFF
+        return r >= 225 && g >= 225 && b >= 225
+    }
+}

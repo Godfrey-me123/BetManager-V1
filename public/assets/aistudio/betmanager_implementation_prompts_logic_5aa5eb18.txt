@@ -1,0 +1,857 @@
+================================================================================
+BETMANAGER — CONSOLIDATED IMPLEMENTATION PROMPTS & EXECUTION LOGIC
+================================================================================
+
+================================================================================
+STEP-BY-STEP IMPLEMENTATION LOGIC (EXECUTION ORDER & ARCHITECTURE PLAN)
+================================================================================
+
+To implement all four prompts cleanly without conflicts, redundant refactoring, or regressions, execute them in the following dependency-driven order:
+
+--------------------------------------------------------------------------------
+PHASE 1: IMMUTABLE SIGNAL IDENTITY, LIFECYCLE & SETTLEMENT AUTHORITY
+(Covers Prompt 2: "Prevent Stale Signal Replay and Recovery Stake Reuse Across Rounds"
+ & Prompt 1: "Clear Expired Signals, Preserve Recovery, and Execute New Signals Quickly")
+--------------------------------------------------------------------------------
+Step 1.1: Define Immutable Signal Ticket & Atomic State Machine (`AutomationEngine.kt`)
+  - Create an immutable `SignalTicket` data class capturing at the exact moment of qualification:
+    * `signalId`, `gameId`, `packageName`, `roundKey`, `roundEpoch`, `triggerSignature`,
+      `strategyId`, `decision`, `patternProgress`, `detectedAtMs`, `bettingPhase`.
+  - Define atomic lifecycle states:
+    * `QUALIFIED -> QUEUED -> EXECUTING -> TAP_DISPATCHED -> CONFIRMED` (or terminal `REJECTED` / `EXPIRED`).
+  - Ensure `PostScanAction.ExecuteAutoBet` carries the `SignalTicket` directly into `executeBetForMap()` without reconstructing round identity from global `roundEpochCounter`.
+
+Step 1.2: Fix Pending Settlement Gate & Delayed-Crash Condition (`AutomationEngine.kt`)
+  - Replace the single-round `!hasPendingBetForRound(roundKey)` gate in `processScreenMap()` with a game-wide check across `pendingSettlementBets` for any unresolved bet that can still mutate the authoritative progression.
+  - Fix the empty range bug `(eventTimeMs - pending.createdAtMs) in 0L until 0L` using explicit settlement lifecycle states and valid event ordering (no arbitrary sleep/delay).
+  - Ensure `applyOutcome()` updates the authoritative progression repository exactly once per verified win/loss, increments `progressionVersion`, and never alters recovery on unverified outcomes or expired signals.
+
+Step 1.3: Enforce Signal Expiration & Stale Rejection (`AutomationEngine.kt`, `BetSequence.kt`)
+  - Expire and clear any signal whose betting opportunity/round has closed, without resetting recovery state, loss count, recovery stage, or current recovery stake.
+  - Revalidate game identity, `roundEpoch`, `roundKey`, open betting phase, trigger signature, and unconsumed state before stake synchronization and immediately before BET dispatch.
+  - Log `STALE_SIGNAL_REJECTED — original round no longer active` or `WAITING_FOR_PREVIOUS_SETTLEMENT — next stake not yet authoritative` with full diagnostic fields.
+
+--------------------------------------------------------------------------------
+PHASE 2: SHARED PREPARED-STAKE HANDOVER & CRITICAL-PATH OPTIMIZATION
+(Covers Prompt 3: "Eliminate Bet Delays, Prevent Missed Signals and Guarantee Correct Recovery Stake Handover")
+--------------------------------------------------------------------------------
+Step 2.1: Implement Shared `PreparedStakeSnapshot` Handover (`AutomationEngine.kt`, `AutoTouchDriver.kt`, `BetSequence.kt`)
+  - Create a single verified snapshot retaining: `gameId`, `roundKey`, `expectedStake`, `verifiedReadBackValue`, `stakeFieldBounds`, `progressionVersion`, `consecutiveLossCount`, `recoveryDeficit`, `recoveryState`, `preparedAtMs`, `usedKeyboard`, and `fieldVerified`.
+  - When a qualifying signal arrives:
+    * Yield/cancel background `maybePreEditStake()`.
+    * Read latest authoritative progression and `progressionVersion`.
+    * Reuse the snapshot if game, round, `progressionVersion`, and stake value match; otherwise invalidate and synchronize once.
+    * Enforce single-writer protection on the stake field.
+
+Step 2.2: Streamline `processScreenMap()` Critical Path & Remove 4s Artificial Deadline (`AutomationEngine.kt`, `BetSequence.kt`)
+  - Move nonessential historical crash retrieval, repeated historical pattern scans, schedule checks, persistence, and UI/notification updates outside the critical BET dispatch path.
+  - Reuse the already-computed strategy decision and pattern progress in `executeBetForMap()` instead of re-evaluating legacy strategies.
+  - Grant equal highest execution priority to normal and recovery bets.
+  - Remove `BUDGET_MS = 4000L` and its timeout aborts in `BetSequence.kt` while keeping bounded safety waits for accessibility/touch operations.
+
+--------------------------------------------------------------------------------
+PHASE 3: IMMEDIATE POST-EDIT BET DISPATCH & KEYBOARD OBSCURATION CHECK
+(Covers Prompt 4: "Immediate Bet Tap After Successful Stake Edit"
+ & Prompt 3 Section 1 / Section 9)
+--------------------------------------------------------------------------------
+Step 3.1: Add Keyboard-Obscuration Target Check (`AutoTouchDriver.kt`)
+  - Add a minimal helper inspecting the input-method (IME) window bounds versus the BET target bounds.
+  - Only flag the BET target as obscured if the IME window actually overlaps/covers the BET control (do not treat the entire lower screen as blocked).
+
+Step 3.2: Implement Immediate Post-Edit BET Path (`BetSequence.kt`, `AutoTouchDriver.kt`)
+  - When `synchronizeStakeField()` succeeds and read-back matches within tolerance:
+    * Skip Android Back key dismissal, keyboard-close waits, layout-settle polling, redundant full-screen rescans, and duplicate `verifyStakeImmediatelyBeforeTap()`.
+    * Verify the BET target is visible, enabled, distinct from CANCEL/CASHOUT, and unobstructed by the IME window.
+    * Immediately invoke `driver.clickTarget()` (`TouchActionType.BET_TAP`) with existing debounce and `onTapDispatched` callback, keeping post-tap confirmation separate.
+  - Retain the existing safe fallback path if the target is covered, missing, disabled, or ambiguous, ensuring no blind coordinate taps or duplicate dispatches occur.
+
+--------------------------------------------------------------------------------
+PHASE 4: DIAGNOSTICS & END-TO-END VERIFICATION
+--------------------------------------------------------------------------------
+Step 4.1: Extend `BetExecutionTimings` & Structured Logging
+  - Record timestamps and durations for: crash detection, settlement completion, progression update, strategy qualification, signal latch, priority request, mutex acquisition, snapshot reuse/invalidation, stake edit start/end, immediate safety check, BET dispatch, and BET confirmation.
+  - Log whether the immediate path or fallback path was taken, and record explicit rejection/delay causes.
+
+Step 4.2: Execute Verification Matrix
+  - Validate all test scenarios across the four specifications (expired signal cleanup, recovery preservation across missed rounds, stale stake invalidation on progression change, IME open unobstructed vs. obstructed, rapid consecutive rounds, duplicate settlement events, and phase-close race conditions).
+
+
+================================================================================
+PROMPT 1 (VERBATIM — FROM writing-block (21).md)
+================================================================================
+
+**BETMANAGER — CLEAR EXPIRED SIGNALS, PRESERVE RECOVERY, AND EXECUTE NEW SIGNALS QUICKLY**
+
+Make only the changes necessary to ensure expired signals are cleared, recovery progression remains correct, and new valid signals are executed without unnecessary delays.
+
+### 1. Signal lifecycle
+- When a signal's betting opportunity has passed, expire and clear it.
+- Never queue an expired signal for execution in a later round.
+- Never reuse an old signal's decision, strategy result, or progress override for a new signal.
+- A newly detected signal must be evaluated independently using the current round and current strategy conditions.
+- Do not allow old signals to block valid new signals.
+
+### 2. Recovery must remain authoritative
+- Clearing an expired signal must never reset the recovery state, loss count, recovery stage, or current recovery stake.
+- After a verified loss, the next valid signal must use the correct stake calculated by the existing recovery progression.
+- After a verified win, apply the existing win/reset rules exactly once.
+- Do not reset recovery because a signal expired, a round changed, a bet was missed, or a betting opportunity closed.
+- Do not advance or reset recovery for an unverified outcome.
+
+### 3. Fast execution of new signals
+- Give valid normal bets and valid recovery bets equal highest execution priority.
+- Once a new signal qualifies, use the latest authoritative stake and execute the stake-edit and BET sequence as quickly as safely possible.
+- Avoid unnecessary rescanning, duplicate stake editing, keyboard dismissal, background pre-edit blocking, and redundant waiting.
+- Do not let nonessential processing delay a valid bet.
+- Keep necessary stake verification and existing touch-safety checks.
+
+### 4. Prevent stale stake reuse
+Before executing a new bet, confirm that the prepared stake matches the current authoritative recovery progression.
+If the progression changed after stake preparation, refresh the stake before BET.
+Do not reuse a previously prepared stake from an outdated recovery stage.
+
+### 5. Preserve existing functionality
+- Do not change strategy rules, signal detection conditions, stake formulas, multipliers, cashout settings, or existing win/loss verification.
+- Do not introduce forced betting or betting on every round.
+- Do not add arbitrary delays or new betting restrictions.
+- Do not change Auto Cash Out.
+- Do not rebuild or refactor unrelated components.
+
+### 6. Required verification
+Test these scenarios:
+1. An old signal expires, a new signal appears, and only the new signal is processed.
+2. A verified loss updates recovery stake; the next valid signal uses that updated stake.
+3. An expired signal does not reset recovery.
+4. A new signal does not reuse an outdated prepared stake.
+5. Multiple signals across consecutive rounds do not cause duplicate bets or stale execution.
+6. Normal and recovery bets receive equal execution priority.
+
+Report the exact files changed, the cause of any confirmed defect, and the tests actually performed. Preserve all unrelated working behaviour.
+
+
+================================================================================
+PROMPT 2 (VERBATIM — FROM writing-block (20).md)
+================================================================================
+
+# BETMANAGER — PREVENT STALE SIGNAL REPLAY AND RECOVERY STAKE REUSE ACROSS ROUNDS
+
+Inspect `betmanager (22).zip`, especially `AutomationEngine.kt`, `BetSequence.kt`, and the existing settlement/progression implementation.
+
+## Objective
+
+Fix two critical problems:
+
+1. Previously qualified signals can potentially execute in a later round.
+2. A new round can potentially reuse a recovery stake before the previous bet's verified outcome has updated recovery progression.
+
+Preserve all existing working functionality.
+
+### 1. Capture immutable signal identity
+
+When a strategy qualifies, immediately create an immutable signal ticket containing:
+
+- Unique signal ID.
+- Game identity.
+- Package/platform identity.
+- Exact round key.
+- Exact round epoch.
+- Trigger signature.
+- Strategy identity.
+- Strategy decision.
+- Pattern progress.
+- Signal detection timestamp.
+- Current betting phase.
+
+Capture the round key and epoch at the moment of qualification, not later when execution starts.
+
+Pass this exact ticket through `PostScanAction.ExecuteAutoBet()` into `executeBetForMap()`.
+
+Never reconstruct an old signal's round identity using the current global `roundEpochCounter`.
+
+### 2. Reject stale signals
+
+Before stake synchronization and again immediately before BET dispatch:
+
+- Verify that the current game is still the same.
+- Verify that the current round epoch matches the signal ticket.
+- Verify that the current round key matches the original signal.
+- Verify that the betting phase is still open.
+- Verify that the signal has not already been consumed or executed.
+- Verify that the strategy trigger signature still belongs to this round.
+
+If the game has advanced to another round, permanently reject the old signal.
+
+Never transfer an old signal into a new round.
+
+Never reuse a stale `customDecisionOverride` or `customProgressOverride` merely because it was passed into the execution function.
+
+A new round must obtain its own fresh strategy qualification.
+
+### 3. One-shot signal consumption
+
+Implement atomic signal ownership.
+
+A signal must move through explicit states:
+
+- QUALIFIED
+- QUEUED
+- EXECUTING
+- TAP_DISPATCHED
+- CONFIRMED
+- REJECTED or EXPIRED
+
+Prevent two execution paths from claiming the same signal.
+
+A failed attempt before physical tap dispatch may retry the same signal only while its original round is still open and all authorization remains valid.
+
+After tap dispatch, never dispatch another tap for the same signal.
+
+A signal rejected because its round has ended must never become eligible again.
+
+Do not allow an old trigger signature to qualify again in a later round unless the existing strategy evaluator independently identifies a genuinely new occurrence.
+
+### 4. Fix previous-round pending settlement protection
+
+Inspect the automatic betting gate in `processScreenMap()`.
+
+Currently, checking only:
+
+`!hasPendingBetForRound(roundKey)`
+
+does not protect against unresolved bets from previous rounds.
+
+Inspect all `pendingSettlementBets` and determine whether any unresolved bet for the same game can still change the authoritative stake progression.
+
+Before allowing another automatic bet:
+
+- Resolve the previous bet through the existing settlement system.
+- Apply verified win/loss progression exactly once.
+- Save the updated authoritative progression.
+- Only then authorize the next stake.
+
+Do not reuse the old recovery stake while a previous outcome that could change it remains unresolved.
+
+Do not interpret an unverified outcome as a win or loss.
+
+Do not delete or ignore pending settlement records just to allow another bet.
+
+### 5. Correct the impossible delayed-crash condition
+
+Inspect:
+
+`(eventTimeMs - pending.createdAtMs) in 0L until 0L`
+
+This range is empty.
+
+Determine the intended delayed-crash behavior and replace the defective condition with explicit settlement state and valid event ordering.
+
+Do not replace it with an arbitrary fixed delay.
+
+Use the actual settlement evidence and pending-bet lifecycle to decide whether the next stake is authoritative.
+
+Remove obsolete delayed-rescan logic only if the corrected settlement flow makes it unnecessary.
+
+### 6. Recovery progression must be applied exactly once
+
+Use the existing `applyOutcome()` and authoritative progression repository.
+
+Requirements:
+
+- A verified loss advances the configured recovery progression exactly once.
+- A verified win applies the existing win progression exactly once.
+- Duplicate settlement events cannot advance progression twice.
+- An unverified outcome cannot advance or reset progression.
+- A new bet must use the latest authoritative progression version.
+- A prepared stake from an earlier progression version must be invalidated.
+- The same recovery stake must not be reused for a new round after a verified outcome has changed the required stake.
+
+Do not create another recovery calculator.
+
+Do not change martingale, doubling, adding, keeping, or other configured progression formulas.
+
+### 7. Preserve betting speed
+
+Do not introduce arbitrary waiting periods.
+
+When the previous settlement is verified and the new progression is saved:
+
+1. Resolve the next qualifying signal.
+2. Read the latest authoritative recovery stake.
+3. Reuse a prepared stake only if its progression version and value still match.
+4. Edit only if necessary.
+5. Verify the actual stake.
+6. Dispatch BET immediately when the target is safe.
+
+Normal bets and recovery bets retain equal highest execution priority.
+
+Background pre-editing remains lower priority.
+
+Do not let historical pattern processing delay this sequence.
+
+### 8. Required diagnostics
+
+Log the following for every signal:
+
+- Signal ID.
+- Original game and round identity.
+- Original round epoch.
+- Execution round identity.
+- Trigger signature.
+- Signal state.
+- Whether the signal was reused or rejected.
+- Rejection reason.
+- Current authoritative progression version.
+- Recovery loss count.
+- Recovery stake before and after settlement.
+- Pending settlement count for the game.
+- Stake used for the dispatched bet.
+
+If a stale signal is rejected, log:
+
+`STALE_SIGNAL_REJECTED — original round no longer active`
+
+If a previous outcome is unresolved, log:
+
+`WAITING_FOR_PREVIOUS_SETTLEMENT — next stake not yet authoritative`
+
+If recovery progression changes, record the old and new progression versions.
+
+### 9. Required tests
+
+Test:
+
+1. Signal qualified in round A, execution delayed, round B begins.
+2. Round A signal must not execute in round B.
+3. Two queued copies of the same signal.
+4. Same trigger signature appearing in a genuinely new occurrence.
+5. Recovery loss settled before next round.
+6. Recovery win settled before next round.
+7. Next round opens while previous settlement is pending.
+8. Previous settlement remains unverified.
+9. Duplicate verified loss event.
+10. Duplicate verified win event.
+11. Background stake pre-edit contains an old recovery amount.
+12. Recovery progression changes while stake preparation is running.
+13. Signal remains valid while waiting for a safe stake edit in the same round.
+14. Game changes while a signal is queued.
+15. Betting phase closes before physical tap dispatch.
+
+Verify that no stale signal is executed and no new round uses a recovery stake that has become outdated.
+
+### 10. Strict preservation
+
+Do not change:
+
+- Strategy definitions or qualification rules.
+- Existing recovery formulas.
+- Verified settlement evidence requirements.
+- Stake limits and balance protection.
+- BET and CASHOUT hand separation.
+- Touch safety.
+- Game detection and reconnection.
+- Notifications and monitoring.
+- Existing history.
+- Accidental-exit coordinate memory.
+
+Do not modify Auto Cash Out.
+
+Do not introduce arbitrary delays to conceal synchronization defects.
+
+Do not create another betting execution path or source of truth.
+
+Report exact modified files, tests executed, and tests not executed.
+
+Implement only these corrections and necessary supporting changes.
+
+
+================================================================================
+PROMPT 3 (VERBATIM — FROM writing-block (19).md)
+================================================================================
+
+# BETMANAGER — ELIMINATE BET DELAYS, PREVENT MISSED SIGNALS AND GUARANTEE CORRECT RECOVERY STAKE HANDOVER
+
+Inspect the latest `betmanager (22).zip`.
+
+The objective is to eliminate unnecessary delays between a qualifying signal and the actual BET tap, prevent repeated stake editing, and ensure that every authorized recovery bet uses the correct calculated recovery stake.
+
+This is a targeted execution-coordination improvement.
+
+Do not rebuild or refactor unrelated systems.
+
+## 1. Fix the confirmed post-edit delay
+
+Inspect `BetSequence.kt` and `AutoTouchDriver.kt`.
+
+The current fast-path condition requires:
+
+- Keyboard closed.
+- `!syncResult.usedTouchTap`, unless already synced.
+
+This sends many successful touch-based stake edits through the slow keyboard-dismissal and layout-settle path.
+
+Change this behavior.
+
+After successful stake synchronization and a matching read-back:
+
+1. Do not automatically send Android Back.
+2. Do not wait for keyboard dismissal.
+3. Do not perform unnecessary layout-settle polling.
+4. Do not perform a redundant full screen scan.
+5. Do not repeat stake verification when the existing successful synchronization result is still valid.
+6. Immediately dispatch the existing BET action when the BET target is safely accessible.
+
+The keyboard being open must not automatically prevent BET execution.
+
+If the keyboard covers the BET target, use an existing safe accessibility action if it can reliably reach the actual BET control. Otherwise use the smallest necessary fresh target check and safe fallback.
+
+Never blindly tap an old coordinate if the keyboard has moved or covered the target.
+
+Preserve the distinction between a dispatched BET tap and a confirmed bet.
+
+## 2. Remove the artificial four-second deadline
+
+In `BetSequence.kt`, remove the artificial `BUDGET_MS = 4000L` preparation deadline and all abort conditions that exist solely because that deadline expired.
+
+The deadline must not discard a valid qualifying normal or recovery bet.
+
+Do not replace it with another arbitrary overall deadline.
+
+Keep necessary bounded waits for actual accessibility, screen-state, and touch-dispatch operations.
+
+The goal is to eliminate artificial delays and dropped signals, not to bypass essential safety checks.
+
+## 3. Introduce a shared verified prepared-stake handover
+
+Inspect:
+
+- `AutomationEngine.maybePreEditStake()`
+- `AutomationEngine.executeBetForMap()`
+- `AutoTouchDriver.synchronizeStakeField()`
+- `AutoTouchDriver.verifyStakeImmediatelyBeforeTap()`
+- `BetSequence.execute()`
+
+Currently, background pre-editing and the actual BET sequence can synchronize the stake independently.
+
+Implement one reusable prepared-stake snapshot or equivalent existing architecture.
+
+It must retain:
+
+- Game/session identity.
+- Round identity.
+- Expected stake.
+- Actual verified read-back value.
+- Stake-field identity and bounds.
+- Authoritative progression version.
+- Consecutive loss count.
+- Recovery deficit.
+- Recovery state.
+- Preparation timestamp.
+- Whether keyboard interaction occurred.
+- Whether the actual game field was successfully verified.
+
+### Handover rules
+
+When a qualifying signal arrives:
+
+1. Immediately request execution priority.
+2. Cancel or yield background stake preparation.
+3. Read the latest authoritative progression.
+4. Compare the required stake with the prepared-stake snapshot.
+5. If the game field already contains the correct stake and the snapshot matches the current progression version, reuse the successful preparation result.
+6. Do not edit the same stake again.
+7. If the progression version or required stake changed, invalidate the old preparation and synchronize the new stake once.
+8. After successful read-back, proceed directly to BET dispatch.
+
+Never reuse a prepared stake from another game, round, or outdated recovery progression.
+
+Do not treat the floating hand display as proof of the actual game stake.
+
+## 4. Recovery bets must never use stale stakes
+
+Normal bets and authorized recovery bets have equal highest execution priority.
+
+The existing authoritative progression system remains the source of truth.
+
+After a genuine verified loss:
+
+- Apply the existing loss progression.
+- Commit the updated recovery stake and progression version.
+- Invalidate any prepared stake based on the previous progression.
+- Prepare the new recovery stake.
+- Execute the next qualifying recovery bet immediately after the correct stake is verified.
+
+A normal prepared stake must never replace a required recovery stake.
+
+A recovery bet must never be dispatched using an old normal stake.
+
+Do not skip recovery calculations, reset recovery, or silently fall back to the base stake.
+
+If the previous bet is still awaiting settlement and its result could change the required next stake, do not dispatch a bet with an unconfirmed stake. Resolve the existing settlement evidence first and proceed immediately once the correct stake becomes authoritative.
+
+Do not introduce an arbitrary two-second wait.
+
+## 5. Fix the delayed-settlement hold defect
+
+Inspect the following condition in `AutomationEngine.kt`:
+
+`(eventTimeMs - pending.createdAtMs) in 0L until 0L`
+
+The range is empty and cannot match.
+
+Determine the intended delayed-crash protection behavior and correct it.
+
+Do not simply add a fixed delay.
+
+Use explicit settlement state and events to determine whether the next stake is ready.
+
+Requirements:
+
+- A confirmed loss must update recovery progression before the next bet uses its stake.
+- A verified win must use the existing win-progression behavior.
+- An unverified result must not be treated as a win or loss.
+- A pending settlement must not silently authorize a stale stake.
+- Once settlement and progression are resolved, do not add unnecessary waiting before the next valid bet.
+
+Preserve all existing settlement evidence requirements.
+
+## 6. Reduce work before BET dispatch
+
+Inspect `processScreenMap()` in `AutomationEngine.kt`.
+
+The current screen-processing path performs crash history and custom pattern processing before the automatic BET dispatch decision.
+
+Identify work that can safely be moved out of the time-critical betting path, especially:
+
+- Full historical crash-record retrieval.
+- Repeated custom strategy evaluation over historical records.
+- Time-schedule evaluation.
+- Nonessential history persistence and UI updates.
+- Nonessential notification work.
+
+Do not remove any configured strategy or its ability to qualify a signal.
+
+Do not move a strategy evaluation asynchronously if doing so would allow the app to place a bet before that strategy has actually qualified.
+
+Instead:
+
+1. Run the minimum required strategy authorization.
+2. Capture the qualifying decision, trigger signature, game, and round identity.
+3. Latch the authorized signal.
+4. Request BET execution priority immediately.
+5. Run unrelated history, display, and notification work outside the critical execution path.
+
+Reuse the already-computed strategy decision and progress when entering `executeBetForMap()`.
+
+Avoid evaluating the same legacy strategy a second time.
+
+Retain fresh round, game, phase, duplicate-bet, and active-bet validation before the physical tap.
+
+## 7. Protect qualifying signals against being dropped
+
+Implement a reliable signal handover.
+
+A qualifying signal must not disappear because:
+
+- A background stake edit is running.
+- A screen scan is waiting on a mutex.
+- A previous strategy evaluation is still completing.
+- An unnecessary layout-settle operation is running.
+- The four-second budget expires.
+- A recovery calculation is being synchronized.
+
+Use a per-round authorized signal state.
+
+Requirements:
+
+- Latch each qualifying signal with its round identity and strategy signature.
+- Do not lose a valid signal merely because another screen-processing operation is running.
+- Prevent multiple BET taps for the same round.
+- Do not replay a stale signal after the betting phase has closed.
+- Revalidate the current game, round, betting phase, and BET target before dispatch.
+- If the round has already moved into flight, do not attempt a late tap.
+- Keep a clear distinction between signal detected, BET requested, BET dispatched, and BET confirmed.
+
+A valid signal must be either executed safely or explicitly rejected with a recorded reason. Never silently discard it.
+
+## 8. Remove unnecessary duplicate editing
+
+Inspect the background pre-edit and actual bet paths.
+
+If the correct stake has already been entered and verified for the current game, round, and progression version:
+
+- Do not reopen the stake field.
+- Do not clear and re-enter the same value.
+- Do not perform another synchronization.
+- Do not wait for another keyboard cycle.
+
+If a recovery stake changed after settlement, edit the new amount once.
+
+Preserve the existing single-writer protection.
+
+Do not allow simultaneous stake-field writers.
+
+## 9. BET tap execution
+
+Once the correct stake is verified and the BET target is safely available:
+
+- Use the existing `BET_TAP` action.
+- Use the existing touch serialization.
+- Preserve BET debounce and duplicate protection.
+- Dispatch immediately.
+- Do not insert arbitrary delays.
+- Keep post-tap confirmation separate.
+
+Do not bypass essential stake read-back evidence or game-control safety.
+
+## 10. Diagnostics
+
+Extend existing `BetExecutionTimings` and logging.
+
+Measure:
+
+- Crash detection time.
+- Verified settlement completion time.
+- Recovery progression update time.
+- Strategy qualification time.
+- Signal latch time.
+- BET priority request time.
+- Mutex acquisition time.
+- Prepared-stake reuse or invalidation.
+- Stake edit start and completion.
+- Read-back verification.
+- Keyboard state and target availability.
+- BET tap dispatch.
+- BET confirmation.
+
+For every missed or delayed qualifying signal, record the actual stage responsible.
+
+Distinguish:
+- Strategy did not qualify.
+- Previous settlement still pending.
+- Recovery stake changed.
+- Background pre-edit yielded.
+- Screen scan delay.
+- Mutex wait.
+- Stake synchronization.
+- BET target unavailable.
+- Betting phase closed.
+- Touch dispatch failure.
+
+Do not claim a speed improvement without timing evidence.
+
+## 11. Strict preservation
+
+Keep all existing functionality intact:
+
+- Strategy qualification and configured pattern rules.
+- Base, double, add, keep, and martingale calculations.
+- Recovery progression and limits.
+- Verified win/loss settlement.
+- Balance checks and configured safety limits.
+- Duplicate-bet protection.
+- Game identification and session restoration.
+- BET HAND and CASHOUT HAND separation.
+- Accidental-exit coordinate memory.
+- Touch safety and accessibility.
+- Notifications and monitoring.
+- Existing historical records.
+
+Do not modify Auto Cash Out behavior.
+
+Do not introduce another stake calculator or settlement engine.
+
+Do not create a second betting execution path.
+
+Do not remove synchronization that protects against concurrent stake writes.
+
+## 12. Required tests
+
+Test:
+
+1. Normal bet with stake already correctly pre-edited.
+2. Normal bet requiring one stake edit.
+3. Recovery bet after a verified loss.
+4. Recovery stake changed after background pre-edit.
+5. Consecutive verified losses and successive recovery stakes.
+6. Verified win followed by existing win-progression behavior.
+7. Unverified settlement while a new round appears.
+8. Target-reaching crash followed by the next betting round.
+9. Large multiplier and custom-pattern processing.
+10. Background pre-edit interrupted by a qualifying signal.
+11. Keyboard open after successful stake edit.
+12. BET target visible and unobstructed while keyboard is open.
+13. BET target covered by keyboard.
+14. Duplicate signals for the same round.
+15. Delayed screen scans and accessibility responses.
+16. Bet phase closes before tap.
+17. Tap dispatched but confirmation delayed.
+18. No duplicate stake edit when the prepared value remains valid.
+
+Verify that normal and recovery bets both use the correct authoritative stake.
+
+## 13. Final report
+
+Report exact modified files, defects corrected, new stake handover behavior, settlement protection, strategy-processing optimizations, and measured execution timings.
+
+List tests actually executed and tests not executed.
+
+Do not claim that no signals can ever be missed because of external game timing. Demonstrate that internal processing does not silently discard valid signals.
+
+Implement only these changes and necessary supporting fixes. Preserve all unrelated working code and behavior.
+
+
+================================================================================
+PROMPT 4 (VERBATIM — FROM writing-block (18).md)
+================================================================================
+
+# BETMANAGER — IMMEDIATE BET TAP AFTER SUCCESSFUL STAKE EDIT
+
+Inspect the latest `betmanager (22).zip` and implement a focused improvement in `BetSequence.kt` and the necessary `AutoTouchDriver.kt` methods.
+
+## Objective
+
+When the app finishes editing the stake successfully, it must proceed to press BET immediately instead of first dismissing the keyboard, waiting for layout settling, rescanning, and repeating stake verification.
+
+The goal is to avoid missing valid betting opportunities because of unnecessary delays after the stake has already been entered.
+
+## 1. Add an immediate post-edit BET path
+
+Inspect the existing flow:
+
+- `synchronizeStakeField()`
+- `StakeSyncResult`
+- `verifyStakeImmediatelyBeforeTap()`
+- `closeKeyboardAndWaitLayoutSettleDetailed()`
+- `clickTarget()`
+
+When `synchronizeStakeField()` returns success and its read-back value matches the requested stake within the configured tolerance:
+
+1. Record the successful stake synchronization.
+2. Do not call Android Back just to dismiss the keyboard.
+3. Do not wait for keyboard dismissal.
+4. Do not wait for layout settling.
+5. Do not run another full screen scan solely to verify the same stake again.
+6. Do not perform a second redundant stake verification.
+7. Immediately dispatch the existing BET action using the already identified BET target, provided it is still safe to tap.
+
+The successful stake synchronization already provides the required stake-entry read-back evidence. Reuse that result.
+
+## 2. Keyboard-open behavior
+
+The keyboard must not automatically prevent the BET action.
+
+If the keyboard remains open after editing:
+
+- Do not automatically dismiss it.
+- Check whether the existing BET target is still visible and safely outside the keyboard's occupied area.
+- If it is safe, immediately dispatch the BET tap.
+- If the keyboard covers the BET target, do not blindly tap the old coordinates. Use the existing safe recovery/interaction path only if it can reach the correct BET target without an unnecessary delay.
+- Never let a keyboard interaction accidentally trigger Back navigation, game exit, or another control.
+
+Add the smallest necessary helper to determine whether the BET target is obscured by the input-method window. Do not treat the entire lower screen as blocked.
+
+## 3. Preserve essential safety checks
+
+Do not remove the following:
+
+- Successful stake-entry result.
+- Stake read-back value matching the requested stake.
+- Existing strategy authorization.
+- Existing round and duplicate-bet protection.
+- Existing game identity and betting-phase protection.
+- Existing BET versus CANCEL/CASHOUT target distinction.
+- Existing touch dispatch serialization.
+- Existing debounce protection.
+
+Do not tap BET if stake synchronization failed.
+
+Do not use the floating hand's displayed value as proof that the actual game stake was entered.
+
+Do not use an outdated or unsafe coordinate if the BET target has moved or become obscured.
+
+The objective is to remove redundant verification and waiting, not to remove the evidence that the correct stake was entered.
+
+## 4. Immediate tap dispatch
+
+After successful synchronization and the required target-safety check:
+
+- Call the existing `driver.clickTarget()` for `TouchActionType.BET_TAP`.
+- Preserve the existing BET debounce group.
+- Preserve the existing `onTapDispatched` callback.
+- Record the exact dispatch timestamp.
+- Do not insert artificial delays between successful stake synchronization and BET dispatch.
+
+Keep the existing post-tap confirmation process. It must continue determining whether the bet was actually accepted.
+
+A dispatched tap is not automatically a confirmed bet.
+
+## 5. Keep the existing fallback path
+
+If the immediate path cannot safely tap because the target is covered, missing, disabled, or ambiguous:
+
+- Use the existing safe fallback.
+- Do not send a blind coordinate tap.
+- Do not create a duplicate bet attempt.
+- Preserve the current recovery and pending-bet protections.
+
+Do not let a failed immediate-path attempt dispatch a second BET without first establishing whether the original tap was dispatched.
+
+## 6. Timing measurements
+
+Extend the existing `BetExecutionTimings` diagnostics to distinguish:
+
+- Stake edit started.
+- Stake edit completed.
+- Immediate BET safety check completed.
+- BET tap dispatched.
+
+Record the elapsed time between successful stake editing and BET dispatch.
+
+Log whether the immediate path was used or the fallback path was required.
+
+Do not claim a speed improvement without actual timing measurements.
+
+## 7. Strict preservation
+
+Do not change:
+
+- Stake calculations or progression.
+- Recovery calculations or recovery priority.
+- Verified settlement.
+- Strategy detection.
+- Bet qualification.
+- Balance checks and configured limits.
+- BET HAND or CASHOUT HAND coordinates.
+- Cashout behavior.
+- Existing game detection.
+- Accidental-exit coordinate memory.
+- Existing notifications and monitoring.
+- Existing touch safety and duplicate-bet protection.
+
+Do not create another betting execution path or another stake writer.
+
+Do not refactor unrelated components.
+
+## 8. Tests
+
+Test:
+
+1. Stake already correct and keyboard closed.
+2. Stake edited successfully while keyboard remains open and BET target is unobstructed.
+3. Stake edited successfully but keyboard covers BET target.
+4. Stake edit fails.
+5. BET target disappears or becomes disabled.
+6. BET target changes to CANCEL or CASHOUT.
+7. Recovery stake is edited and immediately dispatched.
+8. Normal stake is edited and immediately dispatched.
+9. A second signal arrives while the first tap is pending.
+10. The tap is dispatched but post-tap confirmation is delayed.
+11. The immediate path does not cause accidental Back navigation or game exit.
+
+Compare actual stake-edit-completion-to-BET-dispatch timings before and after the change.
+
+## 9. Final report
+
+Report exact modified files, the new immediate execution path, safety conditions, measured timings, tests executed, and tests not executed.
+
+Implement only this improvement and its necessary supporting changes. Preserve all other working behavior.

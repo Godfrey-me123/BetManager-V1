@@ -1,0 +1,378 @@
+package com.example.data.engine
+
+import com.example.data.model.LogCategory
+import com.example.data.model.StrategyConfig
+import com.example.service.AccessibilityController
+import com.example.service.AutoTouchDriver
+import com.example.service.GamePhase
+import com.example.service.RectBounds
+import com.example.service.ScanReason
+import com.example.service.ScanScheduler
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+
+data class BetAttemptResult(
+    val placed: Boolean,
+    val confirmed: Boolean,
+    val stakeWanted: Double,
+    val stakeReadBack: String = "",
+    val reason: String,
+    val usingHandIndex: Int = 1,
+    val verifiedAutoCashOutState: com.example.service.SwitchState = com.example.service.SwitchState.UNREADABLE,
+    val verifiedAutoCashOutTarget: Double? = null
+)
+
+/**
+ * Single verified bet sequence (Section 5 & Section 6) with a 6-second execution budget.
+ * Focused purely on placing bets (no cash out logic).
+ */
+class BetSequence(
+    private val driver: AutoTouchDriver,
+    private val scheduler: ScanScheduler,
+    private val timeProvider: () -> Long = { System.currentTimeMillis() },
+    private val onLog: suspend (LogCategory, String, String) -> Unit = { _, _, _ -> }
+) {
+    companion object {
+        const val BUDGET_MS = 6000L
+    }
+
+    suspend fun execute(
+        config: StrategyConfig,
+        stake: Double,
+        isRunning: Boolean,
+        hasActiveBet: Boolean,
+        handLockedForRound: Boolean,
+        todayProfit: Double,
+        decision: StrategyDecision,
+        isManualTrigger: Boolean = false,
+        preferredBetBounds: RectBounds? = null
+    ): BetAttemptResult {
+        val startMs = timeProvider()
+        fun budgetExpired(): Boolean = (timeProvider() - startMs) >= BUDGET_MS
+
+        // 1. Pre-checks
+        if (!isRunning && !isManualTrigger) {
+            return abort(stake, "Engine is paused", LogCategory.SKIP)
+        }
+        if (hasActiveBet || handLockedForRound) {
+            return abort(stake, "Bet already active for this round", LogCategory.SKIP)
+        }
+        if (stake <= 0.0) {
+            return abort(stake, "Invalid stake amount", LogCategory.ERROR)
+        }
+        if (config.dailyLossLimit > 0.0 && todayProfit <= -config.dailyLossLimit) {
+            return abort(stake, "Stopped: daily loss limit reached", LogCategory.SKIP)
+        }
+        if (config.dailyProfitTarget > 0.0 && todayProfit >= config.dailyProfitTarget) {
+            return abort(stake, "Stopped: daily profit target reached", LogCategory.SKIP)
+        }
+
+        // 2. Strategy decision
+        if (!decision.shouldBet) {
+            return abort(stake, decision.reason, LogCategory.SKIP)
+        }
+
+        // 3. Fresh scan (S2), targeting calibrated BET hand panel if specified
+        val scan = scheduler.runScan(ScanReason.PRE_BET_S2, preferredBetBounds)
+        if (!scan.gameWindowFound) {
+            return abort(stake, "Game window not found", LogCategory.SKIP)
+        }
+        if (scan.panelCount > 1) {
+            onLog(
+                LogCategory.DETECTION,
+                "using hand ${scan.usingHandIndex}",
+                "Detected ${scan.panelCount} bet panels; targeting panel ${scan.usingHandIndex}"
+            )
+        }
+        if (scan.conflictReason != null) {
+            return abort(stake, scan.conflictReason, LogCategory.ERROR)
+        }
+        if (scan.phase != GamePhase.BETTING_OPEN) {
+            return abort(stake, "Phase is ${scan.phase.name}, betting not open", LogCategory.SKIP)
+        }
+        fun buildCalibratedBetTarget(currentScan: com.example.service.ScreenMap): com.example.service.UiTarget? {
+            if (preferredBetBounds == null || preferredBetBounds.isEmpty) return null
+            if (!currentScan.gameWindowFound || currentScan.phase != GamePhase.BETTING_OPEN) return null
+            if (currentScan.cancelButton != null || currentScan.stakeField == null) return null
+            return com.example.service.UiTarget(
+                nodeId = "",
+                viewId = "calibrated_bet_target",
+                text = "BET",
+                contentDescription = "Calibrated BET coordinate",
+                bounds = preferredBetBounds,
+                isClickable = true,
+                isEnabled = true,
+                isVisible = true
+            )
+        }
+
+        val initialBetButton = scan.betButton
+            ?: buildCalibratedBetTarget(scan)
+            ?: return abort(stake, "Bet button not found", LogCategory.SKIP)
+        if (!initialBetButton.isEnabled || !initialBetButton.isVisible) {
+            return abort(stake, "Bet button disabled or hidden", LogCategory.SKIP)
+        }
+        val initialStakeField = scan.stakeField
+            ?: return abort(stake, "Stake box not found", LogCategory.ERROR)
+
+        // Balance checks (non-blocking if balance is temporarily unreadable unless balanceFloor > 0)
+        if (config.balanceFloor > 0.0) {
+            val bal = scan.balance
+            if (bal == null) {
+                return abort(stake, "Balance unreadable while balance floor is active", LogCategory.SKIP)
+            }
+            if (bal < config.balanceFloor) {
+                return abort(stake, "Stopped: balance ${StakeCalculator.formatStake(bal)} below floor", LogCategory.SKIP)
+            }
+        }
+        if (scan.balance != null && scan.balance < stake) {
+            return abort(
+                stake,
+                "Insufficient balance (${StakeCalculator.formatStake(scan.balance)} < ${StakeCalculator.formatStake(stake)})",
+                LogCategory.SKIP
+            )
+        }
+
+        if (budgetExpired()) {
+            return abort(stake, "Bet window budget expired", LogCategory.SKIP)
+        }
+
+        // 3.5 Configure built-in Game Auto Cash Out if enabled
+        var verifiedAutoCashOutState = scan.autoCashOutState
+        var verifiedAutoCashOutTarget = scan.autoCashOutTarget
+
+        if (config.gameAutoCashOutEnabled) {
+            val currentAutoState = scan.autoCashOutState
+            val autoSwitch = scan.autoCashOutSwitchTarget
+            if (currentAutoState == com.example.service.SwitchState.OFF && autoSwitch != null) {
+                onLog(LogCategory.STAKE, "Enabling game Auto Cash Out", "Toggling game auto cash out switch ON")
+                driver.clickTarget(autoSwitch, allowDebounceSkip = false)
+                delay(250L)
+            }
+            val postSwitchScan = scheduler.runScan(ScanReason.PRE_BET_S2, preferredBetBounds)
+            val postSwitchState = postSwitchScan.autoCashOutState
+            if (postSwitchState != com.example.service.SwitchState.ON) {
+                val why = if (postSwitchState == com.example.service.SwitchState.OFF) "is OFF" else "could not be verified from the game screen"
+                return abort(
+                    stake,
+                    "Game Auto Cash Out switch $why (state=${postSwitchState.name}, source=${postSwitchScan.autoCashOutStateSource}" +
+                        (postSwitchScan.ocrEvidence?.conflicts?.takeIf { it.isNotEmpty() }?.let { ", conflicts=$it" } ?: "") + ")",
+                    LogCategory.ERROR
+                )
+            }
+            verifiedAutoCashOutState = postSwitchState
+
+            val targetVal = config.gameAutoCashOutTarget.takeIf { it >= 1.01 } ?: 2.0
+            val targetField = postSwitchScan.autoCashOutTargetField ?: scan.autoCashOutTargetField
+            val currentAutoTarget = postSwitchScan.autoCashOutTarget
+            if (currentAutoTarget == null || abs(currentAutoTarget - targetVal) > 0.05) {
+                if (targetField != null) {
+                    onLog(LogCategory.STAKE, "Setting game Auto Cash Out target to $targetVal", "Target bounds ${targetField.bounds}")
+                    val targetEntry = driver.setVerifiedAutoCashOutTarget(
+                        fieldBounds = targetField.bounds,
+                        initialTarget = targetField,
+                        expectedValue = targetVal,
+                        formattedText = StakeCalculator.formatStake(targetVal),
+                        preferredBetPanelBounds = preferredBetBounds
+                    )
+                    if (!targetEntry.success) {
+                        return abort(stake, targetEntry.errorReason ?: "Auto cashout target unverified", LogCategory.ERROR)
+                    }
+                    verifiedAutoCashOutTarget = targetEntry.readBackValue ?: targetVal
+                } else {
+                    return abort(stake, "Game Auto Cash Out target field not found", LogCategory.ERROR)
+                }
+            } else {
+                verifiedAutoCashOutTarget = currentAutoTarget
+            }
+
+            val finalVerifyScan = scheduler.runScan(ScanReason.PRE_BET_S2, preferredBetBounds)
+            if (finalVerifyScan.autoCashOutState != com.example.service.SwitchState.ON) {
+                return abort(stake, "Game Auto Cash Out switch became OFF during final verification", LogCategory.ERROR)
+            }
+            val finalTarget = finalVerifyScan.autoCashOutTarget
+            if (finalTarget == null || abs(finalTarget - targetVal) > 0.05) {
+                return abort(stake, "Game Auto Cash Out target verification mismatch (read=${finalTarget ?: "null"}, expected=$targetVal)", LogCategory.ERROR)
+            }
+            verifiedAutoCashOutTarget = finalTarget
+        }
+
+        // 4. Set stake with AutoTouchDriver (skip typing if game field already shows target stake within tolerance)
+        val formattedStake = StakeCalculator.formatStake(stake)
+        val existingStakeVal = AccessibilityController.parseNumericValue(initialStakeField.primaryText())
+        val stakeAlreadyMatches = existingStakeVal != null && abs(existingStakeVal - stake) <= config.stakeTolerance
+
+        val freshStakeReadBack: String
+        val freshBetButton: com.example.service.UiTarget
+        val usingHandIndex: Int
+
+        if (stakeAlreadyMatches && !scan.hasImeWindow) {
+            onLog(
+                LogCategory.STAKE,
+                "Stake already $formattedStake",
+                "Field shows '${initialStakeField.primaryText()}' — skipping stake edit"
+            )
+            freshStakeReadBack = initialStakeField.primaryText()
+            freshBetButton = initialBetButton
+            usingHandIndex = scan.usingHandIndex
+        } else {
+            val stakeReadText: String
+            if (stakeAlreadyMatches) {
+                onLog(
+                    LogCategory.STAKE,
+                    "Stake already $formattedStake (closing IME)",
+                    "Field shows '${initialStakeField.primaryText()}' — dismissing keyboard before tap"
+                )
+                stakeReadText = initialStakeField.primaryText()
+            } else {
+                onLog(LogCategory.STAKE, "Setting stake $formattedStake", "Target bounds ${initialStakeField.bounds}")
+
+                val stakeEntry = driver.setVerifiedNumericField(
+                    fieldBounds = initialStakeField.bounds,
+                    initialTarget = initialStakeField,
+                    expectedValue = stake,
+                    formattedText = formattedStake,
+                    tolerance = config.stakeTolerance,
+                    fieldLabel = "stake",
+                    preferredBetPanelBounds = preferredBetBounds
+                )
+                if (!stakeEntry.success) {
+                    return abort(
+                        stake,
+                        stakeEntry.errorReason ?: "stake could not be set (field shows ${stakeEntry.readBackText})",
+                        LogCategory.ERROR,
+                        stakeReadBack = stakeEntry.readBackText
+                    )
+                }
+                stakeReadText = stakeEntry.readBackText
+            }
+
+            if (budgetExpired()) {
+                return abort(stake, "Bet window budget expired before layout settle", LogCategory.SKIP, stakeReadText)
+            }
+
+            // 5. Close keyboard if present, verify IME closed, settle layout, re-find Bet & verify stake
+            val settleResult = driver.closeKeyboardAndWaitLayoutSettleDetailed(
+                settleIntervalMs = 120L,
+                timeoutMs = 1500L,
+                preferredBetPanelBounds = preferredBetBounds
+            )
+            val settledScan = settleResult.scan ?: return abort(
+                stake,
+                settleResult.failureReason ?: "Layout did not settle after keyboard close",
+                LogCategory.ERROR,
+                stakeReadText
+            )
+
+            if (settledScan.phase != GamePhase.BETTING_OPEN) {
+                return abort(
+                    stake,
+                    "Phase closed before Bet tap (${settledScan.phase.name})",
+                    LogCategory.SKIP,
+                    stakeReadText
+                )
+            }
+
+            val freshStakeField = settledScan.stakeField
+                ?: return abort(stake, "Stake box vanished after layout settle", LogCategory.ERROR, stakeReadText)
+            val reVerifiedValue = AccessibilityController.parseNumericValue(freshStakeField.primaryText())
+            if (reVerifiedValue == null || abs(reVerifiedValue - stake) > config.stakeTolerance) {
+                return abort(
+                    stake,
+                    "stake could not be verified after settle (field shows ${freshStakeField.primaryText()})",
+                    LogCategory.ERROR,
+                    freshStakeField.primaryText()
+                )
+            }
+
+            val settledBetBtn = settledScan.betButton
+                ?: buildCalibratedBetTarget(settledScan)
+                ?: return abort(stake, "Bet button vanished after settle", LogCategory.ERROR, freshStakeField.primaryText())
+            if (!settledBetBtn.isEnabled || !settledBetBtn.isVisible) {
+                return abort(stake, "Bet button disabled after settle", LogCategory.SKIP, freshStakeField.primaryText())
+            }
+
+            if (budgetExpired()) {
+                return abort(stake, "Bet window budget expired before tap", LogCategory.SKIP, freshStakeField.primaryText())
+            }
+
+            freshStakeReadBack = freshStakeField.primaryText()
+            freshBetButton = settledBetBtn
+            usingHandIndex = settledScan.usingHandIndex
+        }
+
+        // 6. Tap the Bet button (overlay pass-through handled by driver)
+        val tapResult = driver.clickTarget(freshBetButton, allowDebounceSkip = false)
+        if (!tapResult.isProceedable) {
+            return abort(stake, "Bet tap failed: ${tapResult.reason}", LogCategory.ERROR, freshStakeReadBack)
+        }
+
+        onLog(
+            LogCategory.BET,
+            "Bet tapped $formattedStake",
+            "Wanted $formattedStake, read back '$freshStakeReadBack', method=${tapResult.outcome}"
+        )
+
+        // 7. Confirm (S3): Cancel button visible or round started (up to 6 polls @ 200ms within budget)
+        var confirmed = false
+        for (poll in 1..6) {
+            if (budgetExpired()) break
+            delay(200L)
+            val confirmScan = scheduler.runScan(ScanReason.CONFIRM_S3, preferredBetBounds)
+            if (confirmScan.cancelButton != null || confirmScan.phase == GamePhase.IN_FLIGHT) {
+                confirmed = true
+                break
+            }
+        }
+
+        return if (confirmed) {
+            onLog(
+                LogCategory.BET,
+                "Bet placed $formattedStake",
+                "Bet confirmed successfully"
+            )
+            BetAttemptResult(
+                placed = true,
+                confirmed = true,
+                stakeWanted = stake,
+                stakeReadBack = freshStakeReadBack,
+                reason = "Bet placed $formattedStake",
+                usingHandIndex = usingHandIndex,
+                verifiedAutoCashOutState = verifiedAutoCashOutState,
+                verifiedAutoCashOutTarget = verifiedAutoCashOutTarget
+            )
+        } else {
+            onLog(
+                LogCategory.SKIP,
+                "bet not confirmed",
+                "Cancel button or flight start not detected; waiting for next round"
+            )
+            BetAttemptResult(
+                placed = false,
+                confirmed = false,
+                stakeWanted = stake,
+                stakeReadBack = freshStakeReadBack,
+                reason = "bet not confirmed",
+                usingHandIndex = usingHandIndex,
+                verifiedAutoCashOutState = verifiedAutoCashOutState,
+                verifiedAutoCashOutTarget = verifiedAutoCashOutTarget
+            )
+        }
+    }
+
+    private suspend fun abort(
+        stake: Double,
+        reason: String,
+        category: LogCategory,
+        stakeReadBack: String = ""
+    ): BetAttemptResult {
+        onLog(category, reason, "Wanted ${StakeCalculator.formatStake(stake)}")
+        return BetAttemptResult(
+            placed = false,
+            confirmed = false,
+            stakeWanted = stake,
+            stakeReadBack = stakeReadBack,
+            reason = reason
+        )
+    }
+}

@@ -1,0 +1,38 @@
+BETMANAGER — TASK 09: IMPROVE CRASH HISTORY RECONCILIATION WITHOUT
+LOSING VALID MULTIPLIERS
+
+OBJECTIVE Investigate whether ribbon scrolling, redraws, or batches of
+newly appeared multipliers cause CrashMonitorTracker to re-anchor and
+omit valid observations. Improve observability and reconciliation
+without importing duplicate or unrelated history.
+
+SOURCE FILES - CrashMonitorTracker.kt - GameAdapters.kt -
+AutomationEngine.kt - pattern/history models and tests
+
+INVESTIGATION Trace how visible multiplier chips are extracted, ordered,
+matched against previous scans, deduplicated, and appended. Inspect
+re-anchoring thresholds and behaviour when many entries appear between
+scans.
+
+REQUIRED CHANGES 1. Preserve existing conservative matching and
+duplicate protection. 2. Determine whether entries can be safely
+reconciled when the ribbon shifts or more than the normal number of
+entries appears. 3. When reconciliation is ambiguous, do not fabricate
+multiplier order. 4. Record a diagnostic event when history is
+re-anchored. 5. Include prior/new visible sequence summaries, number of
+reconciled entries, number of uncertain entries, and reason. 6. Ensure
+the strategy engine knows when its required history is incomplete rather
+than silently evaluating a partial sequence as complete. 7. Do not
+silently discard entries that can be reliably reconciled.
+
+TESTS - Normal one-step ribbon shift. - Multiple new entries between
+scans. - Large ribbon movement. - Browser redraw with overlapping
+entries. - Duplicate visible multipliers. - Ambiguous overlap must not
+invent order. - Strategy history completeness is accurately reported.
+
+PRESERVE Do not change strategy definitions, colour classification,
+multiplier thresholds, or betting behaviour except where the tracker
+currently supplies demonstrably incorrect history.
+
+DELIVERABLE Explain confirmed data-loss cases, files changed, tests run,
+and build result.

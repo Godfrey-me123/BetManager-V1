@@ -1,0 +1,24 @@
+BETMANAGER — REBUILD AUTO-RETURN TO GAME & OVERLAY STATE STABILITY (CHECK + FIX)
+
+Inspect the current project source first. Do not rebuild unrelated features, redesign the UI, change betting strategies/signals, alter stake progression formulas, or touch Auto Cashout math/formulas.
+
+1. DIAGNOSE (NO GUESSING)
+- Trace where the BM circle overlay chooses its color/label and why it alternates between two colors during scans (include READY / WAITING / LOCKED, OCR/phase flickers, and any missing debounce/hysteresis).
+- Trace every exit/background/reconnect path for BOTH:
+  a) Native app games (package/activity/lobby card)
+  b) Browser games (URL/tab/custom tab/browser package)
+- List exact files, functions, state transitions, and locks that cause auto-return to stop retrying or fail to restore state.
+
+2. FIX OVERLAY COLOR FLICKER
+- Add scan-level debouncing/hysteresis (or single-source-of-truth state stabilization) so brief OCR/phase misses do not rapidly alternate two overlay colors, while still reflecting real LOCKED/ERROR/STOPPED changes promptly.
+- Keep overlay updates on the existing overlay manager; do not introduce duplicate overlay services.
+
+3. REBUILD AUTO-RETURN & RESTORE LOGIC
+- Support both app and browser return targets with explicit fallback order (active browser tab/URL or last known game URL for browser; verified package/activity/lobby match for app).
+- Allow bounded, backoff-controlled reconnection retries across non-terminal recovery states (not only a single GAME_MISSING edge), and ensure failed attempts transition cleanly back to a retryable state instead of wedging in REOPENING_* / VERIFYING_*.
+- Decouple "game surface missing" recovery from non-critical bet-action locks (only yield to an active, confirmed in-flight hardware/accessibility gesture if safe, with a timeout/watchdog).
+- On verified return: restore session/overlay anchors without jumping/removing the bet hand unnecessarily, re-verify ACO readiness gate cleanly without deadlocking auto-bet, and emit deduplicated status/notification events.
+
+4. VERIFICATION & REPORT
+- Add/update focused unit tests covering: two-color flicker suppression, app auto-return + retry after failed attempt, browser auto-return, lock timeout/release, and post-return state restore.
+- Run focused Gradle unit tests and report: exact files/functions changed, tests executed (pass/fail), and any device/OEM limitations still unverified (background launch restrictions, Chrome Custom Tabs, accessibility service).

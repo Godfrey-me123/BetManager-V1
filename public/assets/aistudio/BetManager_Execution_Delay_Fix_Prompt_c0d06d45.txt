@@ -1,0 +1,139 @@
+# BETMANAGER — ELIMINATE STAKE PREPARATION AND BET EXECUTION DELAYS
+
+Execute directly on the existing BetManager codebase. Do not produce an audit-only report, do not propose hypothetical architectures, and do not ask for confirmation—diagnose the exact blocking paths, apply minimal surgical fixes, verify the changes, and report concrete results.
+
+Fix ONLY the coordination and execution delays between proactive stake editing, signal detection, stake verification, and actual BET clicking. Keep every unrelated file, class, method, UI element, formula, and behavior 100% intact and untouched.
+
+---
+
+## 1. Establish One Coordinated Bet Execution Path
+
+Inspect and coordinate these existing components and any directly connected stake-editing or screen-processing functions:
+- `AutomationEngine.kt`
+- `BetSequence.kt`
+- `AutoTouchDriver.kt`
+- `StrategyEvaluator.kt`
+
+Enforce a single controlled execution path for every qualifying signal:
+- Route all qualifying signals through one coordinated execution path.
+- Never allow independent background preparation operations to stall, preempt, or delay an already-qualified bet.
+
+---
+
+## 2. Give Qualifying Bets Execution Priority
+
+Enforce strict execution priority for qualifying bets:
+- Give qualifying signals immediate priority over background stake pre-editing.
+- Never allow background pre-editing to hold a lock in a way that blocks a qualifying bet.
+- When pre-editing is running at signal qualification, execute an immediate, safe handover to actual bet execution.
+- Never allow two operations to manipulate the stake field concurrently.
+- Always use the latest authoritative stake value when execution takes control.
+- Skip redundant stake editing whenever the exact required stake is already present and verified.
+
+---
+
+## 3. Remove Unnecessary Serialization Delays
+
+Inspect `scanMutex`, `sequenceMutex`, and `gestureMutex`:
+- Prevent long screen-processing operations from blocking new qualifying signals unnecessarily.
+- Release or avoid holding scanning locks while waiting on unrelated UI operations.
+- Never allow background scanning or maintenance routines to hold execution-critical locks.
+- Preserve protection against duplicate bets and simultaneous touch operations.
+- Keep physical touch dispatch safely serialized and coordinated.
+
+Do not delete mutexes blindly. Replace unnecessary blocking with a safe priority and ownership mechanism.
+
+---
+
+## 4. Optimize the Actual BET Execution Sequence
+
+Inspect `BetSequence.execute()` and streamline execution without compromising safety:
+- Eliminate unnecessary repeated screen scans and layout waits.
+- Eliminate unnecessary keyboard closing and reopening cycles.
+- Reuse valid stake verification results when the stake field has not changed and verification is still fresh.
+- Run stake verification immediately prior to the actual BET tap.
+- Dispatch the BET tap immediately once all required conditions are met.
+- Prevent optional background work from delaying the BET tap.
+
+Do not remove essential verification or safety checks.
+
+---
+
+## 5. Correct Execution Timing Measurement
+
+Update timing measurement so the existing four-second preparation budget accounts for total end-to-end execution delay, including:
+- Time waiting for execution ownership or locks.
+- Time waiting for stake synchronization.
+- Time spent verifying the stake.
+- Time elapsed between qualifying signal detection and BET tap dispatch.
+
+Capture separate timestamps for each stage:
+1. Qualifying signal detected.
+2. Bet execution requested.
+3. Execution ownership acquired.
+4. Stake synchronization completed.
+5. Stake verification completed.
+6. BET tap dispatched.
+
+Use these timestamps to pinpoint exact bottlenecks. Do not silently increase the four-second preparation budget to mask delays.
+
+---
+
+## 6. Recovery Must Receive the Same Priority
+
+Ensure loss-recovery bets run through the exact same optimized execution path as normal qualifying bets:
+- Never miss a qualifying signal because background stake preparation is active.
+- Preserve the active recovery stake value.
+- Never alter, reset, or tune recovery progression to work around timing issues.
+- Never fire a bet without a qualifying signal.
+- Never bypass strategy conditions.
+- Never fire duplicate bets when signals arrive rapidly.
+
+---
+
+## STRICT PRESERVATION MANDATE (DO NOT TOUCH UNRELATED CODE)
+
+You are strictly forbidden from modifying, refactoring, renaming, or altering any unrelated code, logic, or files. Leave all of the following 100% intact:
+- Stake formulas, doubling, or martingale progression logic.
+- Win/loss verification or settlement logic.
+- Recovery calculations or reset conditions.
+- Pattern detection or signal qualification rules.
+- Betting strategy settings and configurations.
+- Bet timing rules or configured delays.
+- Cashout logic or `CASHOUT HAND`.
+- `BET HAND` functionality.
+- Profit target, session timer, or session history.
+- Game recovery, exit protection, or monitoring routines.
+- Existing UI layouts, overlays, notifications, alarms, or sounds.
+- Any class, function, or resource not directly involved in the stake-preparation-to-BET-click coordination bottleneck.
+
+---
+
+## Verification Requirements
+
+Run tests and report concrete results covering all eight scenarios:
+1. Qualifying signal arriving while proactive stake editing is active.
+2. Qualifying recovery signal arriving during stake preparation.
+3. Valid pre-edited stake reused without redundant editing.
+4. Modified stake synchronized and verified prior to clicking BET.
+5. Rapid consecutive screen events without duplicate bets.
+6. Touch operations remaining safely serialized.
+7. Total signal-to-BET-tap latency, including lock wait time.
+8. Confirmation that no configured strategy signal is skipped due to background preparation.
+
+Include before-and-after latency comparisons wherever measurable.
+
+---
+
+## Execution Rules & Required Output
+
+1. Pinpoint the exact blocking paths and lock/ownership conflicts first.
+2. Apply only the smallest, cleanest surgical changes needed to fix the delay—touch nothing else.
+3. Do not introduce a new competing stake manager or a second independent execution engine. Maintain one authoritative stake value and one coordinated BET execution path.
+
+Deliver a concise, factual engineering report containing:
+- Exact files modified (and confirmation that no unrelated files were touched).
+- Root causes confirmed.
+- Changes made.
+- Tests actually performed.
+- Measured execution delays before and after, where available.

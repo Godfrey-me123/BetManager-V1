@@ -1,0 +1,206 @@
+package com.example.service.ocr
+
+import com.example.service.GamePhase
+import com.example.service.RectBounds
+import com.example.service.SwitchState
+
+/** Per-platform tuning. Shared extraction rules; only data differs. */
+data class OcrPlatformProfile(
+    val id: String,
+    /** Fraction of frame height (from top) in which balance is searched when no "Balance" label exists. */
+    val balanceBandFraction: Float = 0.22f,
+    val minOcrConfidence: Float = 0.55f
+) {
+    companion object {
+        val BETPAWA = OcrPlatformProfile("betpawa")
+        val BETWAY = OcrPlatformProfile("betway", balanceBandFraction = 0.18f)
+        val GENERIC = OcrPlatformProfile("generic")
+
+        fun forHint(hint: String?): OcrPlatformProfile {
+            val h = hint?.lowercase().orEmpty()
+            return when {
+                h.contains("betway") -> BETWAY
+                h.contains("betpawa") -> BETPAWA
+                else -> GENERIC
+            }
+        }
+    }
+}
+
+/**
+ * Turns ONE OCR frame into raw readings. Pure function: no touch, no navigation, no decisions.
+ * The game region is located first; everything outside it (ads, page text, BetManager overlay) is ignored.
+ */
+object OcrScreenInterpreter {
+
+    private val GAME_ANCHORS = listOf("flew away", "auto cash", "cash out", "cashout", "next round", "place your bet", "aviator")
+    private val RUNNING_EXCLUDE = listOf("bet", "win", "balance", "cash", "auto")
+
+    fun interpret(
+        frame: OcrFrame,
+        profile: OcrPlatformProfile = OcrPlatformProfile.GENERIC
+    ): OcrReading {
+        val lines = frame.lines
+            .filter { it.confidence >= profile.minOcrConfidence }
+            .filter { l -> frame.excludedRegions.none { it.overlaps(l.bounds) } }
+            .filter { !it.text.contains("betmanager", ignoreCase = true) }
+        if (lines.isEmpty()) return OcrReading()
+
+        // 1. Game region from anchors
+        val anchors = lines.filter { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } || isMultiplierLabel(l) }
+        if (anchors.none { l -> GAME_ANCHORS.any { l.text.lowercase().contains(it) } }) return OcrReading()
+        val region = RectBounds(
+            left = 0,
+            top = (anchors.minOf { it.bounds.top } - frame.height / 10).coerceAtLeast(0),
+            right = frame.width,
+            bottom = (anchors.maxOf { it.bounds.bottom } + frame.height / 20).coerceAtMost(frame.height)
+        )
+        val inGame = lines.filter { region.overlaps(it.bounds) }
+
+        // 2. Multipliers: ribbon (history row) vs live (large, isolated)
+        val mults = inGame.filter { isMultiplierLabel(it) }
+        val ribbonRow = findRibbonRow(mults)
+        val ribbonIds = ribbonRow.toSet()
+        val ribbonValues = ribbonRow.sortedBy { it.bounds.left }
+            .mapNotNull { OcrNumberParser.parseMultiplierLabel(it.text) }
+        val acoLabel = inGame.firstOrNull { it.text.lowercase().replace(" ", "").contains("autocash") }
+        val candidates = mults.filter { it !in ribbonIds && (acoLabel == null || !sameRow(it, acoLabel)) }
+        val medianRibbonH = ribbonRow.map { it.height }.sorted().let { if (it.isEmpty()) 0 else it[it.size / 2] }
+        val minHeight = maxOf(frame.height * 0.035f, medianRibbonH * 1.6f)
+        val big = candidates.filter { it.height >= minHeight }.maxByOrNull { it.height }
+
+        val flew = inGame.any { it.text.lowercase().contains("flew away") }
+        val waiting = inGame.any {
+            val t = it.text.lowercase()
+            t.contains("next round") || t.contains("place your bet") || t.contains("waiting")
+        }
+
+        var phase = GamePhase.UNKNOWN
+        var live: Evidence<Double>? = null
+        var crash: Evidence<Double>? = null
+        val bigValue = big?.let { OcrNumberParser.parseMultiplierLabel(it.text) }
+        if (big != null && bigValue != null) {
+            val sizeFactor = (big.height / (frame.height * 0.08f)).coerceIn(0.6f, 1f)
+            val ev = Evidence(bigValue, EvidenceSource.OCR, frame.capturedAtMs, (big.confidence * sizeFactor).coerceIn(0f, 1f))
+            if (flew) { crash = ev; phase = GamePhase.CRASHED } else { live = ev; phase = GamePhase.IN_FLIGHT }
+        } else if (flew) {
+            phase = GamePhase.CRASHED // crash banner but multiplier unreadable: no value invented
+        } else if (waiting) {
+            phase = GamePhase.BETTING_OPEN
+        }
+
+        // 3. Balance
+        val (balance, currency) = readBalance(lines, frame, profile)
+
+        // 4. Auto Cash Out
+        var acoState: Evidence<SwitchState>? = null
+        var acoTarget: Evidence<Double>? = null
+        if (acoLabel != null) {
+            val row = inGame.filter { it !== acoLabel && sameRow(it, acoLabel) }
+            val textState = row.firstOrNull { it.text.trim().lowercase() in setOf("on", "off") }
+            if (textState != null) {
+                val st = if (textState.text.trim().equals("on", true)) SwitchState.ON else SwitchState.OFF
+                acoState = Evidence(st, EvidenceSource.OCR, frame.capturedAtMs, textState.confidence)
+            } else if (frame.pixels != null) {
+                val rightLimit = row.filter { it.bounds.left > acoLabel.bounds.right }.minOfOrNull { it.bounds.left } ?: frame.width
+                val area = RectBounds(
+                    left = acoLabel.bounds.right + 6,
+                    top = acoLabel.bounds.top - acoLabel.height / 3,
+                    right = rightLimit,
+                    bottom = acoLabel.bounds.bottom + acoLabel.height / 3
+                )
+                if (!area.isEmpty) {
+                    frame.pixels.region(area)?.let { px ->
+                        val r = SwitchVisualAnalyzer.analyse(px)
+                        if (r.state != SwitchState.UNREADABLE) {
+                            acoState = Evidence(r.state, EvidenceSource.OCR, frame.capturedAtMs, minOf(0.9f, 0.5f + r.confidence / 2f))
+                        }
+                    }
+                }
+            }
+            val tgt = row.mapNotNull { l -> OcrNumberParser.parseTargetValue(l.text)?.let { l to it } }
+                .filter { (l, _) -> l.bounds.left >= acoLabel.bounds.left }
+                .firstOrNull()
+            if (tgt != null) {
+                acoTarget = Evidence(tgt.second, EvidenceSource.OCR, frame.capturedAtMs, tgt.first.confidence)
+            }
+        }
+
+        // 5. Cash-out confirmation / payout (not the "Cash out" button text)
+        var cashed: Evidence<Double>? = null
+        var payout: Evidence<Double>? = null
+        for (l in inGame) {
+            val t = l.text.lowercase()
+            if (t.contains("cashed out") || t.contains("you won") || t.contains("you win")) {
+                val m = Regex("""(\d{1,4}[.,]\d{1,2})\s*[xX×]""").find(l.text)?.groupValues?.get(1)?.replace(',', '.')?.toDoubleOrNull()
+                if (m != null && m >= 1.01 && cashed == null) cashed = Evidence(m, EvidenceSource.OCR, frame.capturedAtMs, l.confidence)
+                val rest = Regex("""\d{1,4}[.,]\d{1,2}\s*[xX×]""").replace(l.text, " ")
+                val amt = OcrNumberParser.parseAmount(rest.replace(Regex("(?i)cashed out|you won|you win"), " "))
+                if (amt != null && amt > 0 && payout == null) payout = Evidence(amt, EvidenceSource.OCR, frame.capturedAtMs, l.confidence)
+            }
+        }
+
+        return OcrReading(
+            gameRegion = region,
+            phase = phase,
+            liveMultiplier = live,
+            crashMultiplier = crash,
+            ribbon = ribbonValues,
+            balance = balance,
+            currency = currency,
+            autoCashOutState = acoState,
+            autoCashOutTarget = acoTarget,
+            cashedOutMultiplier = cashed,
+            payout = payout
+        )
+    }
+
+    private fun isMultiplierLabel(l: OcrLine) = OcrNumberParser.parseMultiplierLabel(l.text) != null
+
+    private fun sameRow(a: OcrLine, b: OcrLine): Boolean =
+        kotlin.math.abs(a.centerY - b.centerY) <= maxOf(a.height, b.height) * 0.8f
+
+    /** A history ribbon = >=3 multiplier chips on (about) one row. Returns the largest such row. */
+    private fun findRibbonRow(mults: List<OcrLine>): List<OcrLine> {
+        val rows = mutableListOf<MutableList<OcrLine>>()
+        for (m in mults.sortedBy { it.centerY }) {
+            val row = rows.firstOrNull { r -> sameRow(r.first(), m) }
+            if (row != null) row += m else rows += mutableListOf(m)
+        }
+        return rows.filter { it.size >= 3 }.maxByOrNull { it.size } ?: emptyList()
+    }
+
+    private fun readBalance(
+        lines: List<OcrLine>,
+        frame: OcrFrame,
+        profile: OcrPlatformProfile
+    ): Pair<Evidence<Double>?, String?> {
+        val skip = listOf("bet", "win", "cash", "auto", "won", "bonus", "stake", "min", "max")
+        fun ev(v: Double, l: OcrLine, c: Float) = Evidence(v, EvidenceSource.OCR, frame.capturedAtMs, minOf(l.confidence, c))
+
+        // a) "Balance" label (same line or the nearest line to its right/below)
+        val label = lines.firstOrNull { it.text.lowercase().contains("balance") }
+        if (label != null) {
+            OcrNumberParser.parseAmount(label.text.replace(Regex("(?i)balance"), " "))?.let {
+                return ev(it, label, 0.95f) to OcrNumberParser.currencyOf(label.text)
+            }
+            val near = lines.filter { it !== label }
+                .filter { (it.bounds.left >= label.bounds.left - 10 && kotlin.math.abs(it.centerY - label.centerY) <= label.height * 2.5f) }
+                .filter { l -> skip.none { l.text.lowercase().contains(it) } }
+                .minByOrNull { it.bounds.distanceSqTo(label.bounds) }
+            if (near != null) OcrNumberParser.parseAmount(near.text)?.let {
+                return ev(it, near, 0.9f) to (OcrNumberParser.currencyOf(near.text) ?: OcrNumberParser.currencyOf(label.text))
+            }
+        }
+        // b) currency-tagged amount in the top band, outside bet/win lines
+        val band = frame.height * profile.balanceBandFraction
+        for (l in lines.filter { it.bounds.top < band }.sortedBy { it.bounds.top }) {
+            val t = l.text.lowercase()
+            if (skip.any { t.contains(it) }) continue
+            val cur = OcrNumberParser.currencyOf(l.text) ?: continue
+            val v = OcrNumberParser.parseAmount(l.text) ?: continue
+            return ev(v, l, 0.8f) to cur
+        }
+        return null to null
+    }
+}

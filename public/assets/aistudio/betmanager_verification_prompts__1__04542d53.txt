@@ -1,0 +1,245 @@
+# BETMANAGER — INSPECTION & VERIFICATION PROMPTS
+
+Each item below corresponds to a question/claim from the conversation transcript and converts it into a focused inspection/verification prompt with clear expected criteria.
+
+---
+
+## 1. Post-Stake Bet Path, Ribbon Exclusion, Verified Node Preference & Build Verification
+**Question / Context:**
+Were the requested fixes for the fast post-stake bet path, ribbon/multiplier exclusion, verified Bet-node preference, regression tests, and unit test/APK build verification actually completed?
+
+**Verification Prompt:**
+Inspect the current source code and test results to confirm:
+1. Post-stake bet path accepts fast read-backs, performs single-Back keyboard dismissal and layout settle, verifies the stake immediately before tapping, and taps the Bet button without redundant polling loops.
+2. `AutoTouchDriver` and `ScreenMap` enforce ribbon exclusion zones and verified node-ID prioritization so taps never hit history multipliers or incorrect UI targets.
+3. Unit test suites (e.g., `./gradlew :app:testDebugUnitTest --console=plain`) and APK compilation succeed without timeouts or failures.
+
+**Expected from Answer:**
+- Exact files/functions modified for each fix.
+- Actual test execution output (pass/fail count) and build status.
+- Clear note if any verification could not be completed.
+
+---
+
+## 2. Lobby Auto-Return vs. Passive Session Recovery
+**Question / Context:**
+"We strictly need auto return to game after exit if still in game lobby, is this done?"
+*(Note: The transcript contains a contradiction—item 2 earlier says passive recovery disabled lobby taps/auto-launches, while the follow-up answer claims auto-return from `PlatformScreenType.GAME_LOBBY` is fully implemented.)*
+
+**Verification Prompt:**
+Inspect the session recovery manager and automation engine to resolve the contradiction:
+1. Verify whether leaving the active game while still on `PlatformScreenType.GAME_LOBBY` automatically plans a reconnection action and taps the matching game card to return to the game.
+2. Verify whether other exit states (outside the lobby / backgrounded) remain passive (`GAME_MISSING` with exit alarm warning and session preservation).
+3. Confirm there are no conflicting flags or dead code disabling lobby auto-return.
+
+**Expected from Answer:**
+- Exact code path/condition governing `PlatformScreenType.GAME_LOBBY` auto-return.
+- Confirmation of what happens when outside the lobby vs. inside the lobby.
+- Test evidence covering both cases.
+
+---
+
+## 3. Auto Cash Out (ACO) Re-Calibration After Returning to Game
+**Question / Context:**
+"What will happen to the ACO after return to game, real logic created? Is ACO after return needing manual interaction before its action, or even if user is away will it do its action?"
+
+**Verification Prompt:**
+Inspect the post-return ACO flow to verify that upon returning to the game (via lobby auto-return or manual return):
+1. ACO status resets to `SCAN_REQUIRED` / `NEEDS_CALIBRATION` and triggers the independent `AutoCashOutEnforcer` calibration cycle automatically (no manual user interaction required).
+2. It detects the ACO toggle and target input field, switches the toggle ON, sets the target multiplier (configured target or default `2.00`), and verifies it is active.
+3. Automated betting remains gated until ACO reaches `AutoCashOutConfigStatus.READY`.
+
+**Expected from Answer:**
+- Exact state transitions and functions invoked after game return.
+- Confirmation that no manual tap/interaction is required even if the user is away.
+- Test evidence or code proof for automatic toggle/target verification.
+
+---
+
+## 4. Bet Engine Behavior After ACO Setup
+**Question / Context:**
+"After ACO set up, what will happen to bet engine?"
+
+**Verification Prompt:**
+Verify the transition once `AutoCashOutConfigStatus.READY` is reached:
+1. The safety block on automated betting is lifted.
+2. The engine transitions to `WAITING_FOR_SIGNAL` to monitor incoming round crashes and strategy patterns.
+3. When a valid strategy signal occurs during a betting window, it sets the stake and places a verified bet with ACO active.
+
+**Expected from Answer:**
+- Exact code condition lifting the bet block and entering `WAITING_FOR_SIGNAL`.
+- Confirmation that bets cannot fire before `READY`.
+
+---
+
+## 5. Recovery Progression After Loss (and Reset After Win)
+**Question / Context:**
+"What happens after loss?"
+
+**Verification Prompt:**
+Verify outcome settlement and progression rules:
+1. After a confirmed loss, recovery progression steps forward (multiplying or adding to the stake according to the configured rule such as Martingale).
+2. The next round's stake updates to the higher recovery tier and the engine continues scanning for signals.
+3. After a confirmed win, progression immediately resets back to the base stake.
+
+**Expected from Answer:**
+- Confirmation of the single progression writer path and that each confirmed outcome is applied exactly once.
+- Verification that unconfirmed/missed bets do not advance or reset progression.
+
+---
+
+## 6. Betting Block Conditions & ACO Detection Speed / Multi-Modal Strength
+**Question / Context:**
+"What will block betting, and I see as if the ACO delays sometimes, why don't we add another way to see the toggle and edit, check maybe we can add strength for better understanding."
+
+**Verification Prompt:**
+1. Verify all active safety gates that block betting:
+   - ACO enabled but status != `READY`
+   - Game exit / missing screen (`GAME_MISSING` / exit warning alarm active)
+   - Low balance (live balance < required stake)
+   - Active/pending unresolved bet
+   - Manually stopped/paused session
+2. Inspect ACO detection (`Accessibility` node traversal + `OcrScreenInterpreter` + `OcrFallbackReader`) to check whether any sequential delay exists and whether parallel/fallback detection strength can be improved or made clearer in diagnostics.
+
+**Expected from Answer:**
+- List of exact blocking conditions from code (no missing or phantom gates).
+- Accurate explanation of how Accessibility + OCR detection runs (simultaneous vs. sequential fallback) and whether delays exist.
+
+---
+
+## 7. Stale "Bet Active" Cleanup Safeguard
+**Question / Context:**
+"I see it says bet active but actually no bet. Inspect and see problem or if fixed."
+
+**Verification Prompt:**
+Inspect `activeBet` and `pendingSettlementBets` cleanup logic:
+1. Confirm that if a bet tap times out or is missed and the round moves out of the betting-open phase with no cancel button visible, unconfirmed temporary records are cleared.
+2. Confirm that UI status and overlay immediately reflect that no bet is active.
+
+**Expected from Answer:**
+- Exact file, function, and condition performing stale-state cleanup.
+- Confirmation that the ghost "Bet Active" state cannot persist after betting closes with no cancel button.
+
+---
+
+## 8. Ensuring Stale-State Cleanup Does Not Affect Recovery
+**Question / Context:**
+"With that fix, will it not affect recovery?"
+
+**Verification Prompt:**
+Verify that the stale-state cleanup safeguard strictly isolates unconfirmed attempts from confirmed bets:
+1. Cleanup only clears unconfirmed/uncertain records (`isTapUncertain = true`) where no bet was verified on screen (no cancel button appeared).
+2. Confirmed bets (`isTapUncertain = false`) are never cleared by this safeguard and proceed normally through outcome tracking, win/loss calculation, and recovery progression (Martingale/Add/Keep).
+
+**Expected from Answer:**
+- Exact guard condition checking `isTapUncertain` before clearing.
+- Test evidence showing confirmed bets remain protected and recovery progression is unaffected.
+
+---
+
+# BETMANAGER (34).ZIP — CHECK-ONLY VERIFICATION PROMPTS
+
+Each item below turns a finding from the `betmanager (34).zip` check-only audit into a focused verification/fix prompt.
+
+---
+
+## 9. What Prevents Bets (`canAutoBet` Gates in `AutomationEngine`)
+**Question / Context:**
+Check-only of `betmanager (34).zip` found that auto-bet only runs when **all** of these gates in `canAutoBet` are true:
+- `allowByRecovery` — blocks while recovery sets `blockAutoBet` or `justRecoveredGame` (first scans after return skip bets)
+- `acoReadyForAutoBet` — if Game ACO is on, status must be `READY` on engine + manager + live snap (stuck ACO = no bets)
+- `alreadyTappedInRound` — `lastBetTapRoundKey == roundKey` in `BETTING_OPEN` blocks another auto bet for that key
+- `hasUnresolvedBetForGame` — **any** pending settlement for that **game** (not only this round) blocks auto bet
+- `activeBet` / Cancel / lock / `isBetActionPending` / queued execution — live or in-progress bet
+- `betLifecycleState == WAITING_FOR_SIGNAL` — not mid-signal/execution
+- Phase `BETTING_OPEN`, clean Bet button, strategy `shouldBet` — normal open-window + signal
+- Not in recovery flow — `_state.recoveryState.isInRecoveryFlow` blocks
+
+Common "no bets" causes: **ACO not READY**, **old pending row still on the game**, **soft lock after an uncertain tap**, **just returned from exit**, or **still in recovery**.
+
+**Verification Prompt:**
+Inspect `canAutoBet` in `AutomationEngine` to verify each gate above:
+1. Confirm which exact gate is blocking when auto-bet does not fire.
+2. Check whether `hasUnresolvedBetForGame` or a stale soft lock after an uncertain tap can block future rounds indefinitely.
+3. Verify whether `acoReadyForAutoBet` stays stuck when engine, manager, and live snap fall out of sync.
+4. Confirm `allowByRecovery` and `_state.recoveryState.isInRecoveryFlow` clear properly once the game is back and ready.
+
+**Expected from Answer:**
+- Exact lines/conditions for each gate in `canAutoBet`.
+- Diagnostic proof of any gate that can permanently stall betting.
+- Test evidence covering post-return, pending settlement, uncertain tap, and ACO sync cases.
+
+---
+
+## 10. Why the Bet Hand Moves Away From Where It Was Dragged
+**Question / Context:**
+Position is saved only on drag end (`saveBetHandPosition`), but the hand can still jump because:
+1. **Temp hide for ACO / stake / taps** — if the hand overlaps a control (or hide is requested with null bounds), the hand is **removed**, position saved in `tempSavedBetHandPos`, then **re-added**.
+2. **Restore path** — `restoreAfterInteraction` puts it back from `tempSavedBetHandPos` or calls `addBetHand()`. If save/restore races or uses layout params vs. screen location, it can land off the drag spot.
+3. **Service / overlay recreate** — bubble/hand windows can be torn down and recreated from stored coords; stored x/y are window layout coords, not always identical to on-screen drag position after rotation or inset changes.
+
+**Verification Prompt:**
+Inspect `FloatingHandsOverlayManager` (and related overlay code) to verify:
+1. Whether hide/restore (`tempSavedBetHandPos` / `restoreAfterInteraction`) removes and re-adds the view with mismatched coordinates (layout params vs. screen coordinates).
+2. Whether null bounds trigger an unnecessary remove/re-add cycle.
+3. Whether service/overlay recreation applies stored x/y inconsistently after rotation or inset changes.
+
+**Expected from Answer:**
+- Exact coordinate source used on drag end, temp hide, restore, and recreate.
+- Confirmation of any race condition or coordinate mismatch causing drift.
+- Minimal fix plan or test proof showing the hand returns to the exact dragged position.
+
+---
+
+## 11. Why the Hand Label Alternates `AUTO ↔ BET`
+**Question / Context:**
+The engine sets state every scan:
+- **READY** when bet button is open and strategy matches (or engine not running)
+- **WAITING** otherwise
+- **LOCKED** when a bet is active / cancel / unsettled
+
+Overlay text:
+- **READY** → `BET` / `BET\nAUTO` / stake
+- **WAITING** + auto on + target detected → `AUTO`
+
+Because scans flip `READY ↔ WAITING` (signal on/off, brief phase/OCR changes), the label flickers `BET ↔ AUTO`. Auto mode does not force a stable `AUTO` label in this build.
+
+**Verification Prompt:**
+Inspect the overlay state mapping and scan update logic to verify:
+1. Confirm the exact conditions where the label switches between `BET`, `BET\nAUTO`, `AUTO`, and locked text.
+2. Confirm whether brief OCR/phase flicker causes `READY ↔ WAITING` oscillation during auto mode.
+3. Determine whether auto mode should keep a stable label (or apply debounce/hysteresis) without breaking real button-state visibility.
+
+**Expected from Answer:**
+- Exact mapping from engine state (`READY` / `WAITING` / `LOCKED`) to overlay text.
+- Confirmation of whether flicker is purely visual or also affects tap readiness.
+
+---
+
+## 12. Why Exit Recovery Fails to Tap Back Into the Game
+**Question / Context:**
+Reconnect is scheduled **only** when:
+```text
+recoveryState == GAME_MISSING
+&& running
+&& !intentionallyStopped
+&& !isBetActionPending
+&& !isBetExecutionQueuedOrRunning
+```
+Problems found in `betmanager (34).zip`:
+1. **Only `GAME_MISSING`** — after an attempt it transitions to `REOPENING_GAME` / `VERIFYING_GAME`, which **do not** re-enter `needsReconnect`, so retries can **stop**.
+2. **Betting lock** — any pending bet action blocks reconnect even when the game is gone.
+3. **`planReconnectionAction` → `None`** — no lobby target, no valid saved URL, or wrong screen type results in **no tap**.
+4. **No guaranteed fallback** — a failed launch stays in a reopen state without a guaranteed fall back to `GAME_MISSING` for another attempt.
+
+**Verification Prompt:**
+Inspect `GameSessionRecoveryManager` and the reconnect scheduler in `AutomationEngine` to verify:
+1. Confirm that `REOPENING_GAME` and `VERIFYING_GAME` cannot re-enter `needsReconnect` when an attempt fails or times out.
+2. Verify whether `isBetActionPending` / `isBetExecutionQueuedOrRunning` can permanently block reconnect after the game has exited.
+3. Audit every branch where `planReconnectionAction` returns `None` (missing lobby target, missing/invalid URL, screen type mismatch).
+4. Confirm whether failed attempts fall back to `GAME_MISSING` so retries continue until the betting screen is back.
+
+**Expected from Answer:**
+- Exact state-transition path from `GAME_MISSING` → `REOPENING_GAME` / `VERIFYING_GAME` (and any missing fallback edge).
+- Exact conditions causing reconnect to stall or return `None`.
+- Test evidence covering retry after failed reopen and reconnect while a bet action was pending.

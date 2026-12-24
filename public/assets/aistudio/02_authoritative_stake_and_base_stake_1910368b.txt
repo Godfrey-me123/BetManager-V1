@@ -1,0 +1,46 @@
+BETMANAGER — TASK 02: ONE AUTHORITATIVE CURRENT STAKE
+
+OBJECTIVE Ensure the repository’s authoritative progression stake is the
+only stake used by the floating BET hand, background pre-edit, and
+actual BetSequence. Eliminate conflicting base-stake fallback behaviour.
+
+SOURCE FILES TO INSPECT - BetManagerRepository.kt - StakeCalculator.kt -
+BetSequence.kt - AutomationEngine.kt - GameSessionModels.kt -
+BetManagerViewModel.kt
+
+INVESTIGATION Trace where currentStake, baseStake, consecutiveLosses,
+recoveryDeficit, previousStake, and progression version are read,
+changed, persisted, and displayed.
+
+CONFIRMED RISK TO CHECK In BetSequence.kt, inspect the condition that
+selects initialAuth.currentStake only when consecutiveLosses > 0 or
+recoveryDeficit > 0.01, otherwise selecting config.baseStake. Compare
+this with maybePreEditStake(), which reads auth.currentStake directly.
+This can make the game input and actual BetSequence disagree.
+
+REQUIRED CHANGES 1. Establish the repository’s persisted progression
+record as the single authority. 2. Make BetSequence and
+maybePreEditStake use the same intended currentStake. 3. Remove any
+independent fallback to config.baseStake based only on loss count or
+recoveryDeficit. 4. Return to base stake only through the actual
+configured initialization/reset rules. 5. Ensure the floating BET hand
+displays the same authoritative stake. 6. Keep UI/session snapshots as
+mirrors, not independent calculators. 7. Keep min/max clamping
+consistent and apply it at the correct shared boundary. 8. Include a
+progression version or equivalent revision in stake snapshots. 9. Do not
+let a stale pre-edit value overwrite a newer authoritative value.
+
+PRESERVE Do not change doubling, Add, Keep, recovery, reset-after-win,
+min/max settings, or other progression mathematics. This task is about
+selecting and sharing the correct result, not changing how the result is
+calculated.
+
+TESTS - Valid saved currentStake is not replaced by baseStake when loss
+count and deficit are zero. - Configured reset really does return the
+authoritative stake to baseStake. - UI, pre-edit, and BetSequence read
+the same stake and version. - A stale snapshot cannot overwrite a newer
+progression. - Existing progression scenarios remain unchanged.
+
+DELIVERABLE List every stake source found, identify the single
+authority, files changed, tests run, and build result. Do not create
+another calculator or progression store.

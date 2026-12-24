@@ -1,0 +1,105 @@
+BETMANAGER — REBUILD BET SEQUENCE, RECOVERY AND GAME RECONNECTION
+MAIN OBJECTIVE
+Inspect the entire existing BetManager source code and rebuild the betting sequence, recovery, settlement and automatic game reconnection systems so they work reliably together.
+Do not depend on or assume the existence of Version 3 or any previous archive. Implement the intended behaviour from the requirements below using the current source code and its existing architecture.
+Do not rebuild the entire application. Preserve unrelated features, screens, settings, UI, database records and working functionality.
+1. GAME DETECTION AND AUTOMATIC RECONNECTION
+• Detect the supported game and its actual interface.
+• If the game accidentally exits, closes, reloads or returns to its launcher, automatically attempt to reopen or return to the correct game.
+• Detect the game interface again after returning.
+• Do not treat a reopened game as a completely new session unless the user explicitly starts a new session.
+• Preserve recovery progression, pending bet information, confirmed results and relevant session statistics.
+• Prevent duplicate reconnection attempts and competing navigation workers.
+2. INDEPENDENT AUTOMATIC ACO CONFIGURATION
+Create or repair one independent ACO configuration controller.
+It must:
+• Start immediately after the game interface is detected.
+• Open the game's Auto tab.
+• Detect the actual Auto Cash Out switch, not Auto Bet.
+• Enable Auto Cash Out when OFF.
+• Enter the exact multiplier configured by the user in BetManager settings.
+• Verify that the switch is ON and the target matches the configured value.
+• Recheck and configure again after game exit, reconnection, reload or detected settings changes.
+• Report ACO READY only after successful verification.
+ACO configuration must not depend on betting hands, cashout hands, timed cashout or strategy signals.
+Disable or disconnect the unwanted internal cashout-hand and timed-cashout execution paths without disabling the external game's Auto Cash Out configuration.
+3. STRATEGY ENGINE
+• Only enabled strategies may authorise betting.
+• A strategy must satisfy its actual configured conditions before issuing a signal.
+• Recovery must never create its own betting signal.
+• Do not bet merely because ACO is ready.
+• Do not place bets during an active flight, outside the betting window or without a valid strategy signal.
+4. BET SEQUENCE AND EXECUTION
+Rebuild the sequence so it:
+• Waits for game detection and verified ACO readiness.
+• Waits for a valid strategy signal.
+• Calculates and verifies the correct stake.
+• Confirms that the game is accepting bets.
+• Places the bet once.
+• Tracks the actual accepted stake and bet identity.
+• Prevents duplicate execution.
+• Never places a new bet while the previous bet remains unresolved.
+• Never places a bet during flight.
+The betting hand must remain responsible for betting execution only. It must not control ACO configuration or independently modify recovery progression.
+5. RECOVERY SYSTEM
+Use the configured recovery progression and existing user settings.
+Example, when the configured progression doubles after losses:
+Base stake 20 → confirmed loss: 40 → confirmed loss: 80 → confirmed loss: 160 → confirmed win: reset to 20 when reset-after-win is enabled.
+Rules:
+• A confirmed loss advances recovery using the actual accepted stake.
+• A confirmed win resets to the configured base stake when reset-after-win is enabled.
+• A bet that was not placed does not change recovery.
+• An unresolved bet does not change recovery.
+• Never advance recovery twice for the same bet.
+• Preserve recovery state through accidental game exits and application restarts.
+• Preserve existing stop-after-loss limits and percentage-based base-stake calculations.
+6. SETTLEMENT AND RESULT VERIFICATION
+Create one authoritative settlement process.
+It must distinguish:
+• Bet accepted.
+• Bet not placed.
+• Bet pending.
+• Confirmed win.
+• Confirmed loss.
+Use reliable game evidence and balance changes where appropriate.
+Never guess a result because a timeout occurred or a screen disappeared.
+An unresolved bet must remain pending, block new bets and retain its state until properly resolved or handled through the existing user confirmation process.
+Settlement must be idempotent: each bet can affect recovery only once.
+7. OVERLAY AND STATE CONFLICTS
+Investigate why the circular BM overlay changes colour.
+Trace every component, service, observer and worker that can change its state or colour.
+• Use one authoritative system state.
+• The overlay must only display that state.
+• It must never become a competing betting or recovery controller.
+• It must not block game buttons, Auto Cash Out controls or target editing.
+• Temporarily hide or reposition it when necessary for verified game interaction, then restore it.
+Remove or consolidate duplicate controllers that compete over betting, recovery, ACO, touch execution, game reconnection or settlement.
+8. REQUIRED TESTS
+Test and report the following:
+1. Fresh launch and supported game detection.
+2. Automatic ACO setup without touching or dragging a betting hand.
+3. Betting starts only after ACO is verified and a strategy signal exists.
+4. Correct stake placement and duplicate prevention.
+5. Confirmed loss advances recovery correctly.
+6. Confirmed win resets recovery correctly when configured.
+7. No betting during flight.
+8. No betting while settlement is unresolved.
+9. Accidental game exit triggers automatic return.
+10. Reopened game triggers ACO verification and setup again.
+11. Recovery and pending settlement survive reconnection.
+12. Overlay does not block controls or overwrite actual system state.
+IMPLEMENTATION RULES
+• First inspect the current source and map all existing implementations and their dependencies.
+• Identify duplicate controllers, conflicting state writers and the actual root causes.
+• Reuse working components where possible.
+• Rebuild only the affected systems and their necessary integration points.
+• Do not create a second competing automation architecture.
+• Do not remove existing settings or silently change their meaning.
+• Add or update tests for all critical state transitions.
+• Run available tests and build checks.
+• Fix errors introduced by the implementation.
+FINAL ACCEPTANCE
+The finished system must follow this sequence:
+Launch → Detect game → Reconnect if necessary → Configure external ACO → Verify ACO → Wait for strategy → Verify stake and betting window → Place bet → Confirm result → Update recovery → Continue.
+After accidental game exit, the system must return to the game, recheck ACO and continue from the correct session state.
+Do not report completion merely because code was written. Provide the exact files changed, root causes found, tests executed, build result and any remaining limitations.

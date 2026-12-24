@@ -1,0 +1,52 @@
+CRITICAL CORRECTION — SAME PHYSICAL BUTTON FOR BET, CANCEL AND CASHOUT
+
+The game uses ONE physical on-screen button for three different actions:
+
+- BET: Before the flight starts, tapping the button places the bet.
+- CANCEL: After a bet has been placed but before the flight starts, tapping the same button cancels/removes that bet.
+- CASHOUT: After the flight starts, tapping the same button cashes out the active bet.
+
+These are not separate buttons. The action performed depends on the game's current state at the exact moment of the tap.
+
+Mandatory implementation rules
+
+1. Before every tap, determine the current game state using the existing reliable state-detection mechanisms.
+2. Determine the intended action from the combination of:
+   - Current game phase.
+   - Whether a bet is already placed.
+   - Whether the flight has started.
+   - Whether the active bet is still eligible for cancellation.
+   - Whether the automation is intentionally placing, cancelling or cashing out.
+3. Never classify the button using its screen position alone.
+4. Never reuse a previously detected button state without rechecking the current game state immediately before tapping.
+5. For a wrong-stake bet:
+   - Confirm that the bet was actually placed.
+   - Confirm that the displayed stake differs from the intended stake.
+   - Confirm that the flight has NOT started.
+   - Confirm that the same physical button currently represents CANCEL.
+   - Tap once to cancel.
+   - Verify that the bet was cancelled.
+   - Only then attempt to edit and place the correct stake, provided the betting window remains open.
+6. If the flight starts at any point, cancellation is prohibited. The same button may now represent CASHOUT. Do not tap it as a cancellation attempt.
+7. Never issue a cancellation tap based on an old state, delayed callback, stale screenshot or stale accessibility information.
+8. Prevent competing automation tasks from tapping the shared button simultaneously.
+9. Use one central action-decision controller to authorize every tap on this shared button. BET, CANCEL and CASHOUT routines must all pass through it.
+10. Log the detected state, intended action, actual action, timestamp, bet ID and verification result for every tap.
+
+Required state-action decision table
+
+Game state                                   | Required action                              | Button meaning
+Betting window open, no active bet           | Place bet                                    | BET
+Bet placed, flight not started, wrong stake  | Cancel bet                                   | CANCEL
+Bet placed, flight not started, correct stake| Wait for flight                              | No tap
+Flight started, active bet                   | Cash out only when strategy authorizes it    | CASHOUT
+Flight started, cancellation requested       | Block cancellation                           | CASHOUT state; no cancellation
+Game state uncertain                         | Block tap                                    | Unknown
+
+Strict safety requirement
+
+The controller must prioritize the current verified game state over the requested action. A cancellation request must never cause a tap when the button has transitioned into CASHOUT mode.
+
+Inspect the existing implementation and integrate this correction into the existing shared-button interaction architecture. Do not create imaginary separate button coordinates, duplicate touch controllers or rebuild unrelated automation logic.
+
+Test transitions between BET → CANCEL, BET → CASHOUT and CANCEL → BET, including a flight starting during a cancellation request. Report the exact files changed and test results.

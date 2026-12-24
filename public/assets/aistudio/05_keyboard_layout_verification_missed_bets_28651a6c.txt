@@ -1,0 +1,60 @@
+BETMANAGER — TASK 05: FIX AVOIDABLE MISSED BETS FROM KEYBOARD AND LAYOUT
+VERIFICATION
+
+OBJECTIVE Correct cases where stake synchronization succeeds but
+BetSequence aborts because keyboard dismissal or Bet-button layout
+verification fails. Preserve safety and never place late bets.
+
+SOURCE FILES - AutoTouchDriver.kt - BetSequence.kt -
+AutomationEngine.kt - AccessibilityController.kt -
+StakeEditingAndBetClickOrderTest.kt
+
+KNOWN FAILURE REASONS TO TRACE - Keyboard did not close before layout
+settle timeout - Bet button moved >16px after keyboard close - Bet
+button not found after keyboard close
+
+INVESTIGATION Trace closeKeyboardAndWaitLayoutSettleDetailed(),
+performGlobalBack(), fastPathNoLayoutSettle, timeout arguments, fresh
+ScreenMap acquisition, and every abort path. Determine which failures
+are reachable in production and which actually prevent the Bet click.
+
+REQUIRED CHANGES 1. If the IME is already closed, do not send Back or
+wait for keyboard dismissal. 2. Do not force the layout-settle path
+solely because a physical touch was used during stake editing, if a
+fresh post-edit scan confirms the keyboard is closed and the Bet target
+is valid. 3. Never use an old pre-keyboard target as the current target.
+4. After keyboard closure, use fresh scans to establish current
+Bet-button bounds. 5. Do not require the button to remain at its old
+pre-keyboard position. If it moved, accept the new bounds only after the
+current target is safely identified and stable. 6. If a fresh scan
+temporarily misses the target, retry within the remaining valid
+betting-window budget. 7. Use current visible/enabled accessibility
+evidence or a currently validated calibration. Reject stale or ambiguous
+targets. 8. Keep stake read-back, progression-version, game identity,
+betting-phase, and touch-safety checks immediately before dispatch. 9.
+Distinguish temporary layout uncertainty from confirmed unsafe state in
+diagnostics. 10. Never exceed the actual betting deadline and never
+replay an expired signal in a later round.
+
+TIMEOUTS Inspect the existing 500 ms and 1,200 ms caller limits and the
+helper’s default. Do not blindly increase them. Allocate only the
+remaining valid betting-window budget. Avoid unnecessary layout waits
+when the keyboard is already closed and a fresh valid Bet target is
+available.
+
+TESTS - IME already closed: no Back and no unnecessary wait. - IME
+visible: one guarded dismissal attempt. - IME remains visible: no Bet. -
+IME state changes just before dispatch: unsafe Back refused. - Bet
+button moves but becomes stable at new bounds: valid target accepted. -
+Temporary missing target appears on retry: proceed only if signal still
+eligible. - Stale/ambiguous target rejected. - Unsafe exit zone
+rejected. - Expired signal never causes late Bet. - Actual production
+path is exercised; do not merely duplicate conditions in test helpers.
+
+PRESERVE Do not remove keyboard checks, layout safety, stake
+verification, touch safety, or the existing fast path. Do not change
+strategy, progression, Auto Cash Out, or recovery architecture.
+
+DELIVERABLE Identify the actual missed-bet cause(s), files changed,
+production-path tests run, and build result. Do not claim a cause was
+fixed without a regression test.

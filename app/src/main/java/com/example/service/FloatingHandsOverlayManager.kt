@@ -1,0 +1,1721 @@
+package com.example.service
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.example.data.engine.AutoCashOutConfigStatus
+import com.example.data.engine.AutoCashOutEnforcer
+import com.example.data.engine.FloatingHandState
+import com.example.data.local.BetManagerRepository
+import com.example.data.model.AfterLossMode
+import com.example.data.model.BettingMode
+import com.example.data.model.CustomPatternStrategy
+import com.example.data.model.GameRecoveryState
+import kotlin.math.abs
+
+enum class OverlayTab {
+    LIVE,
+    STRATEGY,
+    SETTINGS
+}
+
+/** Everything the floating panel & BET hand show. Built by the accessibility service from engine + settings state. */
+data class OverlayInfo(
+    val isRunning: Boolean = false,
+    val statusLine: String = "Ready",
+    val gameLine: String = "",
+    val balanceText: String = "--",
+    val stakeText: String = "--",
+    val baseStakeText: String = "",
+    val lossStreak: Int = 0,
+    val phaseText: String = "",
+    val multiplierText: String = "",
+    val latestCrashText: String = "--",
+    val monitoredCrashes: Int = 0,
+    val todayProfitText: String = "",
+    /** Last results, oldest first: true = win, false = loss. */
+    val lastResults: List<Boolean> = emptyList(),
+    val handState: FloatingHandState = FloatingHandState.WAITING,
+    val betTargetDetected: Boolean = false,
+    val handAutoBetEnabled: Boolean = false,
+    val keepScreenAwake: Boolean = false,
+    /** Stake can be changed only while stopped. */
+    val canEditStake: Boolean = true,
+    val recordedMultipliers: List<Double> = emptyList(),
+    val patternSummary: String = "",
+    val isPatternMatched: Boolean = false,
+    val isAlarmActive: Boolean = false,
+    val activeAlarmTitle: String? = null,
+    val afterLossMode: AfterLossMode = AfterLossMode.DOUBLE,
+    val bettingMode: BettingMode = BettingMode.USE_STRATEGY_RULES,
+    val cashOutTarget: Double = 2.0,
+    val customStrategies: List<CustomPatternStrategy> = emptyList(),
+    val alarmHighSignalEnabled: Boolean = true,
+    val preSignalEnabled: Boolean = true,
+    val alertSoundEnabled: Boolean = true,
+    val alertVibrationEnabled: Boolean = true,
+    val continuousRecoveryPinkAbove10x: Boolean = false,
+    val isContinuousRecoveryActive: Boolean = false,
+    val continuousRecoveryStrategyName: String? = null,
+    val cashOutHandState: FloatingHandState = FloatingHandState.WAITING,
+    val cashOutHandStatusText: String = "",
+    val cashOutTargetDetected: Boolean = false,
+    val cashOutTargetSummary: String = "",
+    val timedAutoCashOutEnabled: Boolean = false,
+    val timedAutoCashOutSeconds: Double = 6.0,
+    val gameAutoCashOutEnabled: Boolean = false,
+    val gameAutoCashOutState: SwitchState = SwitchState.UNREADABLE,
+    val gameAutoCashOutStatus: AutoCashOutConfigStatus = AutoCashOutConfigStatus.NOT_DETECTED,
+    val gameAutoCashOutRequestedTarget: Double? = null,
+    val gameAutoCashOutVerifiedTarget: Double? = null,
+    val gameAutoCashOutSource: String = "NONE",
+    val gameAutoCashOutConfidence: Float = 0f,
+    val gameAutoCashOutMessage: String? = null,
+    val gameAutoCashOutWarning: String? = null,
+    val gameExitAlarmEnabled: Boolean = true,
+    val recoveryState: GameRecoveryState = GameRecoveryState.IDLE,
+    val serviceConnected: Boolean = true
+)
+
+/**
+ * The BetManager floating overlay system (TYPE_ACCESSIBILITY_OVERLAY, needs no extra permission):
+ *  1) Draggable Floating BET Hand: user drags it over the game's Bet button to detect the target
+ *     and run the verified edit-stake + real Bet click flow (or taps it / enables Auto Bet).
+ *  2) Draggable Floating CASHOUT Hand: user drags it over the game's Cash Out button to detect/calibrate
+ *     cashout coordinates, run Timed Auto Cashout, or tap manually to Cash Out.
+ *  3) Compact "BM" Bubble (turns into 1-tap "STOP ALARM" when ringing) / Tabbed Expanded Panel
+ *     (Live / Strategy / Settings) so the user never has to leave the game to change Martingale,
+ *     strategy rules, alarms, or silence active alarms. Full Screen opens only on explicit tap.
+ */
+class FloatingHandsOverlayManager(
+    private val context: Context,
+    private val repository: BetManagerRepository,
+    private val onBetHandTapped: () -> Unit,
+    private val onBetHandDraggedTo: (RectBounds) -> Unit,
+    private val onToggleHandAutoBet: () -> Unit,
+    private val onToggleStartStop: () -> Unit,
+    private val onStakeStep: (Int) -> Unit,
+    private val onOpenApp: () -> Unit,
+    private val onExitApp: () -> Unit,
+    private val onToggleKeepScreenAwake: () -> Unit = {},
+    private val onCancelAlarm: () -> Unit = {},
+    private val onSelectAfterLossMode: (AfterLossMode) -> Unit = {},
+    private val onSelectBettingMode: (BettingMode) -> Unit = {},
+    private val onToggleCustomStrategy: (CustomPatternStrategy, Boolean) -> Unit = { _, _ -> },
+    private val onToggleAlarmHighSignal: () -> Unit = {},
+    private val onTogglePreSignal: () -> Unit = {},
+    private val onToggleAlertSound: () -> Unit = {},
+    private val onToggleAlertVibration: () -> Unit = {},
+    private val onToggleGameExitAlarm: () -> Unit = {},
+    private val onToggleContinuousRecovery: () -> Unit = {},
+    private val onToggleGameAutoCashOut: () -> Unit = {},
+    private val onVerifyGameAutoCashOutNow: () -> Unit = {},
+    private val onCashOutHandTapped: () -> Unit = {},
+    private val onCashOutHandDraggedTo: (RectBounds) -> Unit = {}
+) {
+    private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val density = context.resources.displayMetrics.density
+    private fun dp(v: Int) = (v * density).toInt()
+
+    private var bubbleView: TextView? = null
+    private var panelView: LinearLayout? = null
+    private var betHandView: TextView? = null
+    private var cashOutHandView: TextView? = null
+    private var expanded = false
+    private var activeTab = OverlayTab.LIVE
+    private var lastInfo = OverlayInfo()
+    private var lastTapAtMs = 0L
+    private var lastCashOutTapAtMs = 0L
+    private var wasRunning = false
+    @Volatile
+    var isKeyboardVisibleProvider: () -> Boolean = { false }
+    @Volatile
+    private var tempHiddenActive = false
+    private var tempHiddenMenu = false
+    private var tempHiddenMenuWasExpanded = false
+    private var tempHiddenBetHand = false
+    private var tempHiddenCashOutHand = false
+    private var tempSavedMenuPos: Pair<Int, Int>? = null
+    private var tempSavedBetHandPos: Pair<Int, Int>? = null
+    private var tempSavedCashOutHandPos: Pair<Int, Int>? = null
+    @Volatile
+    private var isBetHandDragging = false
+    private val bubbleColorStabilizer = BubbleColorStabilizer()
+
+    // panel widgets
+    private var stopAlarmBannerBtn: TextView? = null
+    private var tabLiveBtn: TextView? = null
+    private var tabStrategyBtn: TextView? = null
+    private var tabSettingsBtn: TextView? = null
+    private var liveContainer: LinearLayout? = null
+    private var strategyContainer: LinearLayout? = null
+    private var settingsContainer: LinearLayout? = null
+
+    // Live tab widgets
+    private var statusText: TextView? = null
+    private var patternText: TextView? = null
+    private var multipliersContainer: LinearLayout? = null
+    private var gameText: TextView? = null
+    private var crashText: TextView? = null
+    private var balanceText: TextView? = null
+    private var stakeText: TextView? = null
+    private var liveText: TextView? = null
+    private var autoCashOutBox: LinearLayout? = null
+    private var autoCashOutHeaderText: TextView? = null
+    private var autoCashOutDetailText: TextView? = null
+    private var timedCashOutStatusText: TextView? = null
+    private var resultsText: TextView? = null
+    private var betButton: TextView? = null
+    private var autoBetButton: TextView? = null
+    private var keepAwakeButton: TextView? = null
+    private var startStopButton: TextView? = null
+    private var stakeMinus: TextView? = null
+    private var stakePlus: TextView? = null
+
+    // Strategy tab widgets
+    private var modeRulesBtn: TextView? = null
+    private var modeEveryRoundBtn: TextView? = null
+    private var rulesListLayout: LinearLayout? = null
+    private var lastRenderedRulesKey: String = ""
+
+    // Settings tab widgets
+    private var lossDoubleBtn: TextView? = null
+    private var lossAddBtn: TextView? = null
+    private var lossKeepBtn: TextView? = null
+    private var settingsStakeSummary: TextView? = null
+    private var settingsStakeMinus: TextView? = null
+    private var settingsStakePlus: TextView? = null
+    private var alarmHighSignalBtn: TextView? = null
+    private var preSignalBtn: TextView? = null
+    private var alertSoundBtn: TextView? = null
+    private var alertVibrateBtn: TextView? = null
+    private var exitAlarmBtn: TextView? = null
+    private var continuousRecoveryBtn: TextView? = null
+    private var gameAutoCashOutToggleBtn: TextView? = null
+
+    private val layoutParams = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        val saved = repository.getOverlayPosition(dp(16), dp(140))
+        x = saved.first
+        y = saved.second
+    }
+
+    private val betHandSizePx = dp(60)
+    private val betHandLayoutParams = WindowManager.LayoutParams(
+        betHandSizePx,
+        betHandSizePx,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        val dm = context.resources.displayMetrics
+        val defaultX = (dm.widthPixels * 0.72f).toInt()
+        val defaultY = (dm.heightPixels * 0.62f).toInt()
+        val saved = repository.getBetHandPosition(defaultX, defaultY)
+        x = saved.first
+        y = saved.second
+    }
+
+    private val cashOutHandLayoutParams = WindowManager.LayoutParams(
+        betHandSizePx,
+        betHandSizePx,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+        PixelFormat.TRANSLUCENT
+    ).apply {
+        gravity = Gravity.TOP or Gravity.START
+        val dm = context.resources.displayMetrics
+        val defaultX = (dm.widthPixels * 0.72f).toInt()
+        val defaultY = (dm.heightPixels * 0.44f).toInt()
+        val saved = repository.getCashOutHandPosition(defaultX, defaultY)
+        x = saved.first
+        y = saved.second
+    }
+
+    val isVisible: Boolean
+        get() = bubbleView != null || panelView != null || betHandView != null || cashOutHandView != null
+
+    // ------------------------------------------------------------------ public
+
+    fun show() {
+        if (tempHiddenActive) return
+        if (!isVisible) {
+            if (expanded) addPanel() else addBubble()
+            addBetHand()
+            syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled && !lastInfo.gameAutoCashOutEnabled)
+            applyInfo(lastInfo)
+        } else {
+            var changed = false
+            if (betHandView == null) {
+                addBetHand()
+                changed = true
+            }
+            val hadCashOut = cashOutHandView != null
+            syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled && !lastInfo.gameAutoCashOutEnabled)
+            if (hadCashOut != (cashOutHandView != null)) {
+                changed = true
+            }
+            if (changed) {
+                applyInfo(lastInfo)
+            }
+        }
+    }
+
+    private fun syncCashOutHandVisibility(enabled: Boolean) {
+        if (tempHiddenActive) return
+        val shouldShow = enabled && !lastInfo.gameAutoCashOutEnabled
+        if (shouldShow) {
+            if (cashOutHandView == null) addCashOutHand()
+        } else {
+            if (cashOutHandView != null) removeCashOutHand()
+        }
+    }
+
+    fun hide() {
+        tempHiddenActive = false
+        tempHiddenMenu = false
+        tempHiddenBetHand = false
+        tempHiddenCashOutHand = false
+        applyKeepScreenAwakeFlag(false)
+        removeMenuOverlay()
+        removeBetHand()
+        removeCashOutHand()
+    }
+
+    /** Returns overlay window rectangles overlapping [targetBounds], or all visible overlay bounds when null. */
+    fun overlappingBounds(targetBounds: RectBounds?): List<RectBounds> {
+        val all = excludedBounds()
+        if (targetBounds == null || targetBounds.isEmpty) return all
+        return all.filter { it.overlaps(targetBounds) }
+    }
+
+    /**
+     * Temporarily removes any BetManager floating window overlapping [targetBounds] (or all when null)
+     * so game-control OCR, switch taps, and keyboard text entry are physically unobstructed.
+     * Preserves exact state and coordinates for [restoreAfterInteraction].
+     */
+    suspend fun hideTemporarilyForBounds(targetBounds: RectBounds?): Boolean {
+        val hiddenOk = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            runCatching {
+                fun viewBounds(v: View?): RectBounds? {
+                    if (v == null || !v.isAttachedToWindow || v.visibility != View.VISIBLE || v.width <= 0 || v.height <= 0) {
+                        return null
+                    }
+                    val loc = IntArray(2)
+                    v.getLocationOnScreen(loc)
+                    return RectBounds(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+                }
+                fun overlapsTarget(b: RectBounds?): Boolean {
+                    if (b == null) return false
+                    if (targetBounds == null || targetBounds.isEmpty) return true
+                    val padded = RectBounds(
+                        (targetBounds.left - 6).coerceAtLeast(0),
+                        (targetBounds.top - 6).coerceAtLeast(0),
+                        targetBounds.right + 6,
+                        targetBounds.bottom + 6
+                    )
+                    return b.overlaps(padded)
+                }
+
+                val menuActive = bubbleView != null || panelView != null
+                val menuHit = overlapsTarget(viewBounds(panelView)) || overlapsTarget(viewBounds(bubbleView))
+                val betHit = overlapsTarget(viewBounds(betHandView))
+                val cashHit = overlapsTarget(viewBounds(cashOutHandView))
+
+                if (menuActive && (menuHit || targetBounds == null || targetBounds.isEmpty)) {
+                    if (!tempHiddenMenu) {
+                        tempHiddenMenu = true
+                        tempHiddenMenuWasExpanded = expanded
+                        tempSavedMenuPos = layoutParams.x to layoutParams.y
+                    }
+                    removeMenuOverlay()
+                }
+                if (betHandView != null && !isBetHandDragging && (betHit || targetBounds == null || targetBounds.isEmpty)) {
+                    if (!tempHiddenBetHand) {
+                        tempHiddenBetHand = true
+                        tempSavedBetHandPos = betHandLayoutParams.x to betHandLayoutParams.y
+                    }
+                    removeBetHand()
+                }
+                if (cashOutHandView != null && (cashHit || targetBounds == null || targetBounds.isEmpty)) {
+                    if (!tempHiddenCashOutHand) {
+                        tempHiddenCashOutHand = true
+                        tempSavedCashOutHandPos = cashOutHandLayoutParams.x to cashOutHandLayoutParams.y
+                    }
+                    removeCashOutHand()
+                }
+                if (tempHiddenMenu || tempHiddenBetHand || tempHiddenCashOutHand) {
+                    tempHiddenActive = true
+                }
+                // Confirm unobstructed after removal
+                overlappingBounds(targetBounds).isEmpty()
+            }.getOrDefault(false)
+        }
+        if (hiddenOk && tempHiddenActive) {
+            // Allow WindowManager / SurfaceFlinger to drop the removed overlay surface before screenshot/tap.
+            kotlinx.coroutines.delay(65L)
+        }
+        return hiddenOk
+    }
+
+    /**
+     * Restores temporarily hidden overlay windows with their exact previous state & coordinates.
+     * Waits while the IME keyboard is visible when [waitForKeyboardClose] is true so the overlay
+     * never covers an active text input.
+     */
+    suspend fun restoreAfterInteraction(waitForKeyboardClose: Boolean = true): Boolean {
+        if (!tempHiddenActive && !tempHiddenMenu && !tempHiddenBetHand && !tempHiddenCashOutHand) {
+            return true
+        }
+        if (waitForKeyboardClose && isKeyboardVisibleProvider()) {
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (isKeyboardVisibleProvider() && System.currentTimeMillis() < deadline) {
+                kotlinx.coroutines.delay(150L)
+            }
+            if (isKeyboardVisibleProvider()) {
+                // Keep temporarily hidden rather than restoring over an active keyboard/input.
+                return true
+            }
+        }
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            runCatching {
+                val restoreMenu = tempHiddenMenu
+                val restoreExpanded = tempHiddenMenuWasExpanded
+                val restoreBet = tempHiddenBetHand
+                val restoreCash = tempHiddenCashOutHand
+                tempHiddenActive = false
+                tempHiddenMenu = false
+                tempHiddenBetHand = false
+                tempHiddenCashOutHand = false
+
+                val dm = context.resources.displayMetrics
+                if (restoreMenu) {
+                    tempSavedMenuPos?.let { (sx, sy) ->
+                        val maxMx = (dm.widthPixels - dp(56)).coerceAtLeast(0)
+                        val maxMy = (dm.heightPixels - dp(56)).coerceAtLeast(0)
+                        layoutParams.x = sx.coerceIn(0, maxMx)
+                        layoutParams.y = sy.coerceIn(0, maxMy)
+                    }
+                    expanded = restoreExpanded
+                    if (expanded) addPanel() else addBubble()
+                }
+                if (restoreBet) {
+                    val maxX = (dm.widthPixels - betHandSizePx).coerceAtLeast(0)
+                    val maxY = (dm.heightPixels - betHandSizePx).coerceAtLeast(0)
+                    tempSavedBetHandPos?.let { (sx, sy) ->
+                        betHandLayoutParams.x = sx.coerceIn(0, maxX)
+                        betHandLayoutParams.y = sy.coerceIn(0, maxY)
+                    }
+                    if (betHandView == null) addBetHand()
+                }
+                if (restoreCash && lastInfo.timedAutoCashOutEnabled && !lastInfo.gameAutoCashOutEnabled) {
+                    val maxX = (dm.widthPixels - betHandSizePx).coerceAtLeast(0)
+                    val maxY = (dm.heightPixels - betHandSizePx).coerceAtLeast(0)
+                    tempSavedCashOutHandPos?.let { (sx, sy) ->
+                        cashOutHandLayoutParams.x = sx.coerceIn(0, maxX)
+                        cashOutHandLayoutParams.y = sy.coerceIn(0, maxY)
+                    }
+                    if (cashOutHandView == null) addCashOutHand()
+                }
+                tempSavedMenuPos = null
+                tempSavedBetHandPos = null
+                tempSavedCashOutHandPos = null
+                applyInfo(lastInfo)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    fun asInteractionController(): OverlayInteractionController = object : OverlayInteractionController {
+        override fun overlappingBounds(targetBounds: RectBounds?): List<RectBounds> =
+            this@FloatingHandsOverlayManager.overlappingBounds(targetBounds)
+
+        override suspend fun hideTemporarily(targetBounds: RectBounds?): Boolean =
+            this@FloatingHandsOverlayManager.hideTemporarilyForBounds(targetBounds)
+
+        override suspend fun restoreAfterInteraction(waitForKeyboardClose: Boolean): Boolean =
+            this@FloatingHandsOverlayManager.restoreAfterInteraction(waitForKeyboardClose)
+    }
+
+    fun setExpanded(value: Boolean) {
+        if (expanded == value) return
+        expanded = value
+        if (tempHiddenActive) {
+            tempHiddenMenuWasExpanded = value
+            return
+        }
+        if (bubbleView == null && panelView == null) return
+        removeMenuOverlay()
+        if (expanded) addPanel() else addBubble()
+        applyInfo(lastInfo)
+    }
+
+    fun setPassThrough(
+        isPassThrough: Boolean,
+        betHandDim: Boolean = isPassThrough,
+        cashOutHandDim: Boolean = isPassThrough
+    ) {
+        val applyAction = Runnable {
+            applyPassThroughToView(betHandView, betHandLayoutParams, isPassThrough)
+            applyPassThroughToView(cashOutHandView, cashOutHandLayoutParams, isPassThrough)
+            applyPassThroughToView(bubbleView, layoutParams, isPassThrough)
+            applyPassThroughToView(panelView, layoutParams, isPassThrough)
+            betHandView?.apply {
+                alpha = if (betHandDim) 0.25f else 1.0f
+                scaleX = if (betHandDim) 0.85f else 1.0f
+                scaleY = if (betHandDim) 0.85f else 1.0f
+            }
+            cashOutHandView?.apply {
+                alpha = if (cashOutHandDim) 0.25f else 1.0f
+                scaleX = if (cashOutHandDim) 0.85f else 1.0f
+                scaleY = if (cashOutHandDim) 0.85f else 1.0f
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyAction.run()
+        } else {
+            mainHandler.post(applyAction)
+        }
+    }
+
+    fun update(info: OverlayInfo) {
+        val applyUpdate = Runnable {
+            val startedNow = info.isRunning && !wasRunning
+            wasRunning = info.isRunning
+            lastInfo = info
+            if (tempHiddenActive) return@Runnable
+            if (expanded && startedNow && activeTab == OverlayTab.LIVE && !info.isAlarmActive) {
+                setExpanded(false)
+                return@Runnable
+            }
+            applyInfo(info)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyUpdate.run()
+        } else {
+            mainHandler.post(applyUpdate)
+        }
+    }
+
+    private fun applyPassThroughToView(
+        view: View?,
+        params: WindowManager.LayoutParams,
+        isPassThrough: Boolean
+    ) {
+        if (view == null) return
+        val nextFlags = if (isPassThrough) {
+            params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        if (params.flags != nextFlags) {
+            params.flags = nextFlags
+            if (view.isAttachedToWindow) {
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+        }
+    }
+
+    private fun applyKeepScreenAwakeFlag(enabled: Boolean) {
+        applyFlagToWindow(betHandView, betHandLayoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
+        applyFlagToWindow(cashOutHandView, cashOutHandLayoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
+        applyFlagToWindow(bubbleView, layoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
+        applyFlagToWindow(panelView, layoutParams, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, enabled)
+    }
+
+    private fun applyFlagToWindow(
+        view: View?,
+        params: WindowManager.LayoutParams,
+        flag: Int,
+        enabled: Boolean
+    ) {
+        val nextFlags = if (enabled) {
+            params.flags or flag
+        } else {
+            params.flags and flag.inv()
+        }
+        if (params.flags != nextFlags) {
+            params.flags = nextFlags
+            if (view != null && view.isAttachedToWindow) {
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ building
+
+    private fun stateColor(s: FloatingHandState): Int = when (s) {
+        FloatingHandState.READY -> C_GREEN
+        FloatingHandState.LOCKED -> C_GREY_DARK
+        FloatingHandState.WAITING -> C_AMBER
+    }
+
+    private fun flat(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        setColor(fill)
+        setStroke(dp(1), stroke)
+        cornerRadius = dp(radiusDp).toFloat()
+    }
+
+    private fun button(label: String, fill: Int, textColor: Int, stroke: Int, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = label
+            setTextColor(textColor)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minHeight = dp(40)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = flat(fill, stroke, 10)
+            setOnClickListener { onClick() }
+        }
+
+    private fun label(textValue: String, sizeSp: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(context).apply {
+            text = textValue
+            textSize = sizeSp
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun menuDragListener(target: View, isBubble: Boolean): View.OnTouchListener {
+        var startX = 0
+        var startY = 0
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+        val threshold = dp(8).toFloat()
+        return View.OnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = layoutParams.x; startY = layoutParams.y
+                    downX = event.rawX; downY = event.rawY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (abs(dx) > threshold || abs(dy) > threshold) dragging = true
+                    if (dragging) {
+                        layoutParams.x = startX + dx.toInt()
+                        layoutParams.y = startY + dy.toInt()
+                        runCatching { wm.updateViewLayout(target, layoutParams) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        repository.saveOverlayPosition(layoutParams.x, layoutParams.y)
+                    } else if (isBubble && lastInfo.isAlarmActive) {
+                        onCancelAlarm()
+                    } else {
+                        setExpanded(!expanded)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun betHandTouchListener(view: TextView): View.OnTouchListener {
+        var startX = 0
+        var startY = 0
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+        val threshold = dp(8).toFloat()
+        return View.OnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = betHandLayoutParams.x
+                    startY = betHandLayoutParams.y
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (abs(dx) > threshold || abs(dy) > threshold) {
+                        dragging = true
+                        isBetHandDragging = true
+                    }
+                    if (dragging) {
+                        val dm = context.resources.displayMetrics
+                        val maxX = (dm.widthPixels - betHandSizePx).coerceAtLeast(0)
+                        val maxY = (dm.heightPixels - betHandSizePx).coerceAtLeast(0)
+                        betHandLayoutParams.x = (startX + dx.toInt()).coerceIn(0, maxX)
+                        betHandLayoutParams.y = (startY + dy.toInt()).coerceIn(0, maxY)
+                        if (view.isAttachedToWindow) {
+                            runCatching { wm.updateViewLayout(view, betHandLayoutParams) }
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    isBetHandDragging = false
+                    if (dragging) {
+                        repository.saveBetHandPosition(betHandLayoutParams.x, betHandLayoutParams.y)
+                        val loc = IntArray(2)
+                        view.getLocationOnScreen(loc)
+                        val left = if (view.isAttachedToWindow) loc[0] else betHandLayoutParams.x
+                        val top = if (view.isAttachedToWindow) loc[1] else betHandLayoutParams.y
+                        val w = view.width.takeIf { it > 0 } ?: betHandSizePx
+                        val h = view.height.takeIf { it > 0 } ?: betHandSizePx
+                        onBetHandDraggedTo(RectBounds(left, top, left + w, top + h))
+                    } else {
+                        guardedBetTap(allowWhenReadyOrManual = true)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    isBetHandDragging = false
+                    false
+                }
+                else -> false
+            }
+        }
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun addBetHand() {
+        val hand = TextView(context).apply {
+            text = "BET\nDRAG"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(C_GREEN_DARK)
+            gravity = Gravity.CENTER
+            contentDescription = "Floating BET hand. Drag onto game Bet button or tap to bet."
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(C_GREEN_SOFT)
+                setStroke(dp(3), C_GREEN)
+            }
+        }
+        hand.setOnTouchListener(betHandTouchListener(hand))
+        runCatching { wm.addView(hand, betHandLayoutParams) }
+        betHandView = hand
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun cashOutHandTouchListener(view: TextView): View.OnTouchListener {
+        var startX = 0
+        var startY = 0
+        var downX = 0f
+        var downY = 0f
+        var dragging = false
+        val threshold = dp(8).toFloat()
+        return View.OnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = cashOutHandLayoutParams.x
+                    startY = cashOutHandLayoutParams.y
+                    downX = event.rawX
+                    downY = event.rawY
+                    dragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (abs(dx) > threshold || abs(dy) > threshold) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        cashOutHandLayoutParams.x = startX + dx.toInt()
+                        cashOutHandLayoutParams.y = startY + dy.toInt()
+                        runCatching { wm.updateViewLayout(view, cashOutHandLayoutParams) }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        repository.saveCashOutHandPosition(cashOutHandLayoutParams.x, cashOutHandLayoutParams.y)
+                        val loc = IntArray(2)
+                        view.getLocationOnScreen(loc)
+                        val left = if (view.isAttachedToWindow) loc[0] else cashOutHandLayoutParams.x
+                        val top = if (view.isAttachedToWindow) loc[1] else cashOutHandLayoutParams.y
+                        val w = view.width.takeIf { it > 0 } ?: betHandSizePx
+                        val h = view.height.takeIf { it > 0 } ?: betHandSizePx
+                        onCashOutHandDraggedTo(RectBounds(left, top, left + w, top + h))
+                    } else {
+                        guardedCashOutTap(allowWhenReadyOrManual = true)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun addCashOutHand() {
+        val hand = TextView(context).apply {
+            text = "CASH\nDRAG"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(C_INK)
+            gravity = Gravity.CENTER
+            contentDescription = "Floating CASHOUT hand. Drag onto game Cash Out button or tap to cash out."
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(C_PANEL)
+                setStroke(dp(3), C_AMBER)
+            }
+        }
+        hand.setOnTouchListener(cashOutHandTouchListener(hand))
+        runCatching { wm.addView(hand, cashOutHandLayoutParams) }
+        cashOutHandView = hand
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun addBubble() {
+        val bubble = TextView(context).apply {
+            text = "BM"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(C_INK)
+            gravity = Gravity.CENTER
+            minWidth = dp(54)
+            minHeight = dp(54)
+            contentDescription = "BetManager overlay menu"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(C_PANEL)
+                setStroke(dp(3), C_AMBER)
+            }
+        }
+        bubble.setOnTouchListener(menuDragListener(bubble, isBubble = true))
+        runCatching { wm.addView(bubble, layoutParams) }
+        bubbleView = bubble
+    }
+
+    @SuppressLint("SetTextI18n")
+    private fun addPanel() {
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+            background = flat(C_PANEL, C_BORDER, 18)
+            minimumWidth = dp(304)
+        }
+
+        // Top drag header
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = label("BetManager", 15f, C_INK, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val collapse = button("Hide", C_SOFT, C_INK, C_BORDER) { setExpanded(false) }.apply {
+            minHeight = dp(34)
+            textSize = 11f
+        }
+        header.addView(title)
+        header.addView(collapse)
+        header.setOnTouchListener(menuDragListener(panel, isBubble = false))
+        title.setOnTouchListener(menuDragListener(panel, isBubble = false))
+        panel.addView(header)
+
+        // Urgent STOP ALARM button directly on overlay main screen (shown when alarm is ringing)
+        stopAlarmBannerBtn = button("🔔 STOP ALARM NOW", C_RED_DARK, 0xFFFFFFFF.toInt(), C_RED_DARK) {
+            onCancelAlarm()
+        }.apply {
+            textSize = 13f
+            minHeight = dp(44)
+            contentDescription = "Cancel and silence active alarm"
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            }
+        }
+        panel.addView(stopAlarmBannerBtn)
+
+        // Tab switcher strip: Live | Strategy | Settings
+        val tabRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        tabLiveBtn = button("Live", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            activeTab = OverlayTab.LIVE
+            applyTabVisibility()
+        }
+        tabStrategyBtn = button("Strategy", C_SOFT, C_INK, C_BORDER) {
+            activeTab = OverlayTab.STRATEGY
+            applyTabVisibility()
+        }
+        tabSettingsBtn = button("Settings", C_SOFT, C_INK, C_BORDER) {
+            activeTab = OverlayTab.SETTINGS
+            applyTabVisibility()
+        }
+        tabRow.addView(tabLiveBtn, weightParams(end = 3))
+        tabRow.addView(tabStrategyBtn, weightParams(start = 3, end = 3))
+        tabRow.addView(tabSettingsBtn, weightParams(start = 3))
+        panel.addView(tabRow)
+
+        // ------------------ LIVE TAB ------------------
+        val liveTab = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        statusText = label("Ready", 13f, C_INK).apply { setPadding(0, dp(4), 0, dp(2)); maxLines = 2 }
+        patternText = label("Pattern: Idle", 12f, C_INK, bold = true).apply { setPadding(0, dp(2), 0, dp(2)); maxLines = 2 }
+        multipliersContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        gameText = label("", 11f, C_INK_SOFT)
+        crashText = label("Crash --   Tracked: 0", 12f, C_INK, bold = true)
+        balanceText = label("Balance --", 12f, C_INK_SOFT)
+        stakeText = label("Stake --", 13f, C_INK, bold = true).apply { setPadding(0, dp(4), 0, 0) }
+        liveText = label("", 11f, C_INK_SOFT)
+        autoCashOutBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = flat(C_SOFT, C_BORDER, 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(2)
+            }
+            setOnClickListener { onVerifyGameAutoCashOutNow() }
+        }
+        autoCashOutHeaderText = label("Game Auto Cash Out: Not Detected", 11f, C_INK, bold = true).apply {
+            maxLines = 2
+        }
+        autoCashOutDetailText = label("Target: --", 10f, C_INK_SOFT).apply {
+            maxLines = 2
+        }
+        autoCashOutBox?.addView(autoCashOutHeaderText)
+        autoCashOutBox?.addView(autoCashOutDetailText)
+        timedCashOutStatusText = label("Timed Cashout: Off", 11f, C_INK_SOFT).apply {
+            setPadding(0, dp(2), 0, dp(2))
+            maxLines = 1
+        }
+        resultsText = label("", 12f, C_INK).apply { setPadding(0, dp(2), 0, dp(8)) }
+        listOf(
+            statusText,
+            patternText,
+            multipliersContainer,
+            gameText,
+            crashText,
+            balanceText,
+            stakeText,
+            liveText,
+            autoCashOutBox,
+            timedCashOutStatusText,
+            resultsText
+        ).forEach {
+            liveTab.addView(it)
+        }
+
+        val row1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        betButton = button("BET", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            guardedBetTap(allowWhenReadyOrManual = true)
+        }
+        autoBetButton = button("Auto: OFF", C_SOFT, C_INK, C_BORDER) {
+            onToggleHandAutoBet()
+        }
+        row1.addView(betButton, weightParams(end = 4))
+        row1.addView(autoBetButton, weightParams(start = 4))
+        liveTab.addView(row1)
+
+        val row2 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        startStopButton = button("Start", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) { onToggleStartStop() }
+        stakeMinus = button("-", C_SOFT, C_INK, C_BORDER) { onStakeStep(-1) }
+        stakePlus = button("+", C_SOFT, C_INK, C_BORDER) { onStakeStep(1) }
+        row2.addView(startStopButton, weightParams(end = 4))
+        row2.addView(stakeMinus, LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
+        row2.addView(stakePlus, LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.WRAP_CONTENT))
+        liveTab.addView(row2)
+
+        val row3 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        keepAwakeButton = button("Awake: OFF", C_SOFT, C_INK, C_BORDER) {
+            onToggleKeepScreenAwake()
+        }.apply {
+            contentDescription = "Toggle never sleep keep screen on"
+        }
+        val fullScreenBtn = button("Full Screen", C_SOFT, C_INK, C_BORDER) { onOpenApp() }.apply {
+            contentDescription = "Open full screen BetManager app"
+        }
+        val exitBtn = button("EXIT", C_RED_SOFT, C_RED_DARK, C_RED_DARK) { onExitApp() }.apply {
+            contentDescription = "Exit BetManager and clear all activities"
+        }
+        row3.addView(keepAwakeButton, weightParams(end = 3))
+        row3.addView(fullScreenBtn, weightParams(start = 3, end = 3))
+        row3.addView(exitBtn, weightParams(start = 3))
+        liveTab.addView(row3)
+
+        liveContainer = liveTab
+        panel.addView(liveTab)
+
+        // ------------------ STRATEGY TAB ------------------
+        val stratTab = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        stratTab.addView(label("BETTING MODE", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(4), 0, dp(4))
+        })
+        val modeRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        modeRulesBtn = button("Use Rules", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onSelectBettingMode(BettingMode.USE_STRATEGY_RULES)
+        }
+        modeEveryRoundBtn = button("Every Round", C_SOFT, C_INK, C_BORDER) {
+            onSelectBettingMode(BettingMode.BET_EVERY_ROUND)
+        }
+        modeRow.addView(modeRulesBtn, weightParams(end = 4))
+        modeRow.addView(modeEveryRoundBtn, weightParams(start = 4))
+        stratTab.addView(modeRow)
+
+        stratTab.addView(label("USER STRATEGIES (TAP TO TOGGLE)", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        val rulesList = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        val rulesScroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(180)
+            )
+            addView(rulesList)
+        }
+        rulesListLayout = rulesList
+        stratTab.addView(rulesScroll)
+
+        strategyContainer = stratTab
+        panel.addView(stratTab)
+
+        // ------------------ SETTINGS TAB ------------------
+        val setTab = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        setTab.addView(label("AFTER A LOSS (MARTINGALE)", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(4), 0, dp(4))
+        })
+        val lossRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        lossDoubleBtn = button("Double (2x)", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onSelectAfterLossMode(AfterLossMode.DOUBLE)
+        }
+        lossAddBtn = button("Add (+)", C_SOFT, C_INK, C_BORDER) {
+            onSelectAfterLossMode(AfterLossMode.ADD)
+        }
+        lossKeepBtn = button("Keep (None)", C_SOFT, C_INK, C_BORDER) {
+            onSelectAfterLossMode(AfterLossMode.KEEP)
+        }
+        lossRow.addView(lossDoubleBtn, weightParams(end = 3))
+        lossRow.addView(lossAddBtn, weightParams(start = 3, end = 3))
+        lossRow.addView(lossKeepBtn, weightParams(start = 3))
+        setTab.addView(lossRow)
+
+        setTab.addView(label("BASE STAKE", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        val stakeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        settingsStakeSummary = label("--", 13f, C_INK, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        settingsStakeMinus = button("-", C_SOFT, C_INK, C_BORDER) { onStakeStep(-1) }
+        settingsStakePlus = button("+", C_SOFT, C_INK, C_BORDER) { onStakeStep(1) }
+        stakeRow.addView(settingsStakeSummary)
+        stakeRow.addView(settingsStakeMinus, LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
+        stakeRow.addView(settingsStakePlus, LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.WRAP_CONTENT))
+        setTab.addView(stakeRow)
+
+        setTab.addView(label("PATTERN ALARMS & NOTIFICATIONS", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        val alertRow1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        alarmHighSignalBtn = button("Alarm: ON", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onToggleAlarmHighSignal()
+        }
+        preSignalBtn = button("Pre-Sig: ON", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onTogglePreSignal()
+        }
+        alertRow1.addView(alarmHighSignalBtn, weightParams(end = 4))
+        alertRow1.addView(preSignalBtn, weightParams(start = 4))
+        setTab.addView(alertRow1)
+
+        val alertRow2 = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        alertSoundBtn = button("Sound: ON", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onToggleAlertSound()
+        }
+        alertVibrateBtn = button("Vibrate: ON", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onToggleAlertVibration()
+        }
+        alertRow2.addView(alertSoundBtn, weightParams(end = 4))
+        alertRow2.addView(alertVibrateBtn, weightParams(start = 4))
+        setTab.addView(alertRow2)
+
+        exitAlarmBtn = button("Game Exit Alarm: ON", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onToggleGameExitAlarm()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        setTab.addView(exitAlarmBtn)
+
+        setTab.addView(label("CONTINUOUS RECOVERY (PINK & ABOVE 10x)", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        continuousRecoveryBtn = button("Continuous Recovery (Pink/10x): OFF", C_SOFT, C_INK, C_BORDER) {
+            onToggleContinuousRecovery()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        setTab.addView(continuousRecoveryBtn)
+
+        setTab.addView(label("GAME AUTO CASHOUT (INDEPENDENT)", 11f, C_INK_SOFT, bold = true).apply {
+            setPadding(0, dp(10), 0, dp(4))
+        })
+        gameAutoCashOutToggleBtn = button("Game ACO: ON", C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK) {
+            onToggleGameAutoCashOut()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        setTab.addView(gameAutoCashOutToggleBtn)
+
+        val fullFromSettings = button("Open Full Screen Settings", C_SOFT, C_INK, C_BORDER) {
+            onOpenApp()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        setTab.addView(fullFromSettings)
+
+        settingsContainer = setTab
+        panel.addView(setTab)
+
+        runCatching { wm.addView(panel, layoutParams) }
+        panelView = panel
+        lastRenderedRulesKey = ""
+        applyTabVisibility()
+    }
+
+    private fun applyTabVisibility() {
+        liveContainer?.visibility = if (activeTab == OverlayTab.LIVE) View.VISIBLE else View.GONE
+        strategyContainer?.visibility = if (activeTab == OverlayTab.STRATEGY) View.VISIBLE else View.GONE
+        settingsContainer?.visibility = if (activeTab == OverlayTab.SETTINGS) View.VISIBLE else View.GONE
+
+        stylePillButton(tabLiveBtn, activeTab == OverlayTab.LIVE)
+        stylePillButton(tabStrategyBtn, activeTab == OverlayTab.STRATEGY)
+        stylePillButton(tabSettingsBtn, activeTab == OverlayTab.SETTINGS)
+    }
+
+    private fun stylePillButton(btn: TextView?, active: Boolean) {
+        btn ?: return
+        if (active) {
+            btn.setTextColor(C_GREEN_DARK)
+            btn.background = flat(C_GREEN_SOFT, C_GREEN_DARK, 10)
+        } else {
+            btn.setTextColor(C_INK)
+            btn.background = flat(C_SOFT, C_BORDER, 10)
+        }
+    }
+
+    private fun weightParams(start: Int = 0, end: Int = 0) =
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginStart = dp(start)
+            marginEnd = dp(end)
+        }
+
+    private fun guardedBetTap(allowWhenReadyOrManual: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val canTap = lastInfo.handState == FloatingHandState.READY ||
+            (allowWhenReadyOrManual && lastInfo.handState != FloatingHandState.LOCKED)
+        if (canTap && now - lastTapAtMs > 650L) {
+            lastTapAtMs = now
+            onBetHandTapped()
+        }
+    }
+
+    private fun guardedCashOutTap(allowWhenReadyOrManual: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val canTap = allowWhenReadyOrManual || lastInfo.cashOutHandState == FloatingHandState.READY
+        if (canTap && now - lastCashOutTapAtMs > 400L) {
+            lastCashOutTapAtMs = now
+            onCashOutHandTapped()
+        }
+    }
+
+    private fun removeMenuOverlay() {
+        bubbleView?.let { runCatching { wm.removeView(it) } }
+        panelView?.let { runCatching { wm.removeView(it) } }
+        bubbleView = null
+        panelView = null
+        stopAlarmBannerBtn = null
+        tabLiveBtn = null; tabStrategyBtn = null; tabSettingsBtn = null
+        liveContainer = null; strategyContainer = null; settingsContainer = null
+        statusText = null; patternText = null; multipliersContainer = null
+        gameText = null; crashText = null; balanceText = null; stakeText = null
+        liveText = null; autoCashOutBox = null; autoCashOutHeaderText = null
+        autoCashOutDetailText = null; timedCashOutStatusText = null
+        resultsText = null; betButton = null; autoBetButton = null
+        keepAwakeButton = null; startStopButton = null; stakeMinus = null; stakePlus = null
+        modeRulesBtn = null; modeEveryRoundBtn = null; rulesListLayout = null
+        lossDoubleBtn = null; lossAddBtn = null; lossKeepBtn = null
+        settingsStakeSummary = null; settingsStakeMinus = null; settingsStakePlus = null
+        alarmHighSignalBtn = null; preSignalBtn = null; alertSoundBtn = null; alertVibrateBtn = null
+        exitAlarmBtn = null
+        continuousRecoveryBtn = null
+        gameAutoCashOutToggleBtn = null
+        lastRenderedRulesKey = ""
+    }
+
+    private fun removeBetHand() {
+        betHandView?.let { runCatching { wm.removeView(it) } }
+        betHandView = null
+    }
+
+    private fun removeCashOutHand() {
+        cashOutHandView?.let { runCatching { wm.removeView(it) } }
+        cashOutHandView = null
+    }
+
+    // ------------------------------------------------------------------ updating
+
+    @SuppressLint("SetTextI18n")
+    private fun applyInfo(info: OverlayInfo) {
+        if (betHandView != null || bubbleView != null || panelView != null) {
+            syncCashOutHandVisibility(info.timedAutoCashOutEnabled && !info.gameAutoCashOutEnabled)
+        }
+        applyKeepScreenAwakeFlag(info.keepScreenAwake)
+
+        bubbleView?.apply {
+            if (info.isAlarmActive) {
+                text = "STOP\nALARM"
+                textSize = 10f
+                setTextColor(0xFFFFFFFF.toInt())
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(C_RED_DARK)
+                    setStroke(dp(3), C_RED_SOFT)
+                }
+            } else {
+                text = "BM"
+                textSize = 14f
+                setTextColor(C_INK)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(C_PANEL)
+                    setStroke(dp(3), bubbleColorStabilizer.resolve(info, System.currentTimeMillis()))
+                }
+            }
+        }
+
+        betHandView?.apply {
+            val (fill, stroke, textCol) = when {
+                info.handState == FloatingHandState.LOCKED -> Triple(C_SOFT, C_GREY_DARK, C_INK_SOFT)
+                info.handState == FloatingHandState.READY -> Triple(C_GREEN_SOFT, C_GREEN, C_GREEN_DARK)
+                info.handAutoBetEnabled && info.isRunning && info.betTargetDetected -> Triple(C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK)
+                info.betTargetDetected -> Triple(C_PANEL, C_GREEN, C_INK)
+                else -> Triple(C_PANEL, C_AMBER, C_INK)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(fill)
+                setStroke(dp(3), stroke)
+            }
+            setTextColor(textCol)
+            val shortStake = shortStakeAmount(info.stakeText)
+            text = when (info.handState) {
+                FloatingHandState.LOCKED -> if (shortStake.isNotBlank()) "LOCK\n$shortStake" else "BET\nLOCK"
+                else -> if (shortStake.isNotBlank()) "BET\n$shortStake" else "BET"
+            }
+        }
+
+        cashOutHandView?.apply {
+            val secLabel = if (info.timedAutoCashOutSeconds % 1.0 == 0.0) {
+                info.timedAutoCashOutSeconds.toInt().toString()
+            } else {
+                info.timedAutoCashOutSeconds.toString()
+            }
+            val (fill, stroke, textCol) = when {
+                info.cashOutHandState == FloatingHandState.LOCKED -> Triple(C_SOFT, C_GREY_DARK, C_INK_SOFT)
+                info.cashOutHandState == FloatingHandState.READY -> Triple(C_GREEN_SOFT, C_GREEN, C_GREEN_DARK)
+                info.timedAutoCashOutEnabled && info.cashOutTargetDetected -> Triple(C_GREEN_SOFT, C_GREEN_DARK, C_GREEN_DARK)
+                info.cashOutTargetDetected -> Triple(C_PANEL, C_GREEN, C_INK)
+                else -> Triple(C_PANEL, C_AMBER, C_INK)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(fill)
+                setStroke(dp(3), stroke)
+            }
+            setTextColor(textCol)
+            text = when (info.cashOutHandState) {
+                FloatingHandState.LOCKED -> "CASH\nLOCK"
+                FloatingHandState.READY -> if (info.timedAutoCashOutEnabled) "CASH\n${secLabel}s" else "CASH\nTAP"
+                FloatingHandState.WAITING -> when {
+                    info.timedAutoCashOutEnabled && info.cashOutTargetDetected -> "AUTO\n${secLabel}s"
+                    info.cashOutTargetDetected -> "CASH\nWAIT"
+                    else -> "CASH\nDRAG"
+                }
+            }
+        }
+
+        if (panelView == null) return
+
+        stopAlarmBannerBtn?.apply {
+            visibility = if (info.isAlarmActive) View.VISIBLE else View.GONE
+            text = if (!info.activeAlarmTitle.isNullOrBlank()) {
+                "🔇 STOP ALARM"
+            } else {
+                "🔔 STOP ALARM NOW"
+            }
+        }
+
+        // Live Tab
+        statusText?.text = info.statusLine
+        patternText?.apply {
+            text = when {
+                info.isContinuousRecoveryActive ->
+                    "CONTINUOUS RECOVERY: ${info.continuousRecoveryStrategyName ?: "Pink / Above 10x"}"
+                info.patternSummary.isNotBlank() -> info.patternSummary
+                else -> "Pattern: Waiting for data"
+            }
+            setTextColor(
+                when {
+                    info.isContinuousRecoveryActive -> C_AMBER
+                    info.isPatternMatched -> C_GREEN_DARK
+                    else -> C_INK
+                }
+            )
+        }
+        multipliersContainer?.apply {
+            removeAllViews()
+            val recent = info.recordedMultipliers.take(5)
+            if (recent.isEmpty()) {
+                addView(label("No recorded crashes", 11f, C_INK_SOFT))
+            } else {
+                recent.forEach { mult ->
+                    val (fill, stroke, textCol) = when {
+                        mult < 2.0 -> Triple(0xFFD8E4F0.toInt(), 0xFF5B88C4.toInt(), 0xFF1C4278.toInt())
+                        mult < 10.0 -> Triple(0xFFE8DCF0.toInt(), 0xFF9668B8.toInt(), 0xFF58287A.toInt())
+                        else -> Triple(0xFFF2D8E6.toInt(), 0xFFC25B96.toInt(), 0xFF821A58.toInt())
+                    }
+                    val pill = TextView(context).apply {
+                        text = "%.2fx".format(mult)
+                        textSize = 10f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(textCol)
+                        gravity = Gravity.CENTER
+                        background = flat(fill, stroke, 8)
+                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(4) }
+                    }
+                    addView(pill)
+                }
+            }
+        }
+        val lossModeLabel = when (info.afterLossMode) {
+            AfterLossMode.DOUBLE -> "Double"
+            AfterLossMode.ADD -> "Add"
+            AfterLossMode.KEEP -> "Keep"
+        }
+        gameText?.text = info.gameLine
+        crashText?.text = "Crash ${info.latestCrashText}   Tracked: ${info.monitoredCrashes}"
+        balanceText?.text = "Balance ${info.balanceText}" +
+            if (info.todayProfitText.isNotBlank()) "   Today ${info.todayProfitText}" else ""
+        stakeText?.text = "Stake ${info.stakeText} · $lossModeLabel · Win>${"%.2fx".format(info.cashOutTarget)}" +
+            if (info.lossStreak > 0) " (${info.lossStreak}L)" else ""
+        liveText?.text = listOf(info.phaseText, info.multiplierText).filter { it.isNotBlank() }.joinToString("   ")
+        val acoStateLabel = when (info.gameAutoCashOutState) {
+            SwitchState.ON -> "ON"
+            SwitchState.OFF -> "OFF"
+            SwitchState.UNREADABLE -> "Not Detected"
+        }
+        val acoReady = info.gameAutoCashOutStatus == AutoCashOutConfigStatus.READY ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.TARGET_VERIFIED
+        val acoFailed = info.gameAutoCashOutStatus == AutoCashOutConfigStatus.VERIFICATION_FAILED ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.VERIFY_MISMATCH ||
+            info.gameAutoCashOutState == SwitchState.OFF
+        val acoAttention = info.gameAutoCashOutStatus == AutoCashOutConfigStatus.NEEDS_CALIBRATION ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.CONFIGURING ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.TAB_NOT_ACTIVE ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.OVERLAY_OCCLUDED ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.TREE_EMPTY ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.SCAN_LOW_CONFIDENCE ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.SCAN_REQUIRED ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.SWITCH_ENABLED ||
+            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.ENABLED
+        val (acoFill, acoStroke, acoAccent) = when {
+            acoFailed -> Triple(C_RED_SOFT, C_RED_DARK, C_RED_DARK)
+            acoReady -> Triple(C_GREEN_SOFT, C_GREEN, C_GREEN_DARK)
+            acoAttention -> Triple(C_PANEL, C_AMBER, C_AMBER)
+            else -> Triple(C_SOFT, C_BORDER, C_INK)
+        }
+        autoCashOutBox?.background = flat(acoFill, acoStroke, 8)
+        autoCashOutHeaderText?.apply {
+            val strengthSuffix = if (info.gameAutoCashOutConfidence > 0f) {
+                " ${(info.gameAutoCashOutConfidence * 100).toInt()}%"
+            } else {
+                ""
+            }
+            text = "Game ACO: $acoStateLabel · ${info.gameAutoCashOutStatus.displayLabel.uppercase()} (${info.gameAutoCashOutSource}$strengthSuffix)"
+            setTextColor(acoAccent)
+        }
+        val reqTxt = info.gameAutoCashOutRequestedTarget?.let { "${AutoCashOutEnforcer.formatTarget(it)}x" }
+            ?: if (info.gameAutoCashOutEnabled) "On" else "Off"
+        val verTxt = info.gameAutoCashOutVerifiedTarget?.let { "${AutoCashOutEnforcer.formatTarget(it)}x" } ?: "--"
+        val acoNote = info.gameAutoCashOutWarning ?: info.gameAutoCashOutMessage
+        autoCashOutDetailText?.apply {
+            text = buildString {
+                append("Req: $reqTxt  ·  Verified: $verTxt")
+                if (!acoNote.isNullOrBlank()) {
+                    append("\n$acoNote")
+                }
+            }
+            setTextColor(if (acoFailed) C_RED_DARK else C_INK_SOFT)
+        }
+        timedCashOutStatusText?.apply {
+            if (!info.timedAutoCashOutEnabled) {
+                text = "Timed Cashout: OFF"
+                setTextColor(C_INK_SOFT)
+            } else {
+                val secLbl = if (info.timedAutoCashOutSeconds % 1.0 == 0.0) {
+                    info.timedAutoCashOutSeconds.toInt().toString()
+                } else {
+                    info.timedAutoCashOutSeconds.toString()
+                }
+                val handDetail = info.cashOutHandStatusText.ifBlank {
+                    if (info.cashOutTargetDetected) "Ready" else "Drag CASH hand"
+                }
+                text = "Timed Cashout (${secLbl}s): $handDetail"
+                setTextColor(if (info.cashOutTargetDetected) C_GREEN_DARK else C_AMBER)
+            }
+        }
+        resultsText?.text = if (info.lastResults.isEmpty()) "No bets yet"
+        else "Last: " + info.lastResults.joinToString(" ") { if (it) "W" else "L" }
+
+        betButton?.apply {
+            val stakeLabel = info.stakeText.takeIf { it.isNotBlank() && it != "--" }
+            text = when (info.handState) {
+                FloatingHandState.READY -> if (stakeLabel != null) "BET $stakeLabel" else "BET"
+                FloatingHandState.LOCKED -> if (stakeLabel != null) "Bet placed $stakeLabel" else "Bet placed"
+                FloatingHandState.WAITING -> if (stakeLabel != null) "BET $stakeLabel (Wait)" else "BET (Wait)"
+            }
+            alpha = if (info.handState != FloatingHandState.LOCKED) 1f else 0.5f
+            isEnabled = info.handState != FloatingHandState.LOCKED
+        }
+        autoBetButton?.apply {
+            text = if (info.handAutoBetEnabled) "Auto: ON" else "Auto: OFF"
+            stylePillButton(this, info.handAutoBetEnabled)
+        }
+        keepAwakeButton?.apply {
+            text = if (info.keepScreenAwake) "Awake: ON" else "Awake: OFF"
+            stylePillButton(this, info.keepScreenAwake)
+        }
+        startStopButton?.apply {
+            if (info.isRunning) {
+                text = "Stop"
+                setTextColor(C_RED_DARK)
+                background = flat(C_RED_SOFT, C_RED_DARK, 10)
+            } else {
+                text = "Start"
+                setTextColor(C_GREEN_DARK)
+                background = flat(C_GREEN_SOFT, C_GREEN_DARK, 10)
+            }
+        }
+        val canEdit = info.canEditStake && !info.isRunning
+        listOf(stakeMinus, stakePlus, settingsStakeMinus, settingsStakePlus).forEach {
+            it?.alpha = if (canEdit) 1f else 0.4f
+            it?.isEnabled = canEdit
+        }
+
+        // Strategy Tab
+        stylePillButton(modeRulesBtn, info.bettingMode == BettingMode.USE_STRATEGY_RULES)
+        stylePillButton(modeEveryRoundBtn, info.bettingMode == BettingMode.BET_EVERY_ROUND)
+
+        val strategiesKey = info.customStrategies.joinToString("|") {
+            "${it.id}:${it.name}:${it.isEnabled}:${it.currentlyReached}:${it.summaryDescription()}"
+        }
+        if (strategiesKey != lastRenderedRulesKey) {
+            lastRenderedRulesKey = strategiesKey
+            rulesListLayout?.apply {
+                removeAllViews()
+                if (info.customStrategies.isEmpty()) {
+                    addView(
+                        label(
+                            "No strategies configured. Open Full Screen → Strategy to add one.",
+                            12f,
+                            C_INK_SOFT
+                        ).apply { setPadding(0, dp(6), 0, dp(6)) }
+                    )
+                } else {
+                    info.customStrategies.forEach { strategy ->
+                        val row = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            background = flat(
+                                if (strategy.isEnabled) C_GREEN_SOFT else C_SOFT,
+                                if (strategy.isEnabled) C_GREEN_DARK else C_BORDER,
+                                10
+                            )
+                            setPadding(dp(8), dp(6), dp(8), dp(6))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(6) }
+                            setOnClickListener { onToggleCustomStrategy(strategy, !strategy.isEnabled) }
+                        }
+                        val col = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        col.addView(label(strategy.name, 12f, C_INK, bold = true))
+                        val desc = strategy.summaryDescription()
+                        if (desc.isNotBlank()) {
+                            col.addView(label(desc, 10f, C_INK_SOFT))
+                        }
+                        val pillText = when {
+                            strategy.isEnabled && strategy.currentlyReached -> "READY"
+                            strategy.isEnabled -> "ON"
+                            else -> "OFF"
+                        }
+                        val pill = label(
+                            pillText,
+                            11f,
+                            if (strategy.isEnabled) C_GREEN_DARK else C_INK_SOFT,
+                            bold = true
+                        )
+                        row.addView(col)
+                        row.addView(pill)
+                        addView(row)
+                    }
+                }
+            }
+        }
+
+        // Settings Tab
+        stylePillButton(lossDoubleBtn, info.afterLossMode == AfterLossMode.DOUBLE)
+        stylePillButton(lossAddBtn, info.afterLossMode == AfterLossMode.ADD)
+        stylePillButton(lossKeepBtn, info.afterLossMode == AfterLossMode.KEEP)
+        val baseLabel = info.baseStakeText.ifBlank { info.stakeText }
+        settingsStakeSummary?.text = if (info.lossStreak > 0 && info.stakeText.isNotBlank() && info.stakeText != "--") {
+            "$baseLabel -> Next ${info.stakeText}"
+        } else {
+            "$baseLabel · Win>${"%.2fx".format(info.cashOutTarget)}"
+        }
+
+        alarmHighSignalBtn?.apply {
+            text = if (info.alarmHighSignalEnabled) "Alarm: ON" else "Alarm: OFF"
+            stylePillButton(this, info.alarmHighSignalEnabled)
+        }
+        preSignalBtn?.apply {
+            text = if (info.preSignalEnabled) "Pre-Sig: ON" else "Pre-Sig: OFF"
+            stylePillButton(this, info.preSignalEnabled)
+        }
+        alertSoundBtn?.apply {
+            text = if (info.alertSoundEnabled) "Sound: ON" else "Sound: OFF"
+            stylePillButton(this, info.alertSoundEnabled)
+        }
+        alertVibrateBtn?.apply {
+            text = if (info.alertVibrationEnabled) "Vibrate: ON" else "Vibrate: OFF"
+            stylePillButton(this, info.alertVibrationEnabled)
+        }
+        exitAlarmBtn?.apply {
+            text = if (info.gameExitAlarmEnabled) "Game Exit Alarm: ON" else "Game Exit Alarm: OFF"
+            stylePillButton(this, info.gameExitAlarmEnabled)
+        }
+        continuousRecoveryBtn?.apply {
+            text = if (info.continuousRecoveryPinkAbove10x) {
+                "Cont. Rec (Pink & 10x): ON"
+            } else {
+                "Cont. Rec (Pink & 10x): OFF"
+            }
+            stylePillButton(this, info.continuousRecoveryPinkAbove10x)
+        }
+        gameAutoCashOutToggleBtn?.apply {
+            val targetLabel = info.gameAutoCashOutRequestedTarget?.let { "${AutoCashOutEnforcer.formatTarget(it)}x" }
+                ?: "${AutoCashOutEnforcer.formatTarget(info.cashOutTarget)}x"
+            text = if (info.gameAutoCashOutEnabled) {
+                "Game ACO ($targetLabel): ON"
+            } else {
+                "Game ACO: OFF"
+            }
+            stylePillButton(this, info.gameAutoCashOutEnabled)
+        }
+    }
+
+    fun excludedBounds(): List<RectBounds> {
+        val out = mutableListOf<RectBounds>()
+        listOfNotNull(bubbleView, panelView, betHandView, cashOutHandView).forEach { v ->
+            if (v.isAttachedToWindow && v.visibility == View.VISIBLE && v.width > 0 && v.height > 0) {
+                val loc = IntArray(2)
+                v.getLocationOnScreen(loc)
+                out += RectBounds(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+            }
+        }
+        return out
+    }
+
+    fun isPointOverAnyOverlay(x: Float, y: Float, marginPx: Int = 12): Boolean =
+        rectOverlapsPoint(excludedBounds(), x, y, marginPx)
+
+    private fun shortStakeAmount(stakeText: String): String {
+        val raw = stakeText.trim().substringBefore(' ')
+        if (raw.isBlank() || raw == "--") return ""
+        return if (raw.endsWith(".00")) raw.removeSuffix(".00") else raw
+    }
+
+    companion object {
+        const val BUBBLE_COLOR_READY = 0xFF15803D.toInt()
+        const val BUBBLE_COLOR_WAITING = 0xFFD97706.toInt()
+        const val BUBBLE_COLOR_ALERT = 0xFFB91C1C.toInt()
+
+        /**
+         * Authoritative border color for the persistent BM status bubble.
+         * Reflects overall engine readiness only (service/running/reconnection/ACO),
+         * never transient per-round bet hand locks or strategy signal flicker.
+         */
+        fun resolveBubbleStrokeColor(info: OverlayInfo): Int = when {
+            info.isAlarmActive -> BUBBLE_COLOR_ALERT
+            !info.serviceConnected || !info.isRunning || info.recoveryState.isInRecoveryFlow -> BUBBLE_COLOR_WAITING
+            info.gameAutoCashOutEnabled && info.gameAutoCashOutStatus != AutoCashOutConfigStatus.READY -> BUBBLE_COLOR_WAITING
+            else -> BUBBLE_COLOR_READY
+        }
+
+        /**
+         * Debounces transient ACO scan misses so brief OCR/phase flickers cannot rapidly
+         * alternate the BM circle border between green and amber, while real ALERT,
+         * STOPPED, DISCONNECTED, RECOVERY, and hard ACO mismatch/OFF changes apply immediately.
+         */
+        class BubbleColorStabilizer(
+            private val transientDropHoldMs: Long = 1_200L,
+            private val transientDropConsecutiveFrames: Int = 2
+        ) {
+            private var currentColor: Int? = null
+            private var pendingWaitingSinceMs: Long = 0L
+            private var pendingWaitingFrames: Int = 0
+
+            fun reset() {
+                currentColor = null
+                pendingWaitingSinceMs = 0L
+                pendingWaitingFrames = 0
+            }
+
+            fun resolve(info: OverlayInfo, nowMs: Long): Int {
+                val raw = resolveBubbleStrokeColor(info)
+                val isHardImmediateWaiting = !info.serviceConnected ||
+                    !info.isRunning ||
+                    info.recoveryState.isInRecoveryFlow ||
+                    (info.gameAutoCashOutEnabled && (
+                        info.gameAutoCashOutState == SwitchState.OFF ||
+                            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.VERIFY_MISMATCH ||
+                            info.gameAutoCashOutStatus == AutoCashOutConfigStatus.VERIFICATION_FAILED
+                        ))
+
+                if (currentColor == null ||
+                    raw == BUBBLE_COLOR_ALERT ||
+                    raw == BUBBLE_COLOR_READY ||
+                    isHardImmediateWaiting
+                ) {
+                    currentColor = raw
+                    pendingWaitingSinceMs = 0L
+                    pendingWaitingFrames = 0
+                    return raw
+                }
+
+                // Current color is READY and raw is a transient ACO waiting/scan-miss state.
+                if (currentColor == BUBBLE_COLOR_READY && raw == BUBBLE_COLOR_WAITING) {
+                    if (pendingWaitingFrames == 0) {
+                        pendingWaitingSinceMs = nowMs
+                    }
+                    pendingWaitingFrames++
+                    val elapsed = (nowMs - pendingWaitingSinceMs).coerceAtLeast(0L)
+                    if (pendingWaitingFrames >= transientDropConsecutiveFrames && elapsed >= transientDropHoldMs) {
+                        currentColor = BUBBLE_COLOR_WAITING
+                        pendingWaitingSinceMs = 0L
+                        pendingWaitingFrames = 0
+                    }
+                    return currentColor!!
+                }
+
+                currentColor = raw
+                pendingWaitingSinceMs = 0L
+                pendingWaitingFrames = 0
+                return raw
+            }
+        }
+
+        fun rectOverlapsPoint(
+            boundsList: List<RectBounds>,
+            x: Float,
+            y: Float,
+            marginPx: Int = 12
+        ): Boolean {
+            val xi = x.toInt()
+            val yi = y.toInt()
+            return boundsList.any { b ->
+                xi in (b.left - marginPx)..(b.right + marginPx) &&
+                    yi in (b.top - marginPx)..(b.bottom + marginPx)
+            }
+        }
+
+        // Flat, soft light-grey palette (no pure white / black, no gradients).
+        private val C_PANEL = 0xF2EEEFF1.toInt()
+        private val C_SOFT = 0xFFE1E3E6.toInt()
+        private val C_BORDER = 0xFFC2C6CC.toInt()
+        private val C_INK = 0xFF2D3138.toInt()
+        private val C_INK_SOFT = 0xFF626975.toInt()
+        private val C_GREEN = 0xFF4A8B6E.toInt()
+        private val C_GREEN_SOFT = 0xFFD8E6DE.toInt()
+        private val C_GREEN_DARK = 0xFF2F6650.toInt()
+        private val C_AMBER = 0xFFB07F2E.toInt()
+        private val C_RED_SOFT = 0xFFEBD3D0.toInt()
+        private val C_RED_DARK = 0xFFB0524A.toInt()
+        private val C_GREY_DARK = 0xFF7B828C.toInt()
+    }
+}

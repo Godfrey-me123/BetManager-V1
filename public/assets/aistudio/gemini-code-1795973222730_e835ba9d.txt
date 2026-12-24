@@ -1,0 +1,18 @@
+# BETMANAGER — ATTACH ONLY TO EXISTING SYSTEMS (NO NEW ENGINES, DRIVERS, OR SCREENS)
+
+Use ONLY BetManager's existing classes, engines, services, overlays, UI components, and persistence mechanisms. Do NOT create new engines, new calculators, new touch drivers, new accessibility services, new floating hands, or new screens, and do NOT refactor or alter unrelated working features.
+
+1. **Settings & State (`StrategyConfig.kt`, `BetManagerRepository.kt`, `BetManagerViewModel.kt`, `SimpleSettingsScreen.kt`):**
+   - Attach only the required settings fields/toggles using existing persistence and `StateFlow` patterns.
+   - Keep all existing settings, strategies, records, and progression rules intact.
+
+2. **Accessibility & Touch (`AccessibilityController.kt`, `AutoTouchDriver.kt`, `ScreenMap.kt`, `FloatingHandsOverlayManager.kt`, `ScreenEarnerAccessibilityService.kt`):**
+   - Reuse the single existing BET HAND and existing touch/accessibility/screen-scanning methods.
+   - Do not add a second floating hand or separate touch/automation pipeline.
+
+3. **Engine & Progression (`AutomationEngine.kt`, `BetSequence.kt`, `StakeCalculator.kt`, `StrategyEvaluator.kt`):**
+   - Connect strictly to existing bet lifecycle, settlement, and progression logic with proper state guards and invalidation.
+   - Keep existing signal-based recovery, continuous recovery, strategy rules, and safety limits intact.
+
+4. **Output:**
+   - List only the exact existing files modified, how each hooks into existing code, and build/test results (only if actually run).
