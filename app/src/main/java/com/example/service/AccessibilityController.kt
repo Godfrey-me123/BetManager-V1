@@ -137,7 +137,7 @@ object AccessibilityController {
         var order = 0
 
         for (root in roots) {
-            val pkg = root.packageName?.toString().orEmpty()
+            val pkg = runCatching { root.packageName?.toString().orEmpty() }.getOrDefault("")
             if (isIgnoredSystemPackage(pkg, ownPackage)) continue
             if (detectedPackage.isBlank()) detectedPackage = pkg
 
@@ -145,28 +145,39 @@ object AccessibilityController {
             queue.add(root to null)
             while (queue.isNotEmpty()) {
                 val (node, parentId) = queue.removeFirst()
-                val nodeId = "n_${order}"
-                val rect = Rect().also { node.getBoundsInScreen(it) }
-                val uiTarget = UiTarget(
-                    nodeId = nodeId,
-                    bounds = RectBounds.fromAndroidRect(rect),
-                    text = node.text?.toString().orEmpty(),
-                    contentDescription = node.contentDescription?.toString().orEmpty(),
-                    hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                        node.hintText?.toString().orEmpty()
-                    } else {
-                        ""
-                    },
-                    viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty(),
-                    className = node.className?.toString().orEmpty(),
-                    isEditable = node.isEditable,
-                    isEnabled = node.isEnabled,
-                    isClickable = node.isClickable,
-                    isVisible = node.isVisibleToUser,
-                    isChecked = if (node.isCheckable) node.isChecked else null,
-                    isCheckable = node.isCheckable,
-                    isFocused = node.isFocused
-                )
+                val extracted = runCatching {
+                    val nodeId = "n_${order}"
+                    val rect = Rect().also { node.getBoundsInScreen(it) }
+                    val checkable = node.isCheckable
+                    val uiTarget = UiTarget(
+                        nodeId = nodeId,
+                        bounds = RectBounds.fromAndroidRect(rect),
+                        text = node.text?.toString().orEmpty(),
+                        contentDescription = node.contentDescription?.toString().orEmpty(),
+                        hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            node.hintText?.toString().orEmpty()
+                        } else {
+                            ""
+                        },
+                        viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty(),
+                        className = node.className?.toString().orEmpty(),
+                        isEditable = node.isEditable,
+                        isEnabled = node.isEnabled,
+                        isClickable = node.isClickable,
+                        isVisible = node.isVisibleToUser,
+                        isChecked = if (checkable) node.isChecked else null,
+                        isCheckable = checkable,
+                        isFocused = node.isFocused
+                    )
+                    val childCount = node.childCount
+                    val children = ArrayList<AccessibilityNodeInfo>(childCount.coerceIn(0, 64))
+                    for (i in 0 until childCount) {
+                        runCatching { node.getChild(i) }.getOrNull()?.let { children.add(it) }
+                    }
+                    Triple(nodeId, uiTarget, children)
+                }.getOrNull() ?: continue
+
+                val (nodeId, uiTarget, children) = extracted
                 result += ScannedNode(
                     id = nodeId,
                     target = uiTarget,
@@ -174,10 +185,8 @@ object AccessibilityController {
                     treeOrder = order
                 )
                 order++
-                for (i in 0 until node.childCount) {
-                    node.getChild(i)?.let { child ->
-                        queue.add(child to nodeId)
-                    }
+                for (child in children) {
+                    queue.add(child to nodeId)
                 }
             }
         }

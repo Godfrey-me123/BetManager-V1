@@ -149,7 +149,30 @@ class AutoCashOutVerificationManager {
         if (clearSessionFallback) {
             lastSessionVerifiedAco = null
         }
-        lastSnapshot = lastSnapshot?.copy(
+        val current = lastSnapshot
+        lastSnapshot = (current ?: AutoCashOutVerificationSnapshot(
+            gameId = "",
+            gameName = "",
+            packageName = "",
+            panelIndex = 0,
+            panelBounds = null,
+            viewportBounds = null,
+            requestedEnabled = true,
+            detectedState = SwitchState.UNREADABLE,
+            requestedTarget = null,
+            verifiedTarget = null,
+            status = AutoCashOutConfigStatus.SCAN_REQUIRED,
+            lastResultMessage = reason,
+            warningMessage = reason,
+            evidenceSource = "INVALIDATED",
+            verifiedAtMs = 0L,
+            needsCalibration = false,
+            resolutionLevel = ResolutionLevel.NONE,
+            activeTab = ActiveTabState.UNKNOWN,
+            occludedControls = emptySet(),
+            confidence = 0f,
+            orientation = 0
+        )).copy(
             status = AutoCashOutConfigStatus.SCAN_REQUIRED,
             verifiedTarget = null,
             lastResultMessage = reason,

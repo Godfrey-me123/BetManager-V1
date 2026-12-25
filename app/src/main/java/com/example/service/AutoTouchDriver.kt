@@ -250,29 +250,51 @@ class AndroidAccessibilityPlatform(
         return AccessibilityController.detectCashOutTargetAtHand(handBounds, captured)
     }
 
+    private inline fun <T> safeA11y(default: T, block: () -> T): T = try {
+        block()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        default
+    }
+
+    private fun safeRoots(): List<AccessibilityNodeInfo> {
+        val windowRoots = safeA11y(emptyList()) {
+            service.windows.orEmpty().mapNotNull { w -> safeA11y(null) { w.root } }
+        }
+        return windowRoots.ifEmpty {
+            listOfNotNull(safeA11y(null) { service.rootInActiveWindow })
+        }.filter { root ->
+            val pkg = safeA11y(null) { root.packageName?.toString() }
+            !AccessibilityController.isIgnoredSystemPackage(pkg, ownPackageName)
+        }
+    }
+
     override fun hasExternalWindowAt(bounds: RectBounds): Boolean {
         if (bounds.isEmpty) return false
-        val roots = service.windows.orEmpty().mapNotNull { it.root }
-            .ifEmpty { listOfNotNull(service.rootInActiveWindow) }
-            .filter { !AccessibilityController.isIgnoredSystemPackage(it.packageName?.toString(), ownPackageName) }
+        val roots = safeRoots()
         val cx = bounds.centerX.toInt()
         val cy = bounds.centerY.toInt()
         return roots.any { root ->
-            val r = Rect().also { root.getBoundsInScreen(it) }
-            !r.isEmpty && (r.contains(cx, cy) || RectBounds.fromAndroidRect(r).overlaps(bounds))
+            safeA11y(false) {
+                val r = Rect().also { root.getBoundsInScreen(it) }
+                !r.isEmpty && (r.contains(cx, cy) || RectBounds.fromAndroidRect(r).overlaps(bounds))
+            }
         }
     }
 
     private fun captureCurrentNodes(): Triple<String, List<ScannedNode>, Boolean> {
-        val windows = service.windows.orEmpty().sortedWith(
-            compareByDescending<AccessibilityWindowInfo> { it.isActive }
-                .thenByDescending { it.isFocused }
-                .thenByDescending { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-                .thenByDescending { it.layer }
-        )
+        val windows = safeA11y(emptyList()) {
+            service.windows.orEmpty().sortedWith(
+                compareByDescending<AccessibilityWindowInfo> { safeA11y(false) { it.isActive } }
+                    .thenByDescending { safeA11y(false) { it.isFocused } }
+                    .thenByDescending { safeA11y(false) { it.type == AccessibilityWindowInfo.TYPE_APPLICATION } }
+                    .thenByDescending { safeA11y(0) { it.layer } }
+            )
+        }
         val hasIme = windows.any { isVisibleImeWindow(it) }
-        val roots = windows.mapNotNull { it.root }
-            .ifEmpty { listOfNotNull(service.rootInActiveWindow) }
+        val roots = windows.mapNotNull { safeA11y(null) { it.root } }
+            .ifEmpty { listOfNotNull(safeA11y(null) { service.rootInActiveWindow }) }
 
         val seq = captureSeq.incrementAndGet()
         val minRetainSeq = seq - 3L
@@ -287,7 +309,7 @@ class AndroidAccessibilityPlatform(
         var order = 0
 
         for (root in roots) {
-            val pkg = root.packageName?.toString().orEmpty()
+            val pkg = safeA11y("") { root.packageName?.toString().orEmpty() }
             if (AccessibilityController.isIgnoredSystemPackage(pkg, ownPackageName)) {
                 if (fallbackLauncherPkg.isBlank() && AccessibilityController.isLauncherPackage(pkg)) {
                     fallbackLauncherPkg = pkg
@@ -300,33 +322,44 @@ class AndroidAccessibilityPlatform(
             queue.add(root to null)
             while (queue.isNotEmpty()) {
                 val (node, parentId) = queue.removeFirst()
-                val nodeId = "s${seq}_${order}"
+                val extracted = safeA11y(null) {
+                    val nodeId = "s${seq}_${order}"
+                    val rect = Rect().also { node.getBoundsInScreen(it) }
+                    val isCheckable = node.isCheckable
+                    val uiTarget = UiTarget(
+                        nodeId = nodeId,
+                        bounds = RectBounds.fromAndroidRect(rect),
+                        text = node.text?.toString().orEmpty(),
+                        contentDescription = node.contentDescription?.toString().orEmpty(),
+                        hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            node.hintText?.toString().orEmpty()
+                        } else {
+                            ""
+                        },
+                        viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty(),
+                        className = node.className?.toString().orEmpty(),
+                        isEditable = node.isEditable,
+                        isEnabled = node.isEnabled,
+                        isClickable = node.isClickable,
+                        isVisible = node.isVisibleToUser,
+                        isChecked = if (isCheckable) node.isChecked else null,
+                        isCheckable = isCheckable,
+                        isFocused = node.isFocused
+                    )
+                    val childCount = node.childCount
+                    val children = ArrayList<AccessibilityNodeInfo>(childCount.coerceIn(0, 64))
+                    for (i in 0 until childCount) {
+                        safeA11y(null) { node.getChild(i) }?.let { children.add(it) }
+                    }
+                    Triple(nodeId, uiTarget, children)
+                } ?: continue
+
+                val (nodeId, uiTarget, children) = extracted
                 nodeRegistry[nodeId] = node
-                val rect = Rect().also { node.getBoundsInScreen(it) }
-                val uiTarget = UiTarget(
-                    nodeId = nodeId,
-                    bounds = RectBounds.fromAndroidRect(rect),
-                    text = node.text?.toString().orEmpty(),
-                    contentDescription = node.contentDescription?.toString().orEmpty(),
-                    hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                        node.hintText?.toString().orEmpty()
-                    } else {
-                        ""
-                    },
-                    viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty(),
-                    className = node.className?.toString().orEmpty(),
-                    isEditable = node.isEditable,
-                    isEnabled = node.isEnabled,
-                    isClickable = node.isClickable,
-                    isVisible = node.isVisibleToUser,
-                    isChecked = if (node.isCheckable) node.isChecked else null,
-                    isCheckable = node.isCheckable,
-                    isFocused = node.isFocused
-                )
                 captured += ScannedNode(nodeId, uiTarget, parentId, order)
                 order++
-                for (i in 0 until node.childCount) {
-                    node.getChild(i)?.let { queue.add(it to nodeId) }
+                for (child in children) {
+                    queue.add(child to nodeId)
                 }
             }
         }
@@ -335,9 +368,7 @@ class AndroidAccessibilityPlatform(
 
     override fun findNode(query: String, editableOnly: Boolean): UiTarget? {
         val q = query.trim().lowercase()
-        val roots = service.windows.orEmpty().mapNotNull { it.root }
-            .ifEmpty { listOfNotNull(service.rootInActiveWindow) }
-            .filter { !AccessibilityController.isIgnoredSystemPackage(it.packageName?.toString(), ownPackageName) }
+        val roots = safeRoots()
 
         var partial: UiTarget? = null
         var order = 0
@@ -345,33 +376,44 @@ class AndroidAccessibilityPlatform(
             val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
             while (queue.isNotEmpty()) {
                 val n = queue.removeFirst()
-                for (i in 0 until n.childCount) n.getChild(i)?.let(queue::add)
-                if (editableOnly && !n.isEditable) continue
-                if (!n.isVisibleToUser) continue
+                val children = safeA11y(emptyList()) {
+                    val count = n.childCount
+                    buildList(count.coerceIn(0, 64)) {
+                        for (i in 0 until count) safeA11y(null) { n.getChild(i) }?.let(::add)
+                    }
+                }
+                children.forEach(queue::add)
 
-                val id = "find_${order++}"
-                nodeRegistry[id] = n
-                val rect = Rect().also(n::getBoundsInScreen)
-                val target = UiTarget(
-                    nodeId = id,
-                    bounds = RectBounds.fromAndroidRect(rect),
-                    text = n.text?.toString().orEmpty(),
-                    contentDescription = n.contentDescription?.toString().orEmpty(),
-                    hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                        n.hintText?.toString().orEmpty()
-                    } else {
-                        ""
-                    },
-                    viewId = n.viewIdResourceName?.substringAfter(":id/").orEmpty(),
-                    className = n.className?.toString().orEmpty(),
-                    isEditable = n.isEditable,
-                    isEnabled = n.isEnabled,
-                    isClickable = n.isClickable,
-                    isVisible = n.isVisibleToUser,
-                    isChecked = if (n.isCheckable) n.isChecked else null,
-                    isCheckable = n.isCheckable,
-                    isFocused = n.isFocused
-                )
+                val target = safeA11y(null) {
+                    if (editableOnly && !n.isEditable) return@safeA11y null
+                    if (!n.isVisibleToUser) return@safeA11y null
+
+                    val id = "find_${order++}"
+                    val rect = Rect().also(n::getBoundsInScreen)
+                    val isCheckable = n.isCheckable
+                    val built = UiTarget(
+                        nodeId = id,
+                        bounds = RectBounds.fromAndroidRect(rect),
+                        text = n.text?.toString().orEmpty(),
+                        contentDescription = n.contentDescription?.toString().orEmpty(),
+                        hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            n.hintText?.toString().orEmpty()
+                        } else {
+                            ""
+                        },
+                        viewId = n.viewIdResourceName?.substringAfter(":id/").orEmpty(),
+                        className = n.className?.toString().orEmpty(),
+                        isEditable = n.isEditable,
+                        isEnabled = n.isEnabled,
+                        isClickable = n.isClickable,
+                        isVisible = n.isVisibleToUser,
+                        isChecked = if (isCheckable) n.isChecked else null,
+                        isCheckable = isCheckable,
+                        isFocused = n.isFocused
+                    )
+                    nodeRegistry[id] = n
+                    built
+                } ?: continue
 
                 val candidates = listOf(
                     target.text,
@@ -388,36 +430,38 @@ class AndroidAccessibilityPlatform(
     }
 
     override fun findFocusedInput(): UiTarget? {
-        val roots = service.windows.orEmpty().mapNotNull { it.root }
-            .ifEmpty { listOfNotNull(service.rootInActiveWindow) }
-            .filter { !AccessibilityController.isIgnoredSystemPackage(it.packageName?.toString(), ownPackageName) }
+        val roots = safeRoots()
 
         for (root in roots) {
-            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: findFocusedEditableFallback(root)
-                ?: continue
-            runCatching { focused.refresh() }
-            val id = "focused_${System.nanoTime()}"
-            nodeRegistry[id] = focused
-            val rect = Rect().also(focused::getBoundsInScreen)
-            return UiTarget(
-                nodeId = id,
-                bounds = RectBounds.fromAndroidRect(rect),
-                text = focused.text?.toString().orEmpty(),
-                contentDescription = focused.contentDescription?.toString().orEmpty(),
-                hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    focused.hintText?.toString().orEmpty()
-                } else {
-                    ""
-                },
-                viewId = focused.viewIdResourceName?.substringAfter(":id/").orEmpty(),
-                className = focused.className?.toString().orEmpty(),
-                isEditable = focused.isEditable,
-                isEnabled = focused.isEnabled,
-                isClickable = focused.isClickable,
-                isVisible = focused.isVisibleToUser,
-                isFocused = true
-            )
+            val foundTarget = safeA11y(null) {
+                val focused = safeA11y(null) { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+                    ?: findFocusedEditableFallback(root)
+                    ?: return@safeA11y null
+                runCatching { focused.refresh() }
+                val id = "focused_${System.nanoTime()}"
+                val rect = Rect().also(focused::getBoundsInScreen)
+                val target = UiTarget(
+                    nodeId = id,
+                    bounds = RectBounds.fromAndroidRect(rect),
+                    text = focused.text?.toString().orEmpty(),
+                    contentDescription = focused.contentDescription?.toString().orEmpty(),
+                    hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        focused.hintText?.toString().orEmpty()
+                    } else {
+                        ""
+                    },
+                    viewId = focused.viewIdResourceName?.substringAfter(":id/").orEmpty(),
+                    className = focused.className?.toString().orEmpty(),
+                    isEditable = focused.isEditable,
+                    isEnabled = focused.isEnabled,
+                    isClickable = focused.isClickable,
+                    isVisible = focused.isVisibleToUser,
+                    isFocused = true
+                )
+                nodeRegistry[id] = focused
+                target
+            }
+            if (foundTarget != null) return foundTarget
         }
         return null
     }
@@ -429,136 +473,161 @@ class AndroidAccessibilityPlatform(
     ): UiTarget? {
         if (nodeId.isBlank()) return null
         val node = nodeRegistry[nodeId] ?: return null
-        val refreshed = runCatching { node.refresh() }.getOrDefault(false)
-        if (!refreshed || !node.isVisibleToUser) return null
-        val rect = Rect().also(node::getBoundsInScreen)
-        val rectBounds = RectBounds.fromAndroidRect(rect)
-        if (rectBounds.isEmpty) return null
-        if (expectedBounds != null && !expectedBounds.isEmpty) {
-            val tol = 48
-            val nearBounds = rectBounds.overlaps(expectedBounds) || (
-                abs(rectBounds.left - expectedBounds.left) <= tol &&
-                    abs(rectBounds.top - expectedBounds.top) <= tol &&
-                    abs(rectBounds.right - expectedBounds.right) <= tol &&
-                    abs(rectBounds.bottom - expectedBounds.bottom) <= tol
-                )
-            if (!nearBounds) return null
+        return safeA11y(null) {
+            val refreshed = runCatching { node.refresh() }.getOrDefault(false)
+            if (!refreshed || !node.isVisibleToUser) return@safeA11y null
+            val rect = Rect().also(node::getBoundsInScreen)
+            val rectBounds = RectBounds.fromAndroidRect(rect)
+            if (rectBounds.isEmpty) return@safeA11y null
+            if (expectedBounds != null && !expectedBounds.isEmpty) {
+                val tol = 48
+                val nearBounds = rectBounds.overlaps(expectedBounds) || (
+                    abs(rectBounds.left - expectedBounds.left) <= tol &&
+                        abs(rectBounds.top - expectedBounds.top) <= tol &&
+                        abs(rectBounds.right - expectedBounds.right) <= tol &&
+                        abs(rectBounds.bottom - expectedBounds.bottom) <= tol
+                    )
+                if (!nearBounds) return@safeA11y null
+            }
+            val viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty()
+            if (!preferredViewId.isNullOrBlank() && viewId.isNotBlank() && viewId != preferredViewId) {
+                return@safeA11y null
+            }
+            val isCheckable = node.isCheckable
+            UiTarget(
+                nodeId = nodeId,
+                bounds = rectBounds,
+                text = node.text?.toString().orEmpty(),
+                contentDescription = node.contentDescription?.toString().orEmpty(),
+                hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    node.hintText?.toString().orEmpty()
+                } else {
+                    ""
+                },
+                viewId = viewId,
+                className = node.className?.toString().orEmpty(),
+                isEditable = node.isEditable,
+                isEnabled = node.isEnabled,
+                isClickable = node.isClickable,
+                isVisible = node.isVisibleToUser,
+                isChecked = if (isCheckable) node.isChecked else null,
+                isCheckable = isCheckable,
+                isFocused = node.isFocused
+            )
         }
-        val viewId = node.viewIdResourceName?.substringAfter(":id/").orEmpty()
-        if (!preferredViewId.isNullOrBlank() && viewId.isNotBlank() && viewId != preferredViewId) {
-            return null
-        }
-        return UiTarget(
-            nodeId = nodeId,
-            bounds = rectBounds,
-            text = node.text?.toString().orEmpty(),
-            contentDescription = node.contentDescription?.toString().orEmpty(),
-            hintText = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                node.hintText?.toString().orEmpty()
-            } else {
-                ""
-            },
-            viewId = viewId,
-            className = node.className?.toString().orEmpty(),
-            isEditable = node.isEditable,
-            isEnabled = node.isEnabled,
-            isClickable = node.isClickable,
-            isVisible = node.isVisibleToUser,
-            isChecked = if (node.isCheckable) node.isChecked else null,
-            isCheckable = node.isCheckable,
-            isFocused = node.isFocused
-        )
     }
 
     private fun findFocusedEditableFallback(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
         while (queue.isNotEmpty()) {
             val n = queue.removeFirst()
-            if (n.isVisibleToUser && n.isEditable && n.isFocused) return n
-            for (i in 0 until n.childCount) n.getChild(i)?.let(queue::add)
+            val matched = safeA11y(false) { n.isVisibleToUser && n.isEditable && n.isFocused }
+            if (matched) return n
+            safeA11y(Unit) {
+                for (i in 0 until n.childCount) {
+                    safeA11y(null) { n.getChild(i) }?.let(queue::add)
+                }
+            }
         }
         return null
     }
 
-    override fun hasImeWindow(): Boolean =
+    override fun hasImeWindow(): Boolean = safeA11y(false) {
         service.windows.orEmpty().any { isVisibleImeWindow(it) }
+    }
 
-    private fun isVisibleImeWindow(window: AccessibilityWindowInfo): Boolean {
-        if (window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return false
-        val root = runCatching { window.root }.getOrNull() ?: return false
-        if (!root.isVisibleToUser) return false
+    private fun isVisibleImeWindow(window: AccessibilityWindowInfo): Boolean = safeA11y(false) {
+        if (window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) return@safeA11y false
+        val root = safeA11y(null) { window.root } ?: return@safeA11y false
+        if (!root.isVisibleToUser) return@safeA11y false
         val bounds = Rect().also { window.getBoundsInScreen(it) }
-        if (bounds.isEmpty) return false
+        if (bounds.isEmpty) return@safeA11y false
         val displayHeight = runCatching { service.resources.displayMetrics.heightPixels }.getOrDefault(1920)
         val minHeight = maxOf(260, (displayHeight * 0.22f).toInt())
         val minBottom = (displayHeight * 0.72f).toInt()
-        return bounds.width() >= 200 && bounds.height() >= minHeight && bounds.bottom >= minBottom
+        bounds.width() >= 200 && bounds.height() >= minHeight && bounds.bottom >= minBottom
     }
 
     override fun performNodeClick(nodeId: String): Boolean {
         val node = nodeRegistry[nodeId] ?: return false
-        var target: AccessibilityNodeInfo? = node
-        while (target != null && !target.isClickable) {
-            target = target.parent
+        return safeA11y(false) {
+            var target: AccessibilityNodeInfo? = node
+            var depth = 0
+            while (target != null && !target.isClickable && depth < 32) {
+                target = target.parent
+                depth++
+            }
+            target != null && target.isClickable && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
-        return target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
     override fun performFocus(nodeId: String): Boolean {
         val node = nodeRegistry[nodeId] ?: return false
-        node.refresh()
-        return node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        return safeA11y(false) {
+            runCatching { node.refresh() }
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        }
     }
 
     override fun performClearFocus(nodeId: String): Boolean {
         val node = nodeRegistry[nodeId] ?: return false
-        node.refresh()
-        return node.performAction(AccessibilityNodeInfo.ACTION_CLEAR_FOCUS)
+        return safeA11y(false) {
+            runCatching { node.refresh() }
+            node.performAction(AccessibilityNodeInfo.ACTION_CLEAR_FOCUS)
+        }
     }
 
     override fun performImeEnter(nodeId: String): Boolean {
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) return false
         val node = nodeRegistry[nodeId] ?: return false
-        node.refresh()
-        return node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        return safeA11y(false) {
+            runCatching { node.refresh() }
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
     }
 
     override fun performSetText(nodeId: String, text: String): Boolean {
         val node = nodeRegistry[nodeId] ?: return false
-        node.refresh()
-        if (!node.isFocused) {
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        return safeA11y(false) {
+            runCatching { node.refresh() }
+            if (!node.isFocused) {
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            }
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         }
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
-        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
     override fun performPaste(nodeId: String, text: String): Boolean {
         val node = nodeRegistry[nodeId] ?: return false
-        runCatching { node.refresh() }
-        if (!node.isFocused) {
-            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-        }
-        val clipboard = service.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            ?: return false
-        runCatching {
-            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("bet_value", text))
-        }.getOrElse { return false }
-        val existingLen = node.text?.length ?: 0
-        if (existingLen > 0) {
-            val selArgs = Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
+        return safeA11y(false) {
+            runCatching { node.refresh() }
+            if (!node.isFocused) {
+                node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             }
-            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+            val clipboard = service.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                ?: return@safeA11y false
+            runCatching {
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("bet_value", text))
+            }.getOrElse { return@safeA11y false }
+            val existingLen = node.text?.length ?: 0
+            if (existingLen > 0) {
+                val selArgs = Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
+                }
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }
-        return node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
     }
 
     override fun findImeKeyTargets(): List<UiTarget> {
-        val imeWindows = service.windows.orEmpty().filter { isVisibleImeWindow(it) }
+        val imeWindows = safeA11y(emptyList()) {
+            service.windows.orEmpty().filter { isVisibleImeWindow(it) }
+        }
         if (imeWindows.isEmpty()) return emptyList()
         val seq = imeSeq.incrementAndGet()
         val minRetainSeq = seq - 2L
@@ -570,34 +639,43 @@ class AndroidAccessibilityPlatform(
         val out = mutableListOf<UiTarget>()
         var order = 0
         for (w in imeWindows) {
-            val root = runCatching { w.root }.getOrNull() ?: continue
+            val root = safeA11y(null) { w.root } ?: continue
             val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
             while (queue.isNotEmpty() && out.size < 96) {
                 val n = queue.removeFirst()
-                for (i in 0 until n.childCount) {
-                    n.getChild(i)?.let(queue::add)
+                val children = safeA11y(emptyList()) {
+                    val count = n.childCount
+                    buildList(count.coerceIn(0, 64)) {
+                        for (i in 0 until count) safeA11y(null) { n.getChild(i) }?.let(::add)
+                    }
                 }
-                if (!n.isVisibleToUser || !n.isEnabled) continue
-                val rect = Rect().also(n::getBoundsInScreen)
-                if (rect.isEmpty) continue
-                val txt = n.text?.toString().orEmpty().trim()
-                val desc = n.contentDescription?.toString().orEmpty().trim()
-                val viewId = n.viewIdResourceName?.substringAfter(":id/").orEmpty()
-                if (!n.isClickable && txt.isBlank() && desc.isBlank()) continue
-                if (txt.length > 16 && desc.isBlank()) continue
-                val id = "ime_${seq}_${order++}"
-                nodeRegistry[id] = n
-                out += UiTarget(
-                    nodeId = id,
-                    bounds = RectBounds.fromAndroidRect(rect),
-                    text = txt,
-                    contentDescription = desc,
-                    viewId = viewId,
-                    className = n.className?.toString().orEmpty(),
-                    isClickable = n.isClickable,
-                    isEnabled = n.isEnabled,
-                    isVisible = n.isVisibleToUser
-                )
+                children.forEach(queue::add)
+
+                val target = safeA11y(null) {
+                    if (!n.isVisibleToUser || !n.isEnabled) return@safeA11y null
+                    val rect = Rect().also(n::getBoundsInScreen)
+                    if (rect.isEmpty) return@safeA11y null
+                    val txt = n.text?.toString().orEmpty().trim()
+                    val desc = n.contentDescription?.toString().orEmpty().trim()
+                    val viewId = n.viewIdResourceName?.substringAfter(":id/").orEmpty()
+                    if (!n.isClickable && txt.isBlank() && desc.isBlank()) return@safeA11y null
+                    if (txt.length > 16 && desc.isBlank()) return@safeA11y null
+                    val id = "ime_${seq}_${order++}"
+                    val built = UiTarget(
+                        nodeId = id,
+                        bounds = RectBounds.fromAndroidRect(rect),
+                        text = txt,
+                        contentDescription = desc,
+                        viewId = viewId,
+                        className = n.className?.toString().orEmpty(),
+                        isClickable = n.isClickable,
+                        isEnabled = n.isEnabled,
+                        isVisible = n.isVisibleToUser
+                    )
+                    nodeRegistry[id] = n
+                    built
+                }
+                if (target != null) out += target
             }
         }
         return out
@@ -617,48 +695,67 @@ class AndroidAccessibilityPlatform(
         y: Float,
         durationMs: Long
     ): GestureDispatchStatus = withContext(Dispatchers.Main) {
+        if (!x.isFinite() || !y.isFinite()) {
+            return@withContext GestureDispatchStatus.CANCELLED
+        }
         val metrics = runCatching { service.resources.displayMetrics }.getOrNull()
         val maxW = (metrics?.widthPixels ?: 0).toFloat()
         val maxH = (metrics?.heightPixels ?: 0).toFloat()
         val tapX = if (maxW > 4f) x.coerceIn(1f, maxW - 2f) else x.coerceAtLeast(1f)
         val tapY = if (maxH > 4f) y.coerceIn(1f, maxH - 2f) else y.coerceAtLeast(1f)
 
-        val needsPassThrough = onPassThroughRequested != null &&
-            (isPointOverOverlay == null || isPointOverOverlay.invoke(tapX, tapY))
+        val needsPassThrough = runCatching {
+            onPassThroughRequested != null &&
+                (isPointOverOverlay == null || isPointOverOverlay.invoke(tapX, tapY))
+        }.getOrDefault(onPassThroughRequested != null)
         if (needsPassThrough) {
-            onPassThroughRequested?.invoke(true)
+            runCatching { onPassThroughRequested?.invoke(true) }
             // Allow SurfaceFlinger / WindowManager enough time to commit FLAG_NOT_TOUCHABLE
             delay(65L)
         }
         try {
-            val safeDuration = durationMs.coerceIn(50L, GestureDescription.getMaxGestureDuration())
+            val maxAllowedDuration = runCatching { GestureDescription.getMaxGestureDuration() }
+                .getOrDefault(60_000L)
+                .coerceAtLeast(1L)
+            val minDuration = minOf(50L, maxAllowedDuration)
+            val safeDuration = durationMs.coerceIn(minDuration, maxAllowedDuration)
             val callbackTimeoutMs = (safeDuration + 300L).coerceAtLeast(350L)
             withTimeoutOrNull(callbackTimeoutMs) {
                 suspendCancellableCoroutine<GestureDispatchStatus> { cont ->
-                    val path = Path().apply {
-                        moveTo(tapX, tapY)
-                        lineTo(tapX, tapY)
-                    }
-                    val gesture = GestureDescription.Builder()
-                        .addStroke(GestureDescription.StrokeDescription(path, 0L, safeDuration))
-                        .build()
-                    val accepted = service.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            if (cont.isActive) cont.resume(GestureDispatchStatus.COMPLETED)
+                    try {
+                        val path = Path().apply {
+                            moveTo(tapX, tapY)
+                            lineTo(tapX, tapY)
                         }
+                        val gesture = GestureDescription.Builder()
+                            .addStroke(GestureDescription.StrokeDescription(path, 0L, safeDuration))
+                            .build()
+                        val accepted = service.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+                            override fun onCompleted(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(GestureDispatchStatus.COMPLETED)
+                            }
 
-                        override fun onCancelled(gestureDescription: GestureDescription?) {
-                            if (cont.isActive) cont.resume(GestureDispatchStatus.CANCELLED)
-                        }
-                    }, mainHandler)
-                    if (!accepted && cont.isActive) cont.resume(GestureDispatchStatus.CANCELLED)
+                            override fun onCancelled(gestureDescription: GestureDescription?) {
+                                if (cont.isActive) cont.resume(GestureDispatchStatus.CANCELLED)
+                            }
+                        }, mainHandler)
+                        if (!accepted && cont.isActive) cont.resume(GestureDispatchStatus.CANCELLED)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        if (cont.isActive) cont.resume(GestureDispatchStatus.CANCELLED)
+                    }
                 }
             } ?: GestureDispatchStatus.UNCERTAIN_TIMEOUT
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            GestureDispatchStatus.CANCELLED
         } finally {
             if (needsPassThrough) {
                 withContext(NonCancellable) {
                     delay(20L)
-                    onPassThroughRequested?.invoke(false)
+                    runCatching { onPassThroughRequested?.invoke(false) }
                 }
             }
         }
@@ -668,7 +765,9 @@ class AndroidAccessibilityPlatform(
         // Never dispatch Android Back unless an actual bottom-anchored keyboard window is still open;
         // otherwise Chrome/the game treats Back as navigating out of the game.
         if (!hasImeWindow()) return false
-        return service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        return safeA11y(false) {
+            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        }
     }
 
     override fun openUrlInPackage(url: String, packageName: String): Boolean = false
@@ -1602,27 +1701,31 @@ class AutoTouchDriver(
             val actualFieldText = fieldTarget.text.ifBlank { fieldTarget.contentDescription }
             val currentVal = AccessibilityController.parseNumericValue(actualFieldText)
             val valueMatches = currentVal != null && abs(currentVal - expectedValue) <= tolerance
-            if ((!forceWriteAndVerify || fieldTarget.nodeId.startsWith("ocr_")) &&
-                valueMatches &&
-                (allowAlreadySyncedWithImeOpen || !hasImeWindow())
-            ) {
-                recordVerifiedPreparedStake(
-                    value = currentVal!!,
-                    text = actualFieldText,
-                    formattedStake = formattedStake,
-                    fieldTarget = fieldTarget,
-                    progressionVersion = progressionVersion,
-                    gameId = gameId,
-                    packageName = packageName,
-                    sessionGeneration = sessionGeneration
-                )
-                return StakeSyncResult(
-                    success = true,
-                    alreadySynced = true,
-                    readBackText = actualFieldText,
-                    readBackValue = currentVal,
-                    usedTouchTap = false
-                )
+            if (valueMatches && (allowAlreadySyncedWithImeOpen || !hasImeWindow())) {
+                val liveRefreshed = if (fieldTarget.nodeId.isNotBlank() && !fieldTarget.nodeId.startsWith("ocr_")) {
+                    platform.refreshNode(fieldTarget.nodeId, fieldTarget.bounds, fieldTarget.viewId.takeIf { it.isNotBlank() })
+                } else null
+                val liveText = liveRefreshed?.primaryText()?.takeIf { it.isNotBlank() } ?: actualFieldText
+                val liveVal = AccessibilityController.parseNumericValue(liveText) ?: currentVal
+                if (liveVal != null && abs(liveVal - expectedValue) <= tolerance) {
+                    recordVerifiedPreparedStake(
+                        value = liveVal,
+                        text = liveText,
+                        formattedStake = formattedStake,
+                        fieldTarget = liveRefreshed ?: fieldTarget,
+                        progressionVersion = progressionVersion,
+                        gameId = gameId,
+                        packageName = packageName,
+                        sessionGeneration = sessionGeneration
+                    )
+                    return StakeSyncResult(
+                        success = true,
+                        alreadySynced = true,
+                        readBackText = liveText,
+                        readBackValue = liveVal,
+                        usedTouchTap = false
+                    )
+                }
             }
             val entry = setVerifiedNumericField(
                 fieldBounds = fieldTarget.bounds,
@@ -1955,6 +2058,15 @@ class AutoTouchDriver(
             return FieldEntryResult(false, initialTarget.primaryText(), null, safety.reason, usedTouchTap = false)
         }
         var lastShownText = initialTarget.primaryText()
+        val currentParsed = AccessibilityController.parseNumericValue(lastShownText)
+        if (currentParsed != null && abs(currentParsed - expectedValue) <= tolerance && !platform.hasImeWindow()) {
+            return FieldEntryResult(
+                success = true,
+                readBackText = lastShownText,
+                readBackValue = currentParsed,
+                usedTouchTap = false
+            )
+        }
         val compactWholeText = if (expectedValue % 1.0 == 0.0 && formattedText.contains('.')) {
             expectedValue.toLong().toString()
         } else {
@@ -1983,7 +2095,7 @@ class AutoTouchDriver(
                 else -> null
             }
             if (fastTargetId != null && !shouldYield() && platform.performSetText(fastTargetId, formattedText)) {
-                for (fastWait in longArrayOf(8L, 18L, 28L)) {
+                for (fastWait in longArrayOf(6L, 14L, 20L)) {
                     delay(fastWait)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
@@ -2358,11 +2470,14 @@ class AutoTouchDriver(
                 return FieldEntryResult(false, lastShownText, lastReadValue, clickRes.reason)
             }
 
-            // Give WebView/Chrome time to move input focus onto the tapped multiplier <input>.
-            delay(100L)
+            // Give WebView/Chrome input focus onto the tapped multiplier <input>.
             var focused = platform.findFocusedInput()
             if (focused == null) {
-                delay(120L)
+                delay(30L)
+                focused = platform.findFocusedInput()
+            }
+            if (focused == null) {
+                delay(40L)
                 focused = platform.findFocusedInput()
             }
 
@@ -2411,19 +2526,19 @@ class AutoTouchDriver(
 
             if (targetNodeId != null) {
                 platform.performSetText(targetNodeId, "")
-                delay(45L)
+                delay(15L)
                 var ok = platform.performSetText(targetNodeId, textToWrite)
                 if (!ok && focused != null && !isOcrNode && activeTarget.nodeId.isNotBlank() && activeTarget.nodeId != targetNodeId) {
                     platform.performSetText(activeTarget.nodeId, "")
-                    delay(40L)
+                    delay(15L)
                     ok = platform.performSetText(activeTarget.nodeId, textToWrite)
                 }
                 if (!ok && compactWholeText != null && textToWrite != compactWholeText) {
-                    delay(40L)
+                    delay(15L)
                     ok = platform.performSetText(targetNodeId, compactWholeText)
                 }
                 if (!ok) {
-                    delay(120L)
+                    delay(60L)
                     val refreshedFocused = platform.findFocusedInput()
                     val safeRefreshed = refreshedFocused?.takeIf { f ->
                         f.isEditable && f.nodeId.isNotBlank() &&
@@ -2431,12 +2546,12 @@ class AutoTouchDriver(
                     }
                     if (safeRefreshed != null && safeRefreshed.nodeId != targetNodeId) {
                         platform.performSetText(safeRefreshed.nodeId, "")
-                        delay(40L)
+                        delay(15L)
                         ok = platform.performSetText(safeRefreshed.nodeId, textToWrite)
                         if (ok) {
                             setTextSucceeded = true
                             attemptWriteOk = true
-                            delay(40L)
+                            delay(20L)
                             platform.performImeEnter(safeRefreshed.nodeId)
                             platform.performClearFocus(safeRefreshed.nodeId)
                         }
@@ -2444,7 +2559,7 @@ class AutoTouchDriver(
                 } else {
                     setTextSucceeded = true
                     attemptWriteOk = true
-                    delay(40L)
+                    delay(20L)
                     platform.performImeEnter(targetNodeId)
                     platform.performClearFocus(targetNodeId)
                 }
@@ -2536,16 +2651,23 @@ class AutoTouchDriver(
                 }
             }
 
-            // Wait >= 260ms (> OcrFallbackReader.minIntervalMs = 200ms) so the verification scan is genuinely fresh.
-            delay(260L)
+            // Verification scan: check promptly for Accessibility tree or OCR updates.
+            delay(40L)
             var fresh = scanFn(preferredBetPanelBounds)
             var (currentVal, currentText) = readNumeric(fresh)
             if (currentVal == null || abs(currentVal - expectedValue) > 0.01) {
-                delay(260L)
+                delay(80L)
                 fresh = scanFn(preferredBetPanelBounds)
                 val retryRead = readNumeric(fresh)
                 currentVal = retryRead.first
                 currentText = retryRead.second
+            }
+            if (currentVal == null || abs(currentVal - expectedValue) > 0.01) {
+                delay(100L)
+                fresh = scanFn(preferredBetPanelBounds)
+                val retryRead2 = readNumeric(fresh)
+                currentVal = retryRead2.first
+                currentText = retryRead2.second
             }
             latestScan = fresh
             lastReadValue = currentVal

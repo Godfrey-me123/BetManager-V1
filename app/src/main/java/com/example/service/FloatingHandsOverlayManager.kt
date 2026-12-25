@@ -129,10 +129,16 @@ class FloatingHandsOverlayManager(
     private val density = context.resources.displayMetrics.density
     private fun dp(v: Int) = (v * density).toInt()
 
+    @Volatile
     private var bubbleView: TextView? = null
+    @Volatile
     private var panelView: LinearLayout? = null
+    @Volatile
     private var betHandView: TextView? = null
+    @Volatile
     private var cashOutHandView: TextView? = null
+    @Volatile
+    private var cachedOverlayBounds: List<RectBounds> = emptyList()
     private var expanded = false
     private var activeTab = OverlayTab.LIVE
     private var lastInfo = OverlayInfo()
@@ -256,27 +262,38 @@ class FloatingHandsOverlayManager(
 
     // ------------------------------------------------------------------ public
 
-    fun show() {
-        if (tempHiddenActive) return
-        if (!isVisible) {
-            if (expanded) addPanel() else addBubble()
-            addBetHand()
-            syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled && !lastInfo.gameAutoCashOutEnabled)
-            applyInfo(lastInfo)
+    private inline fun runOnMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
         } else {
-            var changed = false
-            if (betHandView == null) {
+            mainHandler.post { block() }
+        }
+    }
+
+    fun show() {
+        runOnMain {
+            if (tempHiddenActive) return@runOnMain
+            if (!isVisible) {
+                if (expanded) addPanel() else addBubble()
                 addBetHand()
-                changed = true
-            }
-            val hadCashOut = cashOutHandView != null
-            syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled && !lastInfo.gameAutoCashOutEnabled)
-            if (hadCashOut != (cashOutHandView != null)) {
-                changed = true
-            }
-            if (changed) {
+                syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled && !lastInfo.gameAutoCashOutEnabled)
                 applyInfo(lastInfo)
+            } else {
+                var changed = false
+                if (betHandView == null) {
+                    addBetHand()
+                    changed = true
+                }
+                val hadCashOut = cashOutHandView != null
+                syncCashOutHandVisibility(lastInfo.timedAutoCashOutEnabled && !lastInfo.gameAutoCashOutEnabled)
+                if (hadCashOut != (cashOutHandView != null)) {
+                    changed = true
+                }
+                if (changed) {
+                    applyInfo(lastInfo)
+                }
             }
+            refreshOverlayBoundsSnapshot()
         }
     }
 
@@ -291,14 +308,17 @@ class FloatingHandsOverlayManager(
     }
 
     fun hide() {
-        tempHiddenActive = false
-        tempHiddenMenu = false
-        tempHiddenBetHand = false
-        tempHiddenCashOutHand = false
-        applyKeepScreenAwakeFlag(false)
-        removeMenuOverlay()
-        removeBetHand()
-        removeCashOutHand()
+        runOnMain {
+            tempHiddenActive = false
+            tempHiddenMenu = false
+            tempHiddenBetHand = false
+            tempHiddenCashOutHand = false
+            applyKeepScreenAwakeFlag(false)
+            removeMenuOverlay()
+            removeBetHand()
+            removeCashOutHand()
+            cachedOverlayBounds = emptyList()
+        }
     }
 
     /** Returns overlay window rectangles overlapping [targetBounds], or all visible overlay bounds when null. */
@@ -336,26 +356,8 @@ class FloatingHandsOverlayManager(
                     return b.overlaps(padded)
                 }
 
-                val menuActive = bubbleView != null || panelView != null
-                val menuHit = overlapsTarget(viewBounds(panelView)) || overlapsTarget(viewBounds(bubbleView))
-                val betHit = overlapsTarget(viewBounds(betHandView))
                 val cashHit = overlapsTarget(viewBounds(cashOutHandView))
 
-                if (menuActive && (menuHit || targetBounds == null || targetBounds.isEmpty)) {
-                    if (!tempHiddenMenu) {
-                        tempHiddenMenu = true
-                        tempHiddenMenuWasExpanded = expanded
-                        tempSavedMenuPos = layoutParams.x to layoutParams.y
-                    }
-                    removeMenuOverlay()
-                }
-                if (betHandView != null && !isBetHandDragging && (betHit || targetBounds == null || targetBounds.isEmpty)) {
-                    if (!tempHiddenBetHand) {
-                        tempHiddenBetHand = true
-                        tempSavedBetHandPos = betHandLayoutParams.x to betHandLayoutParams.y
-                    }
-                    removeBetHand()
-                }
                 if (cashOutHandView != null && (cashHit || targetBounds == null || targetBounds.isEmpty)) {
                     if (!tempHiddenCashOutHand) {
                         tempHiddenCashOutHand = true
@@ -363,7 +365,7 @@ class FloatingHandsOverlayManager(
                     }
                     removeCashOutHand()
                 }
-                if (tempHiddenMenu || tempHiddenBetHand || tempHiddenCashOutHand) {
+                if (tempHiddenCashOutHand) {
                     tempHiddenActive = true
                 }
                 // Confirm unobstructed after removal
@@ -457,16 +459,19 @@ class FloatingHandsOverlayManager(
     }
 
     fun setExpanded(value: Boolean) {
-        if (expanded == value) return
-        expanded = value
-        if (tempHiddenActive) {
-            tempHiddenMenuWasExpanded = value
-            return
+        runOnMain {
+            if (expanded == value) return@runOnMain
+            expanded = value
+            if (tempHiddenActive) {
+                tempHiddenMenuWasExpanded = value
+                return@runOnMain
+            }
+            if (bubbleView == null && panelView == null) return@runOnMain
+            removeMenuOverlay()
+            if (expanded) addPanel() else addBubble()
+            applyInfo(lastInfo)
+            refreshOverlayBoundsSnapshot()
         }
-        if (bubbleView == null && panelView == null) return
-        removeMenuOverlay()
-        if (expanded) addPanel() else addBubble()
-        applyInfo(lastInfo)
     }
 
     fun setPassThrough(
@@ -620,13 +625,17 @@ class FloatingHandsOverlayManager(
                     if (dragging) {
                         layoutParams.x = startX + dx.toInt()
                         layoutParams.y = startY + dy.toInt()
-                        runCatching { wm.updateViewLayout(target, layoutParams) }
+                        if (target.isAttachedToWindow) {
+                            runCatching { wm.updateViewLayout(target, layoutParams) }
+                            refreshOverlayBoundsSnapshot()
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     if (dragging) {
                         repository.saveOverlayPosition(layoutParams.x, layoutParams.y)
+                        refreshOverlayBoundsSnapshot()
                     } else if (isBubble && lastInfo.isAlarmActive) {
                         onCancelAlarm()
                     } else {
@@ -672,6 +681,7 @@ class FloatingHandsOverlayManager(
                         betHandLayoutParams.y = (startY + dy.toInt()).coerceIn(0, maxY)
                         if (view.isAttachedToWindow) {
                             runCatching { wm.updateViewLayout(view, betHandLayoutParams) }
+                            refreshOverlayBoundsSnapshot()
                         }
                     }
                     true
@@ -681,11 +691,13 @@ class FloatingHandsOverlayManager(
                     if (dragging) {
                         repository.saveBetHandPosition(betHandLayoutParams.x, betHandLayoutParams.y)
                         val loc = IntArray(2)
-                        view.getLocationOnScreen(loc)
-                        val left = if (view.isAttachedToWindow) loc[0] else betHandLayoutParams.x
-                        val top = if (view.isAttachedToWindow) loc[1] else betHandLayoutParams.y
+                        val hasLoc = view.isAttachedToWindow &&
+                            runCatching { view.getLocationOnScreen(loc) }.isSuccess
+                        val left = if (hasLoc) loc[0] else betHandLayoutParams.x
+                        val top = if (hasLoc) loc[1] else betHandLayoutParams.y
                         val w = view.width.takeIf { it > 0 } ?: betHandSizePx
                         val h = view.height.takeIf { it > 0 } ?: betHandSizePx
+                        refreshOverlayBoundsSnapshot()
                         onBetHandDraggedTo(RectBounds(left, top, left + w, top + h))
                     } else {
                         guardedBetTap(allowWhenReadyOrManual = true)
@@ -717,8 +729,10 @@ class FloatingHandsOverlayManager(
             }
         }
         hand.setOnTouchListener(betHandTouchListener(hand))
-        runCatching { wm.addView(hand, betHandLayoutParams) }
-        betHandView = hand
+        if (runCatching { wm.addView(hand, betHandLayoutParams) }.isSuccess) {
+            betHandView = hand
+            mainHandler.post { refreshOverlayBoundsSnapshot() }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -748,7 +762,10 @@ class FloatingHandsOverlayManager(
                     if (dragging) {
                         cashOutHandLayoutParams.x = startX + dx.toInt()
                         cashOutHandLayoutParams.y = startY + dy.toInt()
-                        runCatching { wm.updateViewLayout(view, cashOutHandLayoutParams) }
+                        if (view.isAttachedToWindow) {
+                            runCatching { wm.updateViewLayout(view, cashOutHandLayoutParams) }
+                            refreshOverlayBoundsSnapshot()
+                        }
                     }
                     true
                 }
@@ -756,11 +773,13 @@ class FloatingHandsOverlayManager(
                     if (dragging) {
                         repository.saveCashOutHandPosition(cashOutHandLayoutParams.x, cashOutHandLayoutParams.y)
                         val loc = IntArray(2)
-                        view.getLocationOnScreen(loc)
-                        val left = if (view.isAttachedToWindow) loc[0] else cashOutHandLayoutParams.x
-                        val top = if (view.isAttachedToWindow) loc[1] else cashOutHandLayoutParams.y
+                        val hasLoc = view.isAttachedToWindow &&
+                            runCatching { view.getLocationOnScreen(loc) }.isSuccess
+                        val left = if (hasLoc) loc[0] else cashOutHandLayoutParams.x
+                        val top = if (hasLoc) loc[1] else cashOutHandLayoutParams.y
                         val w = view.width.takeIf { it > 0 } ?: betHandSizePx
                         val h = view.height.takeIf { it > 0 } ?: betHandSizePx
+                        refreshOverlayBoundsSnapshot()
                         onCashOutHandDraggedTo(RectBounds(left, top, left + w, top + h))
                     } else {
                         guardedCashOutTap(allowWhenReadyOrManual = true)
@@ -788,8 +807,10 @@ class FloatingHandsOverlayManager(
             }
         }
         hand.setOnTouchListener(cashOutHandTouchListener(hand))
-        runCatching { wm.addView(hand, cashOutHandLayoutParams) }
-        cashOutHandView = hand
+        if (runCatching { wm.addView(hand, cashOutHandLayoutParams) }.isSuccess) {
+            cashOutHandView = hand
+            mainHandler.post { refreshOverlayBoundsSnapshot() }
+        }
     }
 
     @SuppressLint("SetTextI18n")
@@ -810,8 +831,10 @@ class FloatingHandsOverlayManager(
             }
         }
         bubble.setOnTouchListener(menuDragListener(bubble, isBubble = true))
-        runCatching { wm.addView(bubble, layoutParams) }
-        bubbleView = bubble
+        if (runCatching { wm.addView(bubble, layoutParams) }.isSuccess) {
+            bubbleView = bubble
+            mainHandler.post { refreshOverlayBoundsSnapshot() }
+        }
     }
 
     @SuppressLint("SetTextI18n")
@@ -1134,10 +1157,12 @@ class FloatingHandsOverlayManager(
         settingsContainer = setTab
         panel.addView(setTab)
 
-        runCatching { wm.addView(panel, layoutParams) }
-        panelView = panel
-        lastRenderedRulesKey = ""
-        applyTabVisibility()
+        if (runCatching { wm.addView(panel, layoutParams) }.isSuccess) {
+            panelView = panel
+            lastRenderedRulesKey = ""
+            applyTabVisibility()
+            mainHandler.post { refreshOverlayBoundsSnapshot() }
+        }
     }
 
     private fun applyTabVisibility() {
@@ -1208,16 +1233,19 @@ class FloatingHandsOverlayManager(
         continuousRecoveryBtn = null
         gameAutoCashOutToggleBtn = null
         lastRenderedRulesKey = ""
+        refreshOverlayBoundsSnapshot()
     }
 
     private fun removeBetHand() {
         betHandView?.let { runCatching { wm.removeView(it) } }
         betHandView = null
+        refreshOverlayBoundsSnapshot()
     }
 
     private fun removeCashOutHand() {
         cashOutHandView?.let { runCatching { wm.removeView(it) } }
         cashOutHandView = null
+        refreshOverlayBoundsSnapshot()
     }
 
     // ------------------------------------------------------------------ updating
@@ -1589,16 +1617,35 @@ class FloatingHandsOverlayManager(
         }
     }
 
-    fun excludedBounds(): List<RectBounds> {
+    private fun computeAttachedOverlayBoundsOnMain(): List<RectBounds> {
         val out = mutableListOf<RectBounds>()
         listOfNotNull(bubbleView, panelView, betHandView, cashOutHandView).forEach { v ->
-            if (v.isAttachedToWindow && v.visibility == View.VISIBLE && v.width > 0 && v.height > 0) {
-                val loc = IntArray(2)
-                v.getLocationOnScreen(loc)
-                out += RectBounds(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+            runCatching {
+                if (v.isAttachedToWindow && v.visibility == View.VISIBLE && v.width > 0 && v.height > 0) {
+                    val loc = IntArray(2)
+                    v.getLocationOnScreen(loc)
+                    out += RectBounds(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+                }
             }
         }
         return out
+    }
+
+    private fun refreshOverlayBoundsSnapshot() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cachedOverlayBounds = computeAttachedOverlayBoundsOnMain()
+        } else {
+            mainHandler.post { cachedOverlayBounds = computeAttachedOverlayBoundsOnMain() }
+        }
+    }
+
+    fun excludedBounds(): List<RectBounds> {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val live = computeAttachedOverlayBoundsOnMain()
+            cachedOverlayBounds = live
+            return live
+        }
+        return cachedOverlayBounds
     }
 
     fun isPointOverAnyOverlay(x: Float, y: Float, marginPx: Int = 12): Boolean =

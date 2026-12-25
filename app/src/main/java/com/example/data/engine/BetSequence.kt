@@ -1138,7 +1138,13 @@ class BetSequence(
         var timedOutStageOut = false
         var betAcceptanceConfirmedAtMs = 0L
         for (poll in 1..13) {
-            delay(100L)
+            val pollDelay = when (poll) {
+                1 -> 25L
+                2 -> 40L
+                3 -> 60L
+                else -> 80L
+            }
+            delay(pollDelay)
             val skipOcrThisPoll = poll < 7
             var confirmScan = scheduler.runScan(
                 reason = ScanReason.CONFIRM_S3,

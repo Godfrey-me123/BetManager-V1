@@ -741,9 +741,9 @@ class RecoveryProgressionTest {
         assertEquals(20.0, auth.currentStake, 0.001)
     }
 
-    // 13. Auto-bet must NOT fire when gameAutoCashOutEnabled=true and ACO switch is OFF (not READY).
+    // 13. Auto-bet runs independently while Game ACO configures in the background.
     @Test
-    fun autoBetBlockedWhenGameAutoCashOutEnabledAndSwitchOff() = runBlocking {
+    fun autoBetIndependentOfInitialAcoState() = runBlocking {
         platform.autoCashOutState = SwitchState.OFF
         platform.autoCashOutTarget = 1.10
         configureEngine(
@@ -758,7 +758,7 @@ class RecoveryProgressionTest {
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(1000L))
 
-        assertEquals("Auto bet must wait until Game ACO is verified READY", 0, platform.betButtonClickedCount)
+        assertEquals("Auto bet runs independently while ACO configures in background", 1, platform.betButtonClickedCount)
     }
 
     // 14. Loss recovery doubles stake, preserves across exit/reopen, and resets to base on win with Game ACO active.

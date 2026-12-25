@@ -101,28 +101,39 @@ class MlKitOcrEngine : OcrEngine {
     }
 
     override suspend fun recognize(bitmap: Bitmap): List<OcrLine> = suspendCancellableCoroutine { cont ->
-        val image = com.google.mlkit.vision.common.InputImage.fromBitmap(bitmap, 0)
-        recognizer.process(image)
-            .addOnSuccessListener { text ->
-                val out = mutableListOf<OcrLine>()
-                for (block in text.textBlocks) for (line in block.lines) {
-                    val b = line.boundingBox ?: continue
-                    val lineBounds = RectBounds(b.left, b.top, b.right, b.bottom)
-                    val lineConf = runCatching { line.confidence }.getOrDefault(0.8f).takeIf { it > 0f } ?: 0.8f
-                    val words = line.elements.mapNotNull { el ->
-                        val eb = el.boundingBox ?: return@mapNotNull null
-                        val eConf = runCatching { el.confidence }.getOrDefault(lineConf).takeIf { it > 0f } ?: lineConf
-                        OcrWord(
-                            text = el.text,
-                            bounds = RectBounds(eb.left, eb.top, eb.right, eb.bottom),
-                            confidence = eConf
-                        )
-                    }
-                    out += OcrLineSplitter.splitElements(words, line.text, lineBounds, lineConf)
-                }
-                if (cont.isActive) cont.resume(out)
+        try {
+            if (bitmap.isRecycled) {
+                if (cont.isActive) cont.resume(emptyList())
+                return@suspendCancellableCoroutine
             }
-            .addOnFailureListener { if (cont.isActive) cont.resume(emptyList()) }
+            val image = com.google.mlkit.vision.common.InputImage.fromBitmap(bitmap, 0)
+            recognizer.process(image)
+                .addOnSuccessListener { text ->
+                    val out = runCatching {
+                        val list = mutableListOf<OcrLine>()
+                        for (block in text.textBlocks) for (line in block.lines) {
+                            val b = line.boundingBox ?: continue
+                            val lineBounds = RectBounds(b.left, b.top, b.right, b.bottom)
+                            val lineConf = runCatching { line.confidence }.getOrDefault(0.8f).takeIf { it > 0f } ?: 0.8f
+                            val words = line.elements.mapNotNull { el ->
+                                val eb = el.boundingBox ?: return@mapNotNull null
+                                val eConf = runCatching { el.confidence }.getOrDefault(lineConf).takeIf { it > 0f } ?: lineConf
+                                OcrWord(
+                                    text = el.text,
+                                    bounds = RectBounds(eb.left, eb.top, eb.right, eb.bottom),
+                                    confidence = eConf
+                                )
+                            }
+                            list += OcrLineSplitter.splitElements(words, line.text, lineBounds, lineConf)
+                        }
+                        list
+                    }.getOrDefault(emptyList())
+                    if (cont.isActive) cont.resume(out)
+                }
+                .addOnFailureListener { if (cont.isActive) cont.resume(emptyList()) }
+        } catch (_: Throwable) {
+            if (cont.isActive) cont.resume(emptyList())
+        }
     }
 }
 
@@ -213,10 +224,18 @@ class OcrFallbackReader(
                     service.mainExecutor,
                     object : AccessibilityService.TakeScreenshotCallback {
                         override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                            val hw = android.graphics.Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                            val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                            hw?.recycle()
-                            result.hardwareBuffer.close()
+                            var hw: Bitmap? = null
+                            var soft: Bitmap? = null
+                            try {
+                                hw = android.graphics.Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                                soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            } catch (_: Throwable) {
+                                soft?.recycle()
+                                soft = null
+                            } finally {
+                                runCatching { hw?.recycle() }
+                                runCatching { result.hardwareBuffer.close() }
+                            }
                             if (cont.isActive) cont.resume(soft) else soft?.recycle()
                         }
                         override fun onFailure(errorCode: Int) { if (cont.isActive) cont.resume(null) }

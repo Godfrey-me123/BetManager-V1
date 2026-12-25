@@ -12,6 +12,8 @@ import com.example.data.engine.AutomationEngine
 import com.example.data.local.BetManagerDatabase
 import com.example.data.local.BetManagerRepository
 import com.example.data.model.GameRecoveryState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -146,7 +148,10 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("BetManagerService", "Uncaught coroutine error in accessibility service", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main + serviceExceptionHandler)
     private var stateObserverJob: Job? = null
     private var trailingContentScanJob: Job? = null
     private var lastNotifiedRecoveryKey: String? = null
@@ -155,7 +160,18 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     private lateinit var engine: AutomationEngine
     private lateinit var driver: AutoTouchDriver
     private lateinit var scheduler: ScanScheduler
+    @Volatile
+    private var platform: AndroidAccessibilityPlatform? = null
     private var overlayManager: FloatingHandsOverlayManager? = null
+
+    private fun showToastSafely(message: String) {
+        if (exited || message.isBlank()) return
+        serviceScope.launch(Dispatchers.Main) {
+            runCatching {
+                Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -166,7 +182,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         engine = getOrCreateEngine(repository)
         engine.attachExitAlarmContext(applicationContext)
 
-        val platform = AndroidAccessibilityPlatform(
+        val currentPlatform = AndroidAccessibilityPlatform(
             service = this,
             onPassThroughRequested = { passThrough ->
                 val betActive = ::engine.isInitialized && engine.isBetActionActive()
@@ -181,14 +197,15 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 overlayManager?.isPointOverAnyOverlay(x, y) == true
             }
         )
-        driver = AutoTouchDriver(platform)
+        platform = currentPlatform
+        driver = AutoTouchDriver(currentPlatform)
         val ocrReader = com.example.service.ocr.OcrFallbackReader(
             service = this,
             excludedRegionsProvider = { overlayManager?.excludedBounds().orEmpty() }
         )
         val ocrEnricher = com.example.service.ocr.OcrMapEnricher()
         scheduler = ScanScheduler(
-            platform,
+            currentPlatform,
             ocrEnricher = { map ->
                 val excludedNow = overlayManager?.excludedBounds().orEmpty()
                 val mapWithOverlay = if (excludedNow.isNotEmpty()) {
@@ -254,6 +271,8 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             launched
         }
         engine.attachAccessibility(driver, scheduler)
+        exited = false
+        runCatching { engine.resumeAfterLaunch() }
         recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onServiceConnected", "exited=$exited")
 
         overlayManager = FloatingHandsOverlayManager(
@@ -261,39 +280,31 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             repository = repository,
             onBetHandTapped = {
                 engine.triggerManualHandBet { _, message ->
-                    serviceScope.launch(Dispatchers.Main) {
-                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
-                    }
+                    showToastSafely(message)
                 }
             },
             onBetHandDraggedTo = { handBounds ->
                 engine.onBetHandDraggedAndDropped(handBounds) { _, message ->
-                    serviceScope.launch(Dispatchers.Main) {
-                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
-                    }
+                    showToastSafely(message)
                 }
             },
             onToggleHandAutoBet = {
                 val next = !engine.state.value.handAutoBetEnabled
                 engine.setHandAutoBetEnabled(next)
-                serviceScope.launch(Dispatchers.Main) {
-                    Toast.makeText(
-                        this@ScreenEarnerAccessibilityService,
-                        if (next) "BET hand Auto Bet ON" else "BET hand Auto Bet OFF",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+                showToastSafely(if (next) "BET hand Auto Bet ON" else "BET hand Auto Bet OFF")
             },
             onToggleStartStop = {
                 if (engine.state.value.isRunning) engine.stop() else engine.start()
             },
             onStakeStep = { dir -> stepBaseStake(dir) },
             onOpenApp = {
-                startActivity(
-                    Intent(this, MainActivity::class.java)
-                        .putExtra(MainActivity.EXTRA_FULL_SCREEN, true)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                )
+                runCatching {
+                    startActivity(
+                        Intent(this, MainActivity::class.java)
+                            .putExtra(MainActivity.EXTRA_FULL_SCREEN, true)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    )
+                }
             },
             onExitApp = {
                 performFullExit(this)
@@ -301,19 +312,11 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             onToggleKeepScreenAwake = {
                 val next = !repository.isKeepScreenAwakeEnabled()
                 repository.setKeepScreenAwakeEnabled(next)
-                serviceScope.launch(Dispatchers.Main) {
-                    Toast.makeText(
-                        this@ScreenEarnerAccessibilityService,
-                        if (next) "Never Sleep ON" else "Never Sleep OFF",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+                showToastSafely(if (next) "Never Sleep ON" else "Never Sleep OFF")
             },
             onCancelAlarm = {
                 engine.cancelActiveAlarm()
-                serviceScope.launch(Dispatchers.Main) {
-                    Toast.makeText(this@ScreenEarnerAccessibilityService, "Alarm stopped", Toast.LENGTH_SHORT).show()
-                }
+                showToastSafely("Alarm stopped")
             },
             onSelectAfterLossMode = { mode ->
                 serviceScope.launch {
@@ -370,13 +373,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 val next = !repository.isGameExitAlarmEnabled()
                 repository.setGameExitAlarmEnabled(next)
                 engine.notifyGameExitAlarmToggled(next)
-                serviceScope.launch(Dispatchers.Main) {
-                    Toast.makeText(
-                        this@ScreenEarnerAccessibilityService,
-                        if (next) "Game Exit Alarm ON" else "Game Exit Alarm OFF",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+                showToastSafely(if (next) "Game Exit Alarm ON" else "Game Exit Alarm OFF")
             },
             onToggleContinuousRecovery = {
                 serviceScope.launch {
@@ -384,13 +381,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     val next = !c.continuousRecoveryPinkAbove10x
                     repository.saveConfig(c.copy(continuousRecoveryPinkAbove10x = next))
                     engine.syncStakeWithConfig(resetProgression = false)
-                    launch(Dispatchers.Main) {
-                        Toast.makeText(
-                            this@ScreenEarnerAccessibilityService,
-                            if (next) "Continuous Recovery (Pink/10x) ON" else "Continuous Recovery (Pink/10x) OFF",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                    showToastSafely(if (next) "Continuous Recovery (Pink/10x) ON" else "Continuous Recovery (Pink/10x) OFF")
                 }
             },
             onToggleGameAutoCashOut = {
@@ -399,13 +390,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                     val next = !c.gameAutoCashOutEnabled
                     val updated = c.copy(gameAutoCashOutEnabled = next)
                     repository.saveConfig(updated)
-                    launch(Dispatchers.Main) {
-                        Toast.makeText(
-                            this@ScreenEarnerAccessibilityService,
-                            if (next) "Game Auto Cash Out ON" else "Game Auto Cash Out OFF",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                    showToastSafely(if (next) "Game Auto Cash Out ON" else "Game Auto Cash Out OFF")
                     if (next) {
                         engine.verifyAndConfigureAutoCashOutNow(knownConfig = updated)
                     }
@@ -424,23 +409,17 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                         ready -> "Game Auto Cash Out verified"
                         else -> engine.state.value.gameAutoCashOutMessage ?: "Checking Game Auto Cash Out..."
                     }
-                    launch(Dispatchers.Main) {
-                        Toast.makeText(this@ScreenEarnerAccessibilityService, msg, Toast.LENGTH_SHORT).show()
-                    }
+                    showToastSafely(msg)
                 }
             },
             onCashOutHandTapped = {
                 engine.triggerManualHandCashOut { _, message ->
-                    serviceScope.launch(Dispatchers.Main) {
-                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
-                    }
+                    showToastSafely(message)
                 }
             },
             onCashOutHandDraggedTo = { handBounds ->
                 engine.onCashOutHandDraggedAndDropped(handBounds) { _, message ->
-                    serviceScope.launch(Dispatchers.Main) {
-                        Toast.makeText(this@ScreenEarnerAccessibilityService, message, Toast.LENGTH_SHORT).show()
-                    }
+                    showToastSafely(message)
                 }
             }
         )
@@ -604,9 +583,10 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || !::scheduler.isInitialized) return
-        val pkg = event.packageName?.toString()
-        val isWindowStateChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        val isWindowContentChanged = event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        val pkg = runCatching { event.packageName?.toString() }.getOrNull()
+        val eventType = runCatching { event.eventType }.getOrDefault(-1)
+        val isWindowStateChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isWindowContentChanged = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         if (!isWindowStateChanged && !isWindowContentChanged) return
 
         val launcherExitMonitor = isWindowStateChanged &&
@@ -622,21 +602,27 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
 
         if (isWindowStateChanged) {
             serviceScope.launch {
-                val imeVisible = AndroidAccessibilityPlatform(this@ScreenEarnerAccessibilityService).hasImeWindow()
-                val betPending = ::engine.isInitialized && engine.isBetActionActive()
-                val allowSamePkg = ::engine.isInitialized && !betPending && engine.state.value.isRunning
-                val scan = scheduler.onWindowEvent(
-                    packageName = pkg,
-                    isWindowStateChanged = true,
-                    isImeVisible = imeVisible,
-                    preferredBetPanelBounds = targetBounds,
-                    allowSamePackageWindowTransition = allowSamePkg,
-                    preferredCashOutPanelBounds = cashOutBounds,
-                    minSamePackageIntervalMs = 250L,
-                    allowLauncherExitCheck = launcherExitMonitor
-                )
-                if (scan != null) {
-                    engine.handleScreenEvent(scan)
+                try {
+                    val imeVisible = platform?.hasImeWindow() == true
+                    val betPending = ::engine.isInitialized && engine.isBetActionActive()
+                    val allowSamePkg = ::engine.isInitialized && !betPending && engine.state.value.isRunning
+                    val scan = scheduler.onWindowEvent(
+                        packageName = pkg,
+                        isWindowStateChanged = true,
+                        isImeVisible = imeVisible,
+                        preferredBetPanelBounds = targetBounds,
+                        allowSamePackageWindowTransition = allowSamePkg,
+                        preferredCashOutPanelBounds = cashOutBounds,
+                        minSamePackageIntervalMs = 250L,
+                        allowLauncherExitCheck = launcherExitMonitor
+                    )
+                    if (scan != null) {
+                        engine.handleScreenEvent(scan)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.e("BetManagerService", "Window event scan error", e)
                 }
             }
             return
@@ -656,30 +642,42 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         if (!shouldScanContent) return
 
         serviceScope.launch {
-            val scan = scheduler.onContentChangedThrottled(
-                packageName = pkg,
-                preferredBetPanelBounds = targetBounds,
-                minIntervalMs = 350L,
-                preferredCashOutPanelBounds = cashOutBounds
-            )
-            if (scan != null) {
-                trailingContentScanJob?.cancel()
-                engine.handleScreenEvent(scan)
-            } else if (trailingContentScanJob?.isActive != true) {
-                trailingContentScanJob = serviceScope.launch {
-                    delay(240L)
-                    val trailingTarget = if (::engine.isInitialized) engine.activeTargetBounds() else targetBounds
-                    val trailingCashOut = if (::engine.isInitialized) engine.activeCashOutScanBounds() else cashOutBounds
-                    val followUp = scheduler.onContentChangedThrottled(
-                        packageName = pkg,
-                        preferredBetPanelBounds = trailingTarget,
-                        minIntervalMs = 220L,
-                        preferredCashOutPanelBounds = trailingCashOut
-                    )
-                    if (followUp != null) {
-                        engine.handleScreenEvent(followUp)
+            try {
+                val scan = scheduler.onContentChangedThrottled(
+                    packageName = pkg,
+                    preferredBetPanelBounds = targetBounds,
+                    minIntervalMs = 350L,
+                    preferredCashOutPanelBounds = cashOutBounds
+                )
+                if (scan != null) {
+                    trailingContentScanJob?.cancel()
+                    engine.handleScreenEvent(scan)
+                } else if (trailingContentScanJob?.isActive != true) {
+                    trailingContentScanJob = serviceScope.launch {
+                        try {
+                            delay(240L)
+                            val trailingTarget = if (::engine.isInitialized) engine.activeTargetBounds() else targetBounds
+                            val trailingCashOut = if (::engine.isInitialized) engine.activeCashOutScanBounds() else cashOutBounds
+                            val followUp = scheduler.onContentChangedThrottled(
+                                packageName = pkg,
+                                preferredBetPanelBounds = trailingTarget,
+                                minIntervalMs = 220L,
+                                preferredCashOutPanelBounds = trailingCashOut
+                            )
+                            if (followUp != null) {
+                                engine.handleScreenEvent(followUp)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            android.util.Log.e("BetManagerService", "Trailing content scan error", e)
+                        }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("BetManagerService", "Content event scan error", e)
             }
         }
     }
@@ -693,8 +691,14 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         )
         if (!::scheduler.isInitialized) return
         serviceScope.launch {
-            val scan = scheduler.onOrientationChanged()
-            engine.handleScreenEvent(scan)
+            try {
+                val scan = scheduler.onOrientationChanged()
+                engine.handleScreenEvent(scan)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.e("BetManagerService", "Orientation scan error", e)
+            }
         }
     }
 
