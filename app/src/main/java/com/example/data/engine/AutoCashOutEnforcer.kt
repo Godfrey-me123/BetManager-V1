@@ -21,6 +21,15 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 
+enum class AutoCashOutLifecycleState {
+    UNAVAILABLE,
+    NEEDS_VERIFICATION,
+    CONFIGURING,
+    VERIFYING,
+    READY,
+    FAILED_RETRYABLE
+}
+
 enum class AutoCashOutConfigStatus(val displayLabel: String) {
     NOT_DETECTED("Not Detected"),
     TREE_EMPTY("Tree Empty"),
@@ -32,10 +41,27 @@ enum class AutoCashOutConfigStatus(val displayLabel: String) {
     CONFIGURING("Configuring"),
     SWITCH_ENABLED("Switch Enabled"),
     ENABLED("Enabled"),
+    VERIFYING("Verifying"),
     TARGET_VERIFIED("Target Verified"),
     READY("Ready"),
     VERIFY_MISMATCH("Verify Mismatch"),
-    VERIFICATION_FAILED("Verification Failed")
+    VERIFICATION_FAILED("Verification Failed");
+
+    val lifecycleState: AutoCashOutLifecycleState
+        get() = when (this) {
+            NOT_DETECTED, TREE_EMPTY, NEEDS_CALIBRATION, OVERLAY_OCCLUDED ->
+                AutoCashOutLifecycleState.UNAVAILABLE
+            SCAN_REQUIRED, TAB_NOT_ACTIVE, SCAN_LOW_CONFIDENCE, SWITCH_ENABLED, ENABLED ->
+                AutoCashOutLifecycleState.NEEDS_VERIFICATION
+            CONFIGURING ->
+                AutoCashOutLifecycleState.CONFIGURING
+            VERIFYING, TARGET_VERIFIED ->
+                AutoCashOutLifecycleState.VERIFYING
+            READY ->
+                AutoCashOutLifecycleState.READY
+            VERIFY_MISMATCH, VERIFICATION_FAILED ->
+                AutoCashOutLifecycleState.FAILED_RETRYABLE
+        }
 }
 
 enum class AutoCashOutNoticeKind {
@@ -85,8 +111,12 @@ data class AutoCashOutVerificationSnapshot(
     val occludedControls: Set<ControlId> = emptySet(),
     val confidence: Float = 0f,
     val orientation: Int = 0,
-    val diagnosticCode: String? = null
-)
+    val diagnosticCode: String? = null,
+    val sessionGeneration: Long = 0L
+) {
+    val lifecycleState: AutoCashOutLifecycleState
+        get() = status.lifecycleState
+}
 
 data class AutoCashOutCheckOutcome(
     val snapshot: AutoCashOutVerificationSnapshot,
@@ -116,11 +146,13 @@ class AutoCashOutVerificationManager {
     fun hasMatchingSessionVerifiedTarget(
         config: StrategyConfig,
         gameId: String,
-        packageName: String
+        packageName: String,
+        sessionGeneration: Long = 0L
     ): Boolean {
         if (!config.gameAutoCashOutEnabled) return false
         val saved = lastSessionVerifiedAco ?: return false
         if (saved.detectedState != SwitchState.ON) return false
+        if (sessionGeneration > 0L && saved.sessionGeneration != sessionGeneration) return false
         if (!AutoCashOutEnforcer.targetsMatch(saved.verifiedTarget, config.gameAutoCashOutTarget)) return false
         if (gameId.isNotBlank() && saved.gameId.isNotBlank() &&
             !gameId.equals("unknown", ignoreCase = true) &&
@@ -193,7 +225,8 @@ class AutoCashOutVerificationManager {
         calibratedRois: Map<ControlId, NormalizedRoi> = emptyMap(),
         overlayBounds: List<RectBounds> = emptyList(),
         autoTabSwitchEnabled: Boolean = true,
-        currentOrientation: Int = 0
+        currentOrientation: Int = 0,
+        sessionGeneration: Long = 0L
     ): AutoCashOutCheckOutcome {
         val requestedEnabled = config.gameAutoCashOutEnabled
         val requestedTarget = config.gameAutoCashOutTarget.takeIf { requestedEnabled }
@@ -218,7 +251,8 @@ class AutoCashOutVerificationManager {
                 panelBounds = preferredBounds,
                 viewportBounds = scan.viewportBounds,
                 requestedTarget = requestedTarget,
-                currentOrientation = currentOrientation
+                currentOrientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
         }
         if (contextChangeReason != null) {
@@ -281,7 +315,8 @@ class AutoCashOutVerificationManager {
                 activeTab = bundle.activeTab,
                 occludedControls = bundle.occludedControls,
                 confidence = switchResolved.confidence,
-                orientation = currentOrientation
+                orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
             lastSnapshot = snap
             val notice = when {
@@ -335,7 +370,8 @@ class AutoCashOutVerificationManager {
                 activeTab = bundle.activeTab,
                 occludedControls = bundle.occludedControls,
                 confidence = 0f,
-                orientation = currentOrientation
+                orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
             lastSnapshot = snap
             return AutoCashOutCheckOutcome(snap, notice = null, isReadyToBet = false)
@@ -348,7 +384,8 @@ class AutoCashOutVerificationManager {
                 gameId, gameName, scan, preferredBounds, reqTarget = requestedTarget,
                 status = AutoCashOutConfigStatus.VERIFY_MISMATCH, msg = warn, warn = warn,
                 source = source, nowMs = nowMs, needsCalibration = false,
-                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation
+                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
             verifiedSessionSnapshot = null
             lastSnapshot = snap
@@ -370,7 +407,8 @@ class AutoCashOutVerificationManager {
                 gameId, gameName, scan, preferredBounds, reqTarget = requestedTarget,
                 status = AutoCashOutConfigStatus.VERIFY_MISMATCH, msg = warn, warn = warn,
                 source = source, nowMs = nowMs, needsCalibration = false,
-                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation
+                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
             verifiedSessionSnapshot = null
             lastSnapshot = snap
@@ -393,7 +431,8 @@ class AutoCashOutVerificationManager {
                 gameId, gameName, scan, preferredBounds, reqTarget = requestedTarget,
                 status = AutoCashOutConfigStatus.OVERLAY_OCCLUDED, msg = warn, warn = warn,
                 source = source, nowMs = nowMs, needsCalibration = false,
-                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation
+                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
             lastSnapshot = snap
             val notice = buildNoticeOnce(
@@ -417,7 +456,8 @@ class AutoCashOutVerificationManager {
                 gameId, gameName, scan, preferredBounds, reqTarget = requestedTarget,
                 status = AutoCashOutConfigStatus.SCAN_LOW_CONFIDENCE, msg = warn, warn = warn,
                 source = source, nowMs = nowMs, needsCalibration = false,
-                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation
+                bundle = bundle, switchResolved = switchResolved, orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
             lastSnapshot = snap
             val notice = buildNoticeOnce(
@@ -435,9 +475,21 @@ class AutoCashOutVerificationManager {
         val reqLabel = "${AutoCashOutEnforcer.formatTarget(config.gameAutoCashOutTarget)}x"
 
         // All checks pass in the live scan -> READY!
-        if (detectedState == SwitchState.ON && targetMatches && bundle.activeTab != ActiveTabState.BET) {
-            val verifiedVal = detectedTarget ?: config.gameAutoCashOutTarget
-            val msg = "Game Auto Cash Out enabled. Target verified: ${AutoCashOutEnforcer.formatTarget(verifiedVal)}x."
+        val hasVerifiedAcoSwitch = switchResolved.isResolved
+        val hasVerifiedAcoInput = inputResolved.isResolved &&
+            (scan.autoCashOutTargetField != null || inputResolved.source == ResolutionLevel.CALIBRATED_ROI)
+
+        // Never report READY from stale session fallback if the live scan does not verify BOTH
+        // switch ON and a matching target multiplier on an identified ACO input control.
+        if (detectedState == SwitchState.ON &&
+            hasVerifiedAcoSwitch &&
+            hasVerifiedAcoInput &&
+            detectedTarget != null &&
+            targetMatches &&
+            bundle.activeTab != ActiveTabState.BET
+        ) {
+            val verifiedVal = detectedTarget
+            val msg = "ACO fully verified ON (${AutoCashOutEnforcer.formatTarget(verifiedVal)}x)."
             val snap = AutoCashOutVerificationSnapshot(
                 gameId = gameId,
                 gameName = gameName,
@@ -459,7 +511,8 @@ class AutoCashOutVerificationManager {
                 activeTab = ActiveTabState.AUTO,
                 occludedControls = emptySet(),
                 confidence = maxOf(switchResolved.confidence, inputResolved.confidence),
-                orientation = currentOrientation
+                orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
             val wasNotReady = prevVerified == null || prevVerified.status != AutoCashOutConfigStatus.READY || contextChangeReason != null
             verifiedSessionSnapshot = snap
@@ -489,6 +542,9 @@ class AutoCashOutVerificationManager {
             (detectedState == SwitchState.UNREADABLE && autoTabResolved.isResolved && !switchResolved.isResolved)
         val isTreeEmpty = scan.treeEmpty && !switchResolved.isResolved && !autoTabResolved.isResolved
         val isOrientationMismatch = bundle.orientationMismatchRois.isNotEmpty() && !switchResolved.isResolved
+        val isLayoutOrOrientationContextChange = contextChangeReason?.let {
+            it.contains("orientation", ignoreCase = true) || it.contains("layout", ignoreCase = true)
+        } == true
         val isNeedsCalib = isOrientationMismatch ||
             (detectedState == SwitchState.UNREADABLE && switchResolved.isResolved) ||
             (scan.gameWindowFound && !switchResolved.isResolved && !autoTabResolved.isResolved && !isTreeEmpty && scan.ocrEvidence != null)
@@ -499,31 +555,32 @@ class AutoCashOutVerificationManager {
             isSwitchOff -> AutoCashOutConfigStatus.VERIFY_MISMATCH
             isTabNotActive -> AutoCashOutConfigStatus.TAB_NOT_ACTIVE
             isTreeEmpty -> AutoCashOutConfigStatus.TREE_EMPTY
+            isLayoutOrOrientationContextChange -> AutoCashOutConfigStatus.SCAN_REQUIRED
             isNeedsCalib -> AutoCashOutConfigStatus.NEEDS_CALIBRATION
             else -> AutoCashOutConfigStatus.NOT_DETECTED
         }
 
         val detLabel = detectedTarget?.let { "${AutoCashOutEnforcer.formatTarget(it)}x" } ?: "unreadable"
         val warning = when {
-            driftedFromReady && isSwitchOff -> "Game Auto Cash Out was turned OFF externally in $gameName."
+            driftedFromReady && isSwitchOff -> "ACO switch found but OFF (turned OFF externally in $gameName) — retry scheduled."
             driftedFromReady && isSwitchOnWrongTarget ->
-                "Game Auto Cash Out target changed externally. Requested: $reqLabel. Detected: $detLabel."
-            contextChangeReason != null -> "$contextChangeReason — re-verifying Auto Cash Out."
-            isSwitchOff -> "Game Auto Cash Out switch is OFF in $gameName."
+                "Target field found but value incorrect (changed externally). Requested: $reqLabel. Detected: $detLabel. Retry scheduled."
+            contextChangeReason != null -> "$contextChangeReason — refreshing and re-verifying Auto Cash Out."
+            isSwitchOff -> "ACO switch found but OFF in $gameName — retry scheduled."
             isSwitchOnWrongTarget && detectedTarget != null ->
-                "Requested: $reqLabel. Detected: $detLabel."
-            isSwitchOnWrongTarget -> "Game Auto Cash Out is ON, but target multiplier is unreadable."
+                "Target field found but value incorrect. Requested: $reqLabel. Detected: $detLabel. Retry scheduled."
+            isSwitchOnWrongTarget -> "ACO switch is ON, but target field not found / unreadable — refreshing and retrying."
             isTabNotActive && !autoTabSwitchEnabled ->
                 "Auto Cash Out controls are in the Auto tab. Select the Auto tab or enable automatic tab selection."
             isTabNotActive ->
-                "Auto Cash Out controls are in the Auto tab. Switching to Auto tab to configure."
+                "Auto Cash Out controls are in the Auto tab. Switching to Auto tab — retry scheduled."
             isTreeEmpty ->
-                "Accessibility cannot read the game's internal controls. Switching to visual detection."
+                "ACO switch not found (incomplete accessibility tree). Switching to visual OCR — retry scheduled."
             isOrientationMismatch ->
-                "Screen orientation or aspect ratio changed. Re-calibration required for Auto Cash Out controls."
+                "Screen orientation or layout changed. Recalculating Auto Cash Out bounds — retry scheduled."
             isNeedsCalib ->
-                "Auto Cash Out controls could not be matched automatically. Calibration is recommended for $gameName."
-            else -> "Game Auto Cash Out controls not detected on screen in $gameName."
+                "ACO switch not found or unreadable in $gameName — refreshing detection and retrying."
+            else -> "ACO switch not found on screen in $gameName — retry scheduled."
         }
 
         verifiedSessionSnapshot = null
@@ -531,7 +588,8 @@ class AutoCashOutVerificationManager {
             gameId, gameName, scan, preferredBounds, reqTarget = config.gameAutoCashOutTarget,
             status = status, msg = warning, warn = warning, source = source, nowMs = nowMs,
             needsCalibration = isNeedsCalib, bundle = bundle, switchResolved = switchResolved,
-            orientation = currentOrientation
+            orientation = currentOrientation,
+            sessionGeneration = sessionGeneration
         )
         lastSnapshot = snap
 
@@ -616,6 +674,8 @@ class AutoCashOutVerificationManager {
         autoTabSwitchEnabled: Boolean = true,
         currentOrientation: Int = 0,
         overlayController: OverlayInteractionController? = null,
+        sessionGeneration: Long = 0L,
+        isSessionCurrent: () -> Boolean = { true },
         onLog: suspend (LogCategory, String, String) -> Unit = { _, _, _ -> }
     ): AutoCashOutCheckOutcome {
         if (!config.gameAutoCashOutEnabled) {
@@ -627,8 +687,30 @@ class AutoCashOutVerificationManager {
                 calibratedRois = calibratedRois,
                 overlayBounds = overlayBounds,
                 autoTabSwitchEnabled = autoTabSwitchEnabled,
-                currentOrientation = currentOrientation
+                currentOrientation = currentOrientation,
+                sessionGeneration = sessionGeneration
             )
+        }
+        if (!isSessionCurrent()) {
+            val staleBundle = TargetSpecResolver.resolve(scan, calibratedRois, overlayBounds, currentOrientation)
+            val staleSnap = makeSnap(
+                gameId = resolveGameId(scan),
+                gameName = scan.gameName.ifBlank { "Unknown game" },
+                scan = scan,
+                preferredBounds = preferredBounds,
+                reqTarget = config.gameAutoCashOutTarget,
+                status = AutoCashOutConfigStatus.SCAN_REQUIRED,
+                msg = "Session changed — aborting stale Auto Cash Out setup",
+                warn = "Session changed before Auto Cash Out configuration started",
+                source = "STALE_SESSION",
+                nowMs = nowMs,
+                needsCalibration = false,
+                bundle = staleBundle,
+                switchResolved = staleBundle[ControlId.TOGGLE_AUTO_CASH_OUT],
+                orientation = currentOrientation,
+                sessionGeneration = sessionGeneration
+            )
+            return AutoCashOutCheckOutcome(staleSnap, notice = null, isReadyToBet = false)
         }
 
         val gameId = resolveGameId(scan)
@@ -682,7 +764,8 @@ class AutoCashOutVerificationManager {
                 message = msg,
                 occurrenceKey = "aco_occluded_${gameId}_${workingScan.usingHandIndex}_${blockCode.name}",
                 nowMs = nowMs, needsCalibration = false, bundle = curBundle, orientation = currentOrientation,
-                diagnosticCode = blockCode.name
+                diagnosticCode = blockCode.name,
+                sessionGeneration = sessionGeneration
             )
         }
 
@@ -698,7 +781,8 @@ class AutoCashOutVerificationManager {
                     title = "Wrong or Inactive Game Panel",
                     message = "Active game panel not detected. Auto Cash Out cannot be configured safely.",
                     occurrenceKey = "aco_wrong_panel_${gameId}_${workingScan.usingHandIndex}",
-                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation
+                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
                 )
             }
             if (!AutoCashOutEnforcer.isValidTarget(reqTarget)) {
@@ -709,7 +793,8 @@ class AutoCashOutVerificationManager {
                     title = "Invalid Auto Cash Out Target",
                     message = "Invalid target multiplier ($reqTarget). Must be finite and >= 1.01x.",
                     occurrenceKey = "aco_invalid_target_${gameId}_$reqTarget",
-                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation
+                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
                 )
             }
 
@@ -722,7 +807,8 @@ class AutoCashOutVerificationManager {
                     title = "Auto Cash Out Conflict",
                     message = "Conflicting Auto Cash Out evidence ($conflict). Blocking bet safely.",
                     occurrenceKey = "aco_conflict_${gameId}_${workingScan.usingHandIndex}_$conflict",
-                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation
+                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
                 )
             }
 
@@ -754,7 +840,8 @@ class AutoCashOutVerificationManager {
                     message = msg,
                     occurrenceKey = "aco_low_conf_${gameId}_${workingScan.usingHandIndex}",
                     nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
-                    diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_STATE_UNKNOWN.name
+                    diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_STATE_UNKNOWN.name,
+                    sessionGeneration = sessionGeneration
                 )
             }
 
@@ -770,7 +857,8 @@ class AutoCashOutVerificationManager {
                     panelBounds = preferredBounds,
                     viewportBounds = workingScan.viewportBounds,
                     requestedTarget = reqTarget,
-                    currentOrientation = currentOrientation
+                    currentOrientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
                 )
             }
             if (cached != null && cached.status == AutoCashOutConfigStatus.READY &&
@@ -779,7 +867,7 @@ class AutoCashOutVerificationManager {
                 workingScan.autoCashOutState == SwitchState.ON &&
                 AutoCashOutEnforcer.targetsMatch(liveTarget, reqTarget)
             ) {
-                lastSnapshot = cached.copy(verifiedAtMs = nowMs)
+                lastSnapshot = cached.copy(verifiedAtMs = nowMs, sessionGeneration = sessionGeneration)
                 return AutoCashOutCheckOutcome(lastSnapshot!!, notice = null, isReadyToBet = true)
             }
             if (contextChanged != null) {
@@ -804,7 +892,8 @@ class AutoCashOutVerificationManager {
                         title = "Auto Tab Not Active",
                         message = msg,
                         occurrenceKey = "aco_tab_inactive_${gameId}_${workingScan.usingHandIndex}_false",
-                        nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation
+                        nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
+                        sessionGeneration = sessionGeneration
                     )
                 }
                 ensureOverlayClearFor(autoTabTarget.bounds, AutoCashOutDiagnosticCode.OVERLAY_BLOCKING_ACO_SWITCH)?.let { return it }
@@ -814,7 +903,8 @@ class AutoCashOutVerificationManager {
                     msg = "Opening Auto tab in $gameName...", warn = null,
                     source = resolveEvidenceSource(workingScan, bundle), nowMs = nowMs,
                     needsCalibration = false, bundle = bundle,
-                    switchResolved = bundle[ControlId.TOGGLE_AUTO_CASH_OUT], orientation = currentOrientation
+                    switchResolved = bundle[ControlId.TOGGLE_AUTO_CASH_OUT], orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
                 )
                 onLog(LogCategory.STAKE, "Opening Auto tab to access Game Auto Cash Out controls", "game=$gameName source=${bundle[ControlId.TAB_AUTO].source}")
                 val tabScan = driver.selectAutoTab(
@@ -846,7 +936,8 @@ class AutoCashOutVerificationManager {
                             message = "Visual scan confidence is too low after switching to the Auto tab.",
                             occurrenceKey = "aco_low_conf_${gameId}_${workingScan.usingHandIndex}",
                             nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
-                            diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_STATE_UNKNOWN.name
+                            diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_STATE_UNKNOWN.name,
+                            sessionGeneration = sessionGeneration
                         )
                     }
                 } else {
@@ -858,7 +949,8 @@ class AutoCashOutVerificationManager {
                         message = "Could not open Auto tab or locate Auto Cash Out controls in $gameName.",
                         occurrenceKey = "aco_autotab_fail_${gameId}_${workingScan.usingHandIndex}",
                         nowMs = nowMs, needsCalibration = true, bundle = bundle, orientation = currentOrientation,
-                        diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name
+                        diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name,
+                        sessionGeneration = sessionGeneration
                     )
                 }
             }
@@ -904,13 +996,13 @@ class AutoCashOutVerificationManager {
                     else -> "Auto Cash Out Not Detected"
                 }
                 val message = when {
-                    isTreeEmpty -> "Accessibility cannot read the game's internal controls. Switching to visual detection. ($diagCode)"
+                    isTreeEmpty -> "ACO switch not found (incomplete accessibility tree). Trying OCR/visual detection — retry scheduled. ($diagCode)"
                     bundle.orientationMismatchRois.isNotEmpty() ->
-                        "Screen orientation or aspect ratio changed. Re-calibration required for Auto Cash Out controls. ($diagCode)"
+                        "Screen orientation or layout changed. Recalculating Auto Cash Out regions — retry scheduled. ($diagCode)"
                     resolvedSwitch.isResolved ->
-                        "Auto Cash Out switch state is unreadable in $gameName — manual calibration required. ($diagCode)"
+                        "ACO switch found but state unreadable in $gameName — refreshing evidence and retrying. ($diagCode)"
                     else ->
-                        "Game Auto Cash Out switch not detected in $gameName — blocking bet. ($diagCode)"
+                        "ACO switch not found in $gameName — retry scheduled. ($diagCode)"
                 }
                 return failOutcome(
                     gameId = gameId, gameName = gameName, scan = workingScan, preferredBounds = preferredBounds,
@@ -918,7 +1010,8 @@ class AutoCashOutVerificationManager {
                     title = title, message = message,
                     occurrenceKey = "aco_switch_missing_${gameId}_${workingScan.usingHandIndex}_${status.name}",
                     nowMs = nowMs, needsCalibration = calibNeeded, bundle = bundle, orientation = currentOrientation,
-                    diagnosticCode = diagCode
+                    diagnosticCode = diagCode,
+                    sessionGeneration = sessionGeneration
                 )
             }
 
@@ -935,7 +1028,8 @@ class AutoCashOutVerificationManager {
                         message = "Auto Cash Out switch bounds could not be resolved (${AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name}).",
                         occurrenceKey = "aco_switch_not_found_${gameId}_${workingScan.usingHandIndex}",
                         nowMs = nowMs, needsCalibration = true, bundle = bundle, orientation = currentOrientation,
-                        diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name
+                        diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_NOT_FOUND.name,
+                        sessionGeneration = sessionGeneration
                     )
                 }
                 // Confirm switch bounds are completely unobstructed before tapping!
@@ -952,7 +1046,8 @@ class AutoCashOutVerificationManager {
                     msg = "Enabling Game Auto Cash Out...", warn = null,
                     source = resolveEvidenceSource(workingScan, bundle), nowMs = nowMs,
                     needsCalibration = false, bundle = bundle,
-                    switchResolved = resolvedSwitch, orientation = currentOrientation
+                    switchResolved = resolvedSwitch, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
                 )
                 val toggleRes = driver.setVerifiedAutoCashOutStateDetailed(
                     switchTarget = switchTarget,
@@ -979,15 +1074,24 @@ class AutoCashOutVerificationManager {
                         message = "Unable to activate the Auto Cash Out switch in the game. ($reason) [$diagCode]",
                         occurrenceKey = "aco_toggle_fail_${gameId}_${workingScan.usingHandIndex}_${toggleRes.verifiedState.name}_$diagCode",
                         nowMs = nowMs, needsCalibration = toggleRes.uncertain, bundle = bundle, orientation = currentOrientation,
-                        diagnosticCode = diagCode
+                        diagnosticCode = diagCode,
+                        sessionGeneration = sessionGeneration
                     )
                 }
                 currentState = SwitchState.ON
-                onLog(LogCategory.STAKE, "Game Auto Cash Out switch verified ON", "taps=${toggleRes.tappedCount}")
+                lastSnapshot = makeSnap(
+                    gameId, gameName, workingScan, preferredBounds, reqTarget = reqTarget,
+                    status = AutoCashOutConfigStatus.VERIFYING,
+                    msg = "Configuration succeeded — verification pending (switch ON)", warn = null,
+                    source = resolveEvidenceSource(workingScan, bundle), nowMs = nowMs,
+                    needsCalibration = false, bundle = bundle,
+                    switchResolved = resolvedSwitch, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
+                )
+                onLog(LogCategory.STAKE, "ACO_VERIFY_RESULT", "switch=ON verified after taps=${toggleRes.tappedCount}; scanning target")
                 // Re-scan after enabling the switch so a newly revealed target field & updated target value are discovered.
-                // Wait past OcrFallbackReader's 200ms capture throttle when OCR was used so the scan is genuinely fresh.
                 if (workingScan.ocrEvidence != null || resolvedSwitch.source == ResolutionLevel.VISUAL_OCR) {
-                    kotlinx.coroutines.delay(120L)
+                    kotlinx.coroutines.delay(50L)
                 }
                 workingScan = (scanWithPanel?.invoke(preferredBounds) ?: driver.scanPanel(preferredBounds)).let {
                     if (didTempHideOverlay) it.copy(excludedOverlayBounds = emptyList(), occludedControls = emptySet()) else it
@@ -996,7 +1100,7 @@ class AutoCashOutVerificationManager {
                 val needsFollowupTargetScan = (bundle[ControlId.INPUT_ACO_VALUE].target == null && workingScan.autoCashOutTargetField == null) ||
                     (workingScan.autoCashOutTarget == null && (bundle[ControlId.INPUT_ACO_VALUE].target != null || workingScan.autoCashOutTargetField != null))
                 if (needsFollowupTargetScan) {
-                    kotlinx.coroutines.delay(120L)
+                    kotlinx.coroutines.delay(50L)
                     workingScan = (scanWithPanel?.invoke(preferredBounds) ?: driver.scanPanel(preferredBounds)).let {
                         if (didTempHideOverlay) it.copy(excludedOverlayBounds = emptyList(), occludedControls = emptySet()) else it
                     }
@@ -1013,13 +1117,16 @@ class AutoCashOutVerificationManager {
                     message = "Unable to activate the Auto Cash Out switch in the game. (state=$currentState) [${AutoCashOutDiagnosticCode.ACO_SWITCH_VERIFY_FAILED.name}].",
                     occurrenceKey = "aco_not_on_${gameId}_${workingScan.usingHandIndex}_${currentState.name}",
                     nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
-                    diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_VERIFY_FAILED.name
+                    diagnosticCode = AutoCashOutDiagnosticCode.ACO_SWITCH_VERIFY_FAILED.name,
+                    sessionGeneration = sessionGeneration
                 )
             }
 
             // Step 7: ONLY AFTER switch ON is verified, ensure target input is unobstructed, edit & verify numerically.
             var verifiedTarget = resolveDetectedTarget(workingScan)
-            if (!AutoCashOutEnforcer.targetsMatch(verifiedTarget, reqTarget)) {
+            val hasIdentifiedTargetInput = bundle[ControlId.INPUT_ACO_VALUE].isResolved &&
+                (workingScan.autoCashOutTargetField != null || bundle[ControlId.INPUT_ACO_VALUE].source == ResolutionLevel.CALIBRATED_ROI)
+            if (!hasIdentifiedTargetInput || !AutoCashOutEnforcer.targetsMatch(verifiedTarget, reqTarget)) {
                 val fieldTarget = bundle[ControlId.INPUT_ACO_VALUE].target ?: workingScan.autoCashOutTargetField
                 if (fieldTarget == null) {
                     return failOutcome(
@@ -1027,9 +1134,10 @@ class AutoCashOutVerificationManager {
                         reqTarget = reqTarget, status = AutoCashOutConfigStatus.NEEDS_CALIBRATION,
                         noticeKind = AutoCashOutNoticeKind.TARGET_EDITING_FAILED,
                         title = "Auto Cash Out Target Field Missing",
-                        message = "Switch is ON, but Auto Cash Out target field is not detected in $gameName.",
+                        message = "Switch is ON, but target field not found in $gameName — refreshing detection and retrying.",
                         occurrenceKey = "aco_field_missing_${gameId}_${workingScan.usingHandIndex}",
-                        nowMs = nowMs, needsCalibration = true, bundle = bundle, orientation = currentOrientation
+                        nowMs = nowMs, needsCalibration = true, bundle = bundle, orientation = currentOrientation,
+                        sessionGeneration = sessionGeneration
                     )
                 }
                 if (!fieldTarget.isEnabled || (!fieldTarget.isEditable && !fieldTarget.isClickable && !fieldTarget.nodeId.startsWith("ocr_"))) {
@@ -1040,7 +1148,8 @@ class AutoCashOutVerificationManager {
                         title = "Auto Cash Out Target Disabled",
                         message = "Auto Cash Out switch is ON, but target input is still disabled/not editable.",
                         occurrenceKey = "aco_field_disabled_${gameId}_${workingScan.usingHandIndex}",
-                        nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation
+                        nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
+                        sessionGeneration = sessionGeneration
                     )
                 }
                 onLog(
@@ -1071,9 +1180,14 @@ class AutoCashOutVerificationManager {
                     val isMismatch = readVal != null
                     val detLabel = readVal?.let { "${AutoCashOutEnforcer.formatTarget(it)}x" } ?: "unreadable"
                     val message = if (isMismatch) {
+                        "Target field found but value incorrect. Requested: $reqLabel. Detected: $detLabel. Retry scheduled."
+                    } else {
+                        "Configuration action failed: ${entryRes.errorReason ?: "Target editing failed in $gameName."} Retry scheduled."
+                    }
+                    val noticeMessage = if (isMismatch) {
                         "Requested: $reqLabel. Detected: $detLabel."
                     } else {
-                        entryRes.errorReason ?: "Target editing failed in $gameName."
+                        message
                     }
                     onLog(LogCategory.ERROR, "Auto Cash Out target verification failed", message)
                     return failOutcome(
@@ -1084,11 +1198,22 @@ class AutoCashOutVerificationManager {
                         noticeKind = if (isMismatch) AutoCashOutNoticeKind.VERIFY_MISMATCH else AutoCashOutNoticeKind.TARGET_EDITING_FAILED,
                         title = if (isMismatch) "Auto Cash Out Target Mismatch" else "Auto Cash Out Target Edit Failed",
                         message = message,
+                        noticeMessage = noticeMessage,
                         occurrenceKey = "aco_target_fail_${gameId}_${workingScan.usingHandIndex}_${reqLabel}_$detLabel",
-                        nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation
+                        nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
+                        sessionGeneration = sessionGeneration
                     )
                 }
                 verifiedTarget = entryRes.readBackValue ?: reqTarget
+                lastSnapshot = makeSnap(
+                    gameId, gameName, workingScan, preferredBounds, reqTarget = reqTarget,
+                    status = AutoCashOutConfigStatus.VERIFYING,
+                    msg = "Configuration succeeded — verification pending (${AutoCashOutEnforcer.formatTarget(verifiedTarget)}x)", warn = null,
+                    source = resolveEvidenceSource(workingScan, bundle), nowMs = nowMs,
+                    needsCalibration = false, bundle = bundle,
+                    switchResolved = resolvedSwitch, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
+                )
                 onLog(
                     LogCategory.STAKE,
                     "ACO_TARGET_EDIT_VERIFIED",
@@ -1107,10 +1232,24 @@ class AutoCashOutVerificationManager {
                     title = "Auto Cash Out Target Mismatch",
                     message = "Requested: $reqLabel. Detected: $detLabel.",
                     occurrenceKey = "aco_final_mismatch_${gameId}_${workingScan.usingHandIndex}_${reqLabel}_$detLabel",
-                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation
+                    nowMs = nowMs, needsCalibration = false, bundle = bundle, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
                 )
             }
 
+            // Abort without publishing READY if a newer session generation started during setup.
+            if (!isSessionCurrent()) {
+                val staleSnap = makeSnap(
+                    gameId = gameId, gameName = gameName, scan = workingScan, preferredBounds = preferredBounds,
+                    reqTarget = reqTarget, status = AutoCashOutConfigStatus.SCAN_REQUIRED,
+                    msg = "Session changed — discarding stale Auto Cash Out verification",
+                    warn = "Session changed during Auto Cash Out verification",
+                    source = "STALE_SESSION", nowMs = nowMs, needsCalibration = false,
+                    bundle = bundle, switchResolved = resolvedSwitch, orientation = currentOrientation,
+                    sessionGeneration = sessionGeneration
+                )
+                return AutoCashOutCheckOutcome(staleSnap, notice = null, isReadyToBet = false)
+            }
             val successMsg = "Game Auto Cash Out enabled. Target verified: ${AutoCashOutEnforcer.formatTarget(finalTarget)}x."
             val readySnap = AutoCashOutVerificationSnapshot(
                 gameId = gameId,
@@ -1134,7 +1273,8 @@ class AutoCashOutVerificationManager {
                 occludedControls = emptySet(),
                 confidence = maxOf(resolvedSwitch.confidence, bundle[ControlId.INPUT_ACO_VALUE].confidence),
                 orientation = currentOrientation,
-                diagnosticCode = overlayRestoreDiagnostic
+                diagnosticCode = overlayRestoreDiagnostic,
+                sessionGeneration = sessionGeneration
             )
             verifiedSessionSnapshot = readySnap
             lastSessionVerifiedAco = readySnap
@@ -1194,7 +1334,8 @@ class AutoCashOutVerificationManager {
         bundle: TargetResolutionBundle,
         switchResolved: com.example.service.ResolvedTarget,
         orientation: Int,
-        diagnosticCode: String? = null
+        diagnosticCode: String? = null,
+        sessionGeneration: Long = 0L
     ): AutoCashOutVerificationSnapshot = AutoCashOutVerificationSnapshot(
         gameId = gameId,
         gameName = gameName,
@@ -1205,7 +1346,7 @@ class AutoCashOutVerificationManager {
         requestedEnabled = true,
         detectedState = scan.autoCashOutState,
         requestedTarget = reqTarget,
-        verifiedTarget = resolveDetectedTarget(scan).takeIf { scan.autoCashOutState == SwitchState.ON },
+        verifiedTarget = null,
         status = status,
         lastResultMessage = msg,
         warningMessage = warn,
@@ -1217,7 +1358,8 @@ class AutoCashOutVerificationManager {
         occludedControls = bundle.occludedControls,
         confidence = switchResolved.confidence,
         orientation = orientation,
-        diagnosticCode = diagnosticCode
+        diagnosticCode = diagnosticCode,
+        sessionGeneration = sessionGeneration
     )
 
     private fun failOutcome(
@@ -1235,7 +1377,9 @@ class AutoCashOutVerificationManager {
         needsCalibration: Boolean,
         bundle: TargetResolutionBundle,
         orientation: Int,
-        diagnosticCode: String? = null
+        diagnosticCode: String? = null,
+        sessionGeneration: Long = 0L,
+        noticeMessage: String = message
     ): AutoCashOutCheckOutcome {
         verifiedSessionSnapshot = null
         val snap = makeSnap(
@@ -1253,13 +1397,14 @@ class AutoCashOutVerificationManager {
             bundle = bundle,
             switchResolved = bundle[ControlId.TOGGLE_AUTO_CASH_OUT],
             orientation = orientation,
-            diagnosticCode = diagnosticCode
+            diagnosticCode = diagnosticCode,
+            sessionGeneration = sessionGeneration
         )
         lastSnapshot = snap
         val notice = buildNoticeOnce(
             kind = noticeKind,
             title = title,
-            message = message,
+            message = noticeMessage,
             occurrenceKey = occurrenceKey,
             isWarning = true,
             notificationType = StrategyNotificationType.MONITORING_ERROR
@@ -1294,8 +1439,12 @@ class AutoCashOutVerificationManager {
         panelBounds: RectBounds?,
         viewportBounds: RectBounds?,
         requestedTarget: Double?,
-        currentOrientation: Int
+        currentOrientation: Int,
+        sessionGeneration: Long = 0L
     ): String? {
+        if (sessionGeneration > 0L && previous.sessionGeneration != sessionGeneration) {
+            return "Session generation changed (${previous.sessionGeneration} -> $sessionGeneration)"
+        }
         if (previous.gameId.isNotBlank() && gameId.isNotBlank() && !previous.gameId.equals(gameId, ignoreCase = true)) {
             return "Active game changed (${previous.gameName} -> $gameId)"
         }
@@ -1345,9 +1494,17 @@ class AutoCashOutVerificationManager {
     }
 
     private fun resolveDetectedTarget(scan: ScreenMap): Double? {
+        val field = scan.autoCashOutTargetField
+        val src = scan.autoCashOutTargetSource.trim().uppercase(Locale.US)
+        val hasValidAcoEvidence = field != null ||
+            src == "A11Y" ||
+            src == "ACCESSIBILITY" ||
+            src == "OCR" ||
+            src == "CALIBRATED_ROI"
+        if (!hasValidAcoEvidence) return null
         val direct = scan.autoCashOutTarget?.takeIf { it.isFinite() && it >= 1.01 }
         if (direct != null) return direct
-        val raw = scan.autoCashOutTargetField?.primaryText().orEmpty()
+        val raw = field?.primaryText().orEmpty()
         return OcrNumberParser.parseTargetValue(raw)
     }
 }

@@ -1,0 +1,90 @@
+Worked for 38s
+
+I found a more specific problem in the uploaded source. The timed Cash Out mechanism is not designed to recover reliably from a temporary conflict after its countdown expires.
+
+The critical defect is that one failed execution attempt can permanently invalidate the current round's timed Cash Out. The timer is cancelled, the round signature is marked invalid, and there is no general retry mechanism to attempt the cashout again when the temporary conflict disappears.
+
+This is particularly relevant after returning from the lobby, when the engine, ACO configuration and betting controls may still be recovering.
+
+1. Exact problems I found
+
+In AutomationEngine.kt:
+
+
+Location
+Problem
+Consequence
+
+reconcileTimedCashOutForMap() around line 7912
+Recovery state invalidates the timer and marks the round signature invalid.
+After returning, recovery can prevent timed Cash Out from restarting for that bet.
+
+executeTimedCashOutIfValid() around line 8135
+An active bet action or ACO configuration job causes timed Cash Out to be invalidated.
+A temporary conflict becomes a permanent failure for that round.
+
+Around line 8144
+cashOutMutex.tryLock() rejects execution if another Cash Out action owns the lock.
+No automatic retry after the lock becomes available.
+
+Around line 8232
+Failed final validation marks the round signature invalid.
+A temporary screen-reading or game-state problem disables the timer for that round.
+
+claimTimedSessionForExecution() around line 8433
+Sets dispatchAttempted = true before the final execution checks.
+The same countdown cannot simply try again.
+
+claimTimedSessionForClick() around line 8454
+Sets cashOutRequested = true before the click result is known.
+A rejected click can leave the session unable to retry.
+
+
+
+2. Why it can cash out once and then stop
+
+The current implementation treats several temporary failures as permanent round failures.
+
+For example:
+
+Current failure sequence
+
+• Timed countdown reaches its configured delay.
+
+• Execution attempts to acquire the Cash Out lock.
+
+• Another action is running, or the game is still recovering.
+
+• The timer is invalidated and its round signature is blocked.
+
+• Recovery finishes, but the same round cannot re-arm its timer.
+
+No reliable retry
+
+There is a second important distinction: timed Cash Out and built-in Game Auto Cash Out are mutually exclusive in this implementation. When gameAutoCashOutEnabled is true, the timed Cash Out routine deliberately stops. They should not both attempt to control the same bet.
+
+3. What needs changing
+
+I recommend a controlled retry mechanism, not repeated blind clicking.
+
+• Temporary conflicts must place timed Cash Out into RETRY_PENDING, not permanently invalidate the round.
+
+• Retry when the game is confirmed active, the same bet is still in flight, and the Cash Out control is available.
+
+• Preserve the original countdown deadline. Do not restart the full configured delay every time the screen reconnects.
+
+• Recheck the actual game state and current bet before every retry.
+
+• If a click is rejected, allow a bounded retry after a fresh screen scan.
+
+• If a click is accepted, wait for confirmation and never click again for that round.
+
+• Permanently invalidate only on confirmed round end, confirmed settlement, actual cashout, intentional Stop, or a genuine game/session change.
+
+• Keep timed Cash Out and built-in ACO mutually exclusive.
+
+• Ensure the next confirmed bet gets a fresh independent timer.
+
+The most important correction: game recovery must not permanently disable timed Cash Out simply because recovery was temporarily active when the countdown expired.
+
+This should be fixed alongside the ACO-after-return problem, because both depend on the same game-session recovery lifecycle. The current source gives enough evidence to make a targeted correction without replacing the entire Cash Out system.

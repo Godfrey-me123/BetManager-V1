@@ -198,6 +198,7 @@ object TargetSpecResolver {
     ): TargetResolutionBundle {
         val effectiveOverlay = (overlayBounds + scan.excludedOverlayBounds).distinct()
         val viewport = scan.viewportBounds
+        val specsById = TargetSpec.ALL.associateBy { it.controlId }
         val resolved = linkedMapOf<ControlId, ResolvedTarget>()
         val occluded = linkedSetOf<ControlId>()
         occluded.addAll(scan.occludedControls)
@@ -210,6 +211,14 @@ object TargetSpecResolver {
             numericVal: Double? = null,
             sourceHint: String? = null
         ): ResolvedTarget {
+            val requiresAutoTab = specsById[id]?.requiresAutoTab == true
+            if (requiresAutoTab && scan.activeTab == ActiveTabState.BET) {
+                return ResolvedTarget(
+                    controlId = id,
+                    source = ResolutionLevel.NONE,
+                    diagnostic = "Control requires Auto tab"
+                )
+            }
             val base: ResolvedTarget = when {
                 candidate != null && !candidate.bounds.isEmpty && !isOcrSynthetic(candidate) && !isCalibratedSynthetic(candidate) -> {
                     ResolvedTarget(

@@ -711,7 +711,7 @@ class AndroidAccessibilityPlatform(
         if (needsPassThrough) {
             runCatching { onPassThroughRequested?.invoke(true) }
             // Allow SurfaceFlinger / WindowManager enough time to commit FLAG_NOT_TOUCHABLE
-            delay(65L)
+            delay(45L)
         }
         try {
             val maxAllowedDuration = runCatching { GestureDescription.getMaxGestureDuration() }
@@ -754,7 +754,7 @@ class AndroidAccessibilityPlatform(
         } finally {
             if (needsPassThrough) {
                 withContext(NonCancellable) {
-                    delay(20L)
+                    delay(12L)
                     runCatching { onPassThroughRequested?.invoke(false) }
                 }
             }
@@ -788,7 +788,8 @@ class AutoTouchDriver(
     private val platform: DriverPlatform,
     var screenContextProvider: (() -> ScreenMap?)? = null,
     var sessionContextProvider: (() -> Pair<String, Boolean>)? = null,
-    var onTouchAudit: ((TouchAuditEvent) -> Unit)? = null
+    var onTouchAudit: ((TouchAuditEvent) -> Unit)? = null,
+    var protectedOverlayBoundsProvider: () -> List<RectBounds> = { emptyList() }
 ) {
     private data class TapStamp(val x: Float, val y: Float, val timeMs: Long)
     private val tapLock = Any()
@@ -1054,6 +1055,18 @@ class AutoTouchDriver(
             resolveCurrentScreen(allowFallbackScan = true)
         } else {
             null
+        }
+        val protectedOverlays = protectedOverlayBoundsProvider()
+        if (protectedOverlays.isNotEmpty() && tapX >= 0f && tapY >= 0f) {
+            val hitsProtectedOverlay = protectedOverlays.any { overlay ->
+                !overlay.isEmpty && rectContainsWithMargin(overlay, tapX, tapY, marginPx = 4)
+            }
+            if (hitsProtectedOverlay) {
+                return TouchSafetyResult(
+                    false,
+                    "Blocked automated touch hitting protected overlay control at (${tapX.toInt()},${tapY.toInt()})"
+                )
+            }
         }
         val vp = screen?.viewportBounds
 
@@ -1574,7 +1587,7 @@ class AutoTouchDriver(
             recordAuditEvent(sourceFunction, TouchActionType.CASHOUT_TAP, TouchAuditDecision.FAILED, "Cash Out target has empty bounds", target, null, null, screen)
             return ClickResult(ClickOutcome.FAILED, "Cash Out target has empty bounds")
         }
-        if (!target.isClickable && !target.className.contains("Button", ignoreCase = true)) {
+        if (!target.isClickable && !target.className.contains("Button", ignoreCase = true) && !target.nodeId.startsWith("ocr_")) {
             recordAuditEvent(sourceFunction, TouchActionType.CASHOUT_TAP, TouchAuditDecision.FAILED, "Cash Out target is not clickable", target, null, null, screen)
             return ClickResult(ClickOutcome.REFUSED_DISABLED, "Cash Out target is not clickable")
         }
@@ -1698,6 +1711,7 @@ class AutoTouchDriver(
                     yieldedToPriority = true
                 )
             }
+            val syncStartMs = System.currentTimeMillis()
             val actualFieldText = fieldTarget.text.ifBlank { fieldTarget.contentDescription }
             val currentVal = AccessibilityController.parseNumericValue(actualFieldText)
             val valueMatches = currentVal != null && abs(currentVal - expectedValue) <= tolerance
@@ -1718,6 +1732,10 @@ class AutoTouchDriver(
                         packageName = packageName,
                         sessionGeneration = sessionGeneration
                     )
+                    val elapsedMs = System.currentTimeMillis() - syncStartMs
+                    if (elapsedMs > 50L) {
+                        android.util.Log.d("BetManagerTiming", "synchronizeStakeField reused '$liveText' in ${elapsedMs}ms ($sourceFunction)")
+                    }
                     return StakeSyncResult(
                         success = true,
                         alreadySynced = true,
@@ -1739,6 +1757,13 @@ class AutoTouchDriver(
                 sourceFunction = sourceFunction,
                 shouldYield = shouldYield
             )
+            val elapsedMs = System.currentTimeMillis() - syncStartMs
+            if (elapsedMs > 50L) {
+                android.util.Log.d(
+                    "BetManagerTiming",
+                    "synchronizeStakeField wrote '$formattedStake' success=${entry.success} usedTouch=${entry.usedTouchTap} in ${elapsedMs}ms ($sourceFunction)"
+                )
+            }
             val yielded = !entry.success && entry.errorReason?.contains("Yielded", ignoreCase = true) == true
             if (entry.success && entry.readBackValue != null && !yielded && !shouldYield()) {
                 recordVerifiedPreparedStake(
@@ -2081,7 +2106,7 @@ class AutoTouchDriver(
             var focused = platform.findFocusedInput()
             if (!isFocusMatchingField(focused, fieldBounds, fieldBounds, platform.hasImeWindow())) {
                 if (platform.performFocus(initialTarget.nodeId)) {
-                    delay(8L)
+                    delay(4L)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
                     }
@@ -2095,7 +2120,7 @@ class AutoTouchDriver(
                 else -> null
             }
             if (fastTargetId != null && !shouldYield() && platform.performSetText(fastTargetId, formattedText)) {
-                for (fastWait in longArrayOf(6L, 14L, 20L)) {
+                for (fastWait in longArrayOf(4L, 10L, 16L)) {
                     delay(fastWait)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
@@ -2113,7 +2138,7 @@ class AutoTouchDriver(
                     }
                 }
                 if (!shouldYield() && compactWholeText != null && platform.performSetText(fastTargetId, compactWholeText)) {
-                    for (compactWait in longArrayOf(12L, 20L)) {
+                    for (compactWait in longArrayOf(8L, 14L)) {
                         delay(compactWait)
                         if (shouldYield()) {
                             return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = false)
@@ -2165,14 +2190,14 @@ class AutoTouchDriver(
             if (!clickRes.isProceedable) {
                 return FieldEntryResult(false, lastShownText, null, clickRes.reason, usedTouchTap = true)
             }
-            delay(15L)
+            delay(10L)
             if (shouldYield()) {
                 return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
             }
 
             var focused = platform.findFocusedInput()
             if (focused == null) {
-                delay(15L)
+                delay(12L)
                 if (shouldYield()) {
                     return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
                 }
@@ -2186,7 +2211,7 @@ class AutoTouchDriver(
                 val fallbackNodeId = freshStakeTarget?.nodeId?.takeIf { it.isNotBlank() } ?: initialTarget.nodeId
                 if (fallbackNodeId.isNotBlank()) {
                     platform.performFocus(fallbackNodeId)
-                    delay(12L)
+                    delay(8L)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
                     }
@@ -2207,7 +2232,7 @@ class AutoTouchDriver(
                 if (attempt == 2) {
                     return FieldEntryResult(false, lastShownText, null, "wrong field focused", usedTouchTap = true)
                 }
-                delay(25L)
+                delay(15L)
                 continue
             }
 
@@ -2252,11 +2277,11 @@ class AutoTouchDriver(
                         usedTouchTap = true
                     )
                 }
-                delay(25L)
+                delay(15L)
                 continue
             }
 
-            for (pollWait in longArrayOf(10L, 18L, 25L, 35L)) {
+            for (pollWait in longArrayOf(8L, 12L, 18L, 25L)) {
                 delay(pollWait)
                 if (shouldYield()) {
                     return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
@@ -2275,7 +2300,7 @@ class AutoTouchDriver(
             }
 
             if (attempt == 1 && !shouldYield() && compactWholeText != null && platform.performSetText(activeNodeId, compactWholeText)) {
-                for (compactWait in longArrayOf(12L, 20L)) {
+                for (compactWait in longArrayOf(8L, 14L)) {
                     delay(compactWait)
                     if (shouldYield()) {
                         return FieldEntryResult(false, lastShownText, AccessibilityController.parseNumericValue(lastShownText), "Yielded to priority bet execution", usedTouchTap = true)
@@ -2295,7 +2320,7 @@ class AutoTouchDriver(
             }
 
             if (attempt == 1) {
-                delay(20L)
+                delay(15L)
             }
         }
 
@@ -2337,14 +2362,14 @@ class AutoTouchDriver(
             actionType = TouchActionType.AUTO_CASHOUT_CONTROL
         )
         if (!clickRes.isProceedable) return null
-        delay(260L)
+        delay(100L)
         var fresh = scanFn(preferredBetPanelBounds)
         if (fresh.autoCashOutState == SwitchState.UNREADABLE) {
-            delay(260L)
+            delay(110L)
             fresh = scanFn(preferredBetPanelBounds)
         }
         if (fresh.autoCashOutTargetField != null && fresh.autoCashOutTarget == null) {
-            delay(260L)
+            delay(110L)
             fresh = scanFn(preferredBetPanelBounds)
         }
         return fresh
@@ -2473,11 +2498,11 @@ class AutoTouchDriver(
             // Give WebView/Chrome input focus onto the tapped multiplier <input>.
             var focused = platform.findFocusedInput()
             if (focused == null) {
-                delay(30L)
+                delay(15L)
                 focused = platform.findFocusedInput()
             }
             if (focused == null) {
-                delay(40L)
+                delay(25L)
                 focused = platform.findFocusedInput()
             }
 
@@ -2644,7 +2669,7 @@ class AutoTouchDriver(
 
             // Dismiss keyboard AT MOST ONCE per edit if it stayed open after committing.
             if (!backDispatchedThisEdit && platform.hasImeWindow() && (attemptWriteOk || focusUnavailableForOcr)) {
-                delay(120L)
+                delay(60L)
                 if (platform.hasImeWindow()) {
                     backDispatchedThisEdit = true
                     platform.performGlobalBack()
@@ -2652,18 +2677,18 @@ class AutoTouchDriver(
             }
 
             // Verification scan: check promptly for Accessibility tree or OCR updates.
-            delay(40L)
+            delay(25L)
             var fresh = scanFn(preferredBetPanelBounds)
             var (currentVal, currentText) = readNumeric(fresh)
             if (currentVal == null || abs(currentVal - expectedValue) > 0.01) {
-                delay(80L)
+                delay(60L)
                 fresh = scanFn(preferredBetPanelBounds)
                 val retryRead = readNumeric(fresh)
                 currentVal = retryRead.first
                 currentText = retryRead.second
             }
             if (currentVal == null || abs(currentVal - expectedValue) > 0.01) {
-                delay(100L)
+                delay(80L)
                 fresh = scanFn(preferredBetPanelBounds)
                 val retryRead2 = readNumeric(fresh)
                 currentVal = retryRead2.first
@@ -2989,11 +3014,11 @@ class AutoTouchDriver(
                 "ACO_SWITCH_TAP_DISPATCHED",
                 "attempt=$attempt bounds=$tapBounds tap=($tapX,$tapY) before=${beforeState.name} desired=${desiredState.name} method=${clickRes.outcome.name}"
             )
-            // Allow game toggle animation to settle and clear OCR's 200ms capture throttle on both frames.
-            delay(280L)
+            // Allow game toggle animation to settle (interactive scans bypass the 200ms OCR throttle).
+            delay(110L)
             var verifyScan = scanFn(preferredBetPanelBounds)
             if (verifyScan.autoCashOutState == SwitchState.UNREADABLE) {
-                delay(280L)
+                delay(120L)
                 verifyScan = scanFn(preferredBetPanelBounds)
             }
             currentState = verifyScan.autoCashOutState
@@ -3107,7 +3132,7 @@ class AutoTouchDriver(
             performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
             imeDismissAttempts++
         }
-        val effectivePollDelayMs = minOf(settleIntervalMs.coerceAtLeast(10L), 20L)
+        val effectivePollDelayMs = minOf(settleIntervalMs.coerceAtLeast(8L), 15L)
         val deadline = platform.currentTimeMs() + timeoutMs
         var lastSettlingBounds: RectBounds? = null
 

@@ -1,0 +1,391 @@
+BETMANAGER v4 — STATUS: COMPLETED / PARTIAL / REMAINING
+Generated for coordinated follow-up. Do not rebuild the app.
+Engine reliability work is largely done; UI presentation is the main remaining debt.
+
+───
+
+COMPLETED (engine — do not re-implement)
+
+PHASE 1 — Win recovery reset
+• StakeCalculator.onWin always clears consecutiveLosses=0 and recoveryDeficit=0.
+• applyOutcome persists clear via saveAuthoritativeProgression(..., markConfirmedWinClear=won).
+• KEY_LAST_CONFIRMED_WIN_VERSION / KEY_LAST_CONFIRMED_WIN_EPOCH persisted in BetManagerRepository.
+• isStaleSupersededBet + supersededByConfirmedWinForLoss block delayed losses after a confirmed win.
+• Session restore filters pending bets superseded by confirmed win markers.
+• Tests: CoordinatedRecoveryAndAcoLifecycleTest, OverlayProtectionAndWinResetTest, RecoveryProgressionTest.
+
+PHASE 2–4 — ACO lifecycle + session + bet gate
+• canAutoBet requires acoReadyForCurrentSession when gameAutoCashOutEnabled:
+READY + SwitchState.ON + targetsMatch + sessionGeneration match.
+• preparationSessionGeneration advanced on session start/exit/restart; ACO READY keyed to generation.
+• Lobby/depart invalidates ACO with clearSessionFallback=true.
+• Re-entry must re-verify; betting blocked until READY.
+• Ribbon/history numbers must not authorize ACO READY (tested).
+• Matching ON+target does not force unnecessary rewrite (tested).
+• Old design comment "ACO never blocks a qualified bet" is removed; gate is active.
+
+Files that own the completed work (reference only):
+• data/engine/StakeCalculator.kt
+• data/engine/AutomationEngine.kt (applyOutcome, canAutoBet, session gen, ACO schedule/invalidate)
+• data/engine/AutoCashOutEnforcer.kt (AutoCashOutVerificationManager, sessionGeneration on snapshots)
+• data/local/BetManagerRepository.kt (authoritative progression + last confirmed win keys)
+
+───
+
+PARTIAL (works, still messy)
+
+1. ACO status taxonomy 
+◦ Engine has many statuses: NOT_DETECTED, SCAN_REQUIRED, CONFIGURING, VERIFYING,
+TARGET_VERIFIED, READY, VERIFY_MISMATCH, VERIFICATION_FAILED, OVERLAY_OCCLUDED, etc.
+◦ Required clean lifecycle was: UNAVAILABLE / NEEDS_VERIFICATION / CONFIGURING /
+VERIFYING / READY / FAILED_RETRYABLE.
+◦ Behaviour is largely correct; labels and UI mapping are not simplified.
+
+2. statusLine is a kitchen sink 
+◦ Many writers overwrite one string (scan, recovery, bet, ACO, safety).
+◦ Causes flicker and overlapping meaning on Home and Overlay.
+
+3. Dual cash-out concepts 
+◦ Game Auto Cash Out (in-game switch) vs Timed Cash Out (floating CASH hand).
+◦ Hand is hidden when Game ACO on, but Settings/Home still expose both without one clear mode.
+
+4. Overlay occlusion 
+◦ hideTemporarilyForBounds exists; OVERLAY_OCCLUDED status exists.
+◦ Not presented as one consistent user-facing rule.
+
+5. Home vs Overlay parity 
+◦ Same facts (ACO, recovery, pattern, status) shown with different wording and layout.
+◦ Continuous recovery steals the pattern line on the overlay.
+
+───
+
+REMAINING (do next — presentation coordination)
+
+1. Derive a single uiSystemState for user-facing primary status (shared Home + Overlay bubble).
+2. Recovery strip component (base / next stake / losses / debt) shared Home + Overlay Live.
+3. ACO 4-state chip (Off / Setup… / Ready Xx / Fix needed) mapped from engine enum; stop dumping raw labels.
+4. Cash-out mode exclusivity: Game ACO | Timed | Manual — one active everywhere.
+5. Unify occlusion policy: hide overlapping BM windows for actions; surface Fix needed when ACO blocked by overlay.
+6. Shorten statusLine to a subtitle under primary state; stop competing headlines.
+7. Continuous recovery as a small chip beside recovery strip, not a replacement for pattern text.
+
+───
+
+DO NOT
+• Rebuild the application.
+• Create a second recovery manager or second ACO controller.
+• Clear recovery on place/tap/unconfirmed win.
+• Weaken ACO bet gate or session-generation checks.
+• Change Safety Zone five-confirmed-consecutive-loss rule, strategy matching, or settlement protections
+unless a verified bug is found.
+
+BETMANAGER — PROMPT: UI + OVERLAY COORDINATION (NO ENGINE REBUILD)
+Modify the existing project. Presentation only unless a tiny shared derived-state helper is required.
+Engine recovery + ACO gates are already coordinated; UI is overlapping and inconsistent.
+
+GOAL
+One primary system status, one recovery strip, one ACO chip, exclusive cash-out mode,
+consistent overlay layers. Home and floating overlay must show the same meaning.
+
+───
+
+PROBLEM (exact)
+User state is currently split across:
+
+1. App Home (SimpleHomeScreen.kt) 
+◦ Status pill, statusLine, Start/Stop, ACO card, metrics, pattern, continuous recovery, results
+2. Floating overlay (FloatingHandsOverlayManager.kt) 
+◦ statusLine, pattern/continuous recovery (mutually overwrite), stake+debt on one line,
+Game ACO toggle on Settings tab, alarm banner
+3. Floating hands (BET + CASH)
+4. Notifications (StrategyNotificationManager.kt)
+
+Overlaps:
+• statusLine overwritten by many engine paths → flicker / mixed meaning
+• ACO shown as full card + overlay toggle + notices with different labels
+• Recovery = losses tile + debt on stake line + continuous recovery sentence (no single strip)
+• Game ACO vs Timed CASH hand vs manual — three mental models
+• Pattern line stolen by continuous recovery when active
+• Overlay can occlude ACO controls; OVERLAY_OCCLUDED and hideTemporarily exist but UX is inconsistent
+
+───
+
+FILES TO CHECK / TOUCH
+UI
+• ui/screens/SimpleHomeScreen.kt
+• ui/screens/SimpleSettingsScreen.kt
+• ui/screens/BetManagerRoot.kt
+• ui/screens/StrategyScreen.kt (only if recovery/ACO copy appears)
+• ui/BetManagerViewModel.kt
+• ui/components/BmButtons.kt (reuse patterns; avoid new design system)
+• ui/theme/Color.kt (only if shared status colors need tokens)
+
+Overlay
+• service/FloatingHandsOverlayManager.kt (OverlayInfo, applyInfo, panel Live/Settings, hands, bubble)
+• service/ScreenEarnerOverlayService.kt
+• service/StrategyNotificationManager.kt (reduce ACO/status spam; align copy)
+
+Engine read-only / minimal (prefer ViewModel mapping, not engine rewrites)
+• data/engine/AutomationEngine.kt — only if adding a derived uiSystemState field to existing state is cleaner
+• data/engine/AutoCashOutEnforcer.kt — AutoCashOutConfigStatus display mapping only
+• OverlayInfo construction path (accessibility service / engine → OverlayInfo)
+
+───
+
+REQUIRED UX MODEL
+
+A) Primary system status (ONE headline everywhere)
+Map engine to exactly one of:
+
+STOPPED
+FINDING_GAME
+ACO_SETUP
+WATCHING
+IN_ROUND
+BLOCKED_SAFETY
+
+Colors (shared Home pill + Overlay bubble border + optional subtitle tint):
+STOPPED grey
+FINDING_GAME amber
+ACO_SETUP blue
+WATCHING green
+IN_ROUND purple
+BLOCKED_SAFETY red
+
+Rules:
+• Home status pill and Overlay BM bubble must use the SAME mapping.
+• Free-text statusLine becomes a SHORT SUBTITLE only (one line), not a second headline.
+• Do not invent new long narrative strings for every scan tick.
+
+Suggested mapping hints:
+• !isRunning → STOPPED
+• isRunning && recovery in reopen/verify flow → BLOCKED_SAFETY or FINDING_GAME (pick one rule and stick to it)
+• isRunning && !effectiveGame → FINDING_GAME
+• isRunning && gameAutoCashOutEnabled && status != READY → ACO_SETUP
+• isRunning && active bet / flight / settling → IN_ROUND
+• isRunning && otherwise ready to watch signals → WATCHING
+• safety stop / alarm critical → BLOCKED_SAFETY
+
+B) Recovery strip (shared component concept)
+Always the same place on Home and Overlay Live:
+
+Base [x] → Next [y] Losses [n] Debt [d]
+
+• On confirmed win clear, brief “Debt cleared” affirmation (do not leave stale debt text).
+• Continuous recovery = small chip BESIDE this strip, never replaces pattern text.
+
+C) ACO chip (4 user states only)
+Map all AutoCashOutConfigStatus values to:
+
+OFF feature disabled
+SETUP configuring / scanning / verifying / not detected / low confidence / tab not active / …
+READY READY + switch ON + target matches (show requested target e.g. Ready 2.50×)
+FIX_NEEDED verify mismatch / verification failed / overlay occluded / needs calibration
+
+• Home ACO card and Overlay Settings must show the SAME chip + target.
+• Live overlay tab: only a compact chip if running and not READY; no long ACO essay on Live.
+• Never show raw enum names to the user.
+
+D) Cash-out mode exclusivity
+Settings: single choice
+
+1. Game Auto Cash Out (in-game switch + target) — default recommended
+2. Timed Cash Out (floating CASH hand)
+3. Manual only
+
+Rules:
+• Only one mode active.
+• CASH hand visible only in Timed mode.
+• Game ACO setup/verification only in Game ACO mode.
+• Home + Overlay + hands must follow the same mode (no contradictory toggles).
+
+E) Overlay layer rules
+Bubble → open panel / STOP ALARM when ringing (alarm replaces BM label consistently with Home)
+BET hand → calibrate + stake action only; colors from hand state only
+CASH hand → Timed mode only
+Panel Live → primary status + subtitle + recovery strip + pattern (not ACO essay)
+Panel Settings → mode + ACO target + related controls
+
+Occlusion policy (one rule):
+• If any BM window intersects targets needed for ACO setup or bet/cash action → hide those windows for the action.
+• If ACO verification fails because of overlay occlusion → UI shows FIX_NEEDED with short reason.
+• Restore windows after interaction (existing hideTemporarilyForBounds / restoreAfterInteraction — keep behaviour, unify messaging).
+
+F) Notifications
+• Alarm: high priority only.
+• ACO: at most one ongoing “Setup…” while not ready; collapse success.
+• Pattern: match / pre-signal only — not continuous status spam.
+• Align wording with ACO chip and primary status (no conflicting “Ready” vs “Not detected”).
+
+───
+
+IMPLEMENTATION CONSTRAINTS
+• Do not rebuild the app.
+• Do not weaken engine ACO bet gate or win-clear recovery logic.
+• Prefer mapping in ViewModel + OverlayInfo apply path over large AutomationEngine rewrites.
+• Preserve working BET hand, CASH hand (timed), panel tabs, pass-through, hide/restore.
+• Preserve Safety Zone, strategies, settlement, overlay permission model (TYPE_ACCESSIBILITY_OVERLAY).
+• Avoid unrelated visual redesign; fix hierarchy and consistency first.
+• Compile after changes. Manually verify Home vs Overlay show matching primary state, recovery strip, ACO chip.
+
+───
+
+ACCEPTANCE CHECKS
+1. While Watching: Home pill green “Watching” and Overlay bubble green-consistent; subtitle short.
+2. ACO enabled, not ready: both surfaces show Setup… (or Fix needed); betting remains blocked (engine).
+3. ACO ready: both show Ready with same target value.
+4. After confirmed win that cleared debt: recovery strip shows Debt 0 / Losses 0; no stale debt on overlay stake line.
+5. Game ACO mode: CASH hand hidden; Timed mode: CASH hand visible; Manual: neither auto path.
+6. Continuous recovery active: chip visible; pattern line still shows pattern (or idle pattern text), not replaced.
+7. Alarm ringing: bubble and Home use same STOP ALARM language; dismiss clears both.
+8. No raw AutoCashOutConfigStatus enum strings visible in user UI.
+
+───
+
+DELIVERABLE
+• List exact files/methods changed.
+• Describe uiSystemState (or equivalent) mapping table.
+• Note any engine field added only if required for derivation.
+• Do not claim success without checking Home + Overlay consistency.
+
+BETMANAGER — PROMPT: ENGINE RESIDUAL EDGE CASES (ONLY IF REPROVEN)
+Do NOT run this prompt as a blanket rewrite. Engine Phases 1–4 are largely complete.
+Use only when a concrete bug is reproduced against the invariants below.
+
+───
+
+INVARIANTS (must remain true)
+C1 AuthoritativeProgression in BetManagerRepository is the only source of truth for
+currentStake, consecutiveLosses, recoveryDeficit, version.
+C2 Finalized confirmed win atomically clears losses + deficit, persists markConfirmedWinClear,
+advances version, updates lastConfirmedWinVersion/Epoch before any loss path can write.
+C3 Settlements superseded by a newer confirmed win must not restore debt.
+C4 Session generation owns ACO READY; new game entry invalidates old READY and obsolete jobs.
+C5 Betting requires (when Game ACO enabled): game identity + current session gen + ACO READY
+(switch ON + exact target) + current recovery state + verified stake.
+C6 Do not clear recovery on place, tap, unconfirmed win, or uncertain settlement.
+
+───
+
+FILES (only if debugging)
+• data/engine/StakeCalculator.kt
+• data/engine/AutomationEngine.kt
+applyOutcome, recordCurrentCrashAndSettle, resolveVerifiedOutcome,
+isStaleSupersededBet, canAutoBet, session generation, ACO invalidate/schedule
+• data/engine/AutoCashOutEnforcer.kt
+• data/local/BetManagerRepository.kt
+• data/engine/BetSequence.kt (reads recovery only)
+• Tests:
+CoordinatedRecoveryAndAcoLifecycleTest.kt
+OverlayProtectionAndWinResetTest.kt
+RecoveryProgressionTest.kt
+AutoCashOut*.kt
+
+───
+
+KNOWN PARTIALS (engine-adjacent, prefer UI mapping first)
+1. AutoCashOutConfigStatus has many values; user-facing lifecycle can stay mapped in UI
+without renaming the entire enum (optional later: add FAILED_RETRYABLE alias if needed).
+2. statusLine has many writers — prefer deriving uiSystemState in UI/ViewModel rather than
+deleting engine messages wholesale.
+3. Win clear only runs when resolveVerifiedOutcome yields won=true — if a real confirmed win
+is misclassified, fix classification, do not clear on unconfirmed paths.
+
+───
+
+IF YOU MUST PATCH ENGINE
+1. Reproduce with a failing test first (extend existing coordinated tests).
+2. Patch the single authoritative path.
+3. Keep session generation + lastConfirmedWin markers + ACO bet gate intact.
+4. Report root cause method, diff summary, test results.
+5. Do not create parallel managers.
+
+───
+
+DO NOT
+• Rebuild the application.
+• Re-open Phase 1–4 as a full rewrite.
+• Replace clear-on-confirmed-win with net-profit recovery math.
+• Allow betting while ACO enabled and not READY for current session generation.
+
+BETMANAGER — REFERENCE: ORIGINAL PHASES 1–4 (ENGINE) — MOSTLY COMPLETE IN v4
+Keep as historical / regression checklist. Do not re-implement blindly.
+See 00_STATUS_COMPLETED_PARTIAL_REMAINING.txt for what is already done.
+
+BUSINESS RULES
+1. EVERY FINALIZED AND CONFIRMED WIN CLEARS ALL PREVIOUS UNRECOVERED LOSS DEBT.
+(Not mathematical net-profit recovery.)
+2. ACO must run on every game entry, not first-launch only.
+3. Betting blocked until: game identity, session, ACO ON + exact target, recovery current, stake verified.
+4. One coordinated system: recovery version, session generation, ACO lifecycle move together.
+
+PHASE 1 — Win recovery reset
+• Authoritative: BetManagerRepository progression + AutomationEngine.applyOutcome + StakeCalculator.onWin
+• On confirmed win only: losses=0, deficit=0, normal base stake, clear pending recovery calcs,
+invalidate prepared recovery stakes, advance version, persist, block stale loss re-apply.
+• Do not clear on place / tap / unconfirmed / uncertain.
+
+PHASE 2 — ACO on every game entry
+• Triggers: start, first game detect, lobby→game, new session gen, switch OFF, target mismatch, stale verify.
+• Preserve requested target; invalidate old verification; detect real switch + ACO input only;
+enable/edit if needed; re-read; READY only when ON + exact target.
+• Never use ribbon / history / balance / stake as ACO target.
+
+PHASE 3 — Session identity
+• New entry invalidates: ACO READY, coords/nodes, game-screen verification, obsolete config jobs.
+• Preserve: requested ACO target, strategies, stake settings, recovery settings, statistics.
+• Do not restart ACO on every ordinary scan.
+
+PHASE 4 — Protect betting
+• All gates true before bet; no stale READY or stale recovery stake; retry ACO safely, no blind clicks.
+
+REGRESSION TESTS (must keep green)
+Recovery:
+1. Debt then confirmed win → debt zero; next bet base stake.
+2. Delayed old loss cannot restore debt.
+3. Duplicate win settlement cannot corrupt progression.
+4. Unconfirmed win does not clear debt.
+
+ACO:
+1. First entry triggers setup.
+2. Lobby re-entry fresh verification.
+3. Correct target+ON → no unnecessary edit.
+4. Wrong target corrected; OFF enabled.
+5. Ribbon never becomes target.
+6. Failed setup retried; betting blocked until READY.
+7. Repeated scans do not create competing jobs for same generation.
+
+BETMANAGER — MASTER NEXT-STEP PROMPT (COPY THIS)
+Context: BetManager v4. Engine Phases 1–4 (win debt clear on confirmed win, ACO on every
+game entry, session generation, bet gate) are largely COMPLETE. Do not rebuild or re-do them.
+
+Your job is PRESENTATION COORDINATION: remove overlapping UI and make Home + floating
+overlay consistent.
+
+READ FIRST
+• prompts/00_STATUS_COMPLETED_PARTIAL_REMAINING.txt
+• prompts/01_UI_COORDINATION_PROMPT.txt
+• Optionally prompts/02_ENGINE_RESIDUAL_EDGE_CASES.txt only if a real engine bug is proven.
+
+TASK
+Implement the UI model in 01_UI_COORDINATION_PROMPT.txt:
+
+1. Single primary system status (STOPPED / FINDING_GAME / ACO_SETUP / WATCHING / IN_ROUND / BLOCKED_SAFETY)
+shared by Home pill and Overlay bubble.
+2. statusLine demoted to short subtitle only.
+3. Shared recovery strip: Base → Next, Losses, Debt (+ continuous recovery chip, not pattern replacement).
+4. ACO user chip only: Off / Setup… / Ready Xx / Fix needed (map from AutoCashOutConfigStatus).
+5. Cash-out mode exclusivity: Game ACO | Timed | Manual — one active; CASH hand only in Timed.
+6. Overlay layers: bubble / BET hand / CASH hand / Live panel / Settings — non-overlapping roles.
+7. Unified occlusion messaging when overlay blocks ACO.
+
+CONSTRAINTS
+• Do not rebuild the app.
+• Do not weaken win-clear, lastConfirmedWin markers, session generation, or ACO bet gate.
+• Prefer ViewModel + OverlayInfo mapping over engine rewrites.
+• Preserve hands, panel tabs, hide/restore, strategies, Safety Zone, settlement protections.
+• Compile and verify Home vs Overlay consistency.
+
+DELIVERABLE
+Exact files/methods changed, mapping table for uiSystemState and ACO chip, acceptance checklist results.
+No success claim without Home + Overlay verification.

@@ -1,0 +1,284 @@
+PROJECT: BetManager v1 (7) — Settings Integrity, Configuration Wiring,
+Navigation Diagnostics, and Safe UI-Test Reliability
+
+SOURCE PROJECT Use the supplied original project archive: betmanager-v1
+(7).zip. If a previous settings-integrity patch archive is also
+supplied, inspect it as a separate candidate patch. Do not assume it is
+correct. Compare it against the original source and preserve all
+unrelated working behavior.
+
+MISSION Perform a source-level inspection, identify concrete problems
+and their causes, then implement and verify fixes for settings
+integrity, persistence, configuration propagation, truthful runtime
+status, and general navigation reliability.
+
+IMPORTANT SCOPE LIMIT This task is limited to application settings,
+internal state/configuration correctness, diagnostics, and non-wagering
+UI tests. Do not implement or improve automated betting, placing wagers,
+selecting or clicking gambling-game controls, automatic cashout
+execution, wager timing, stake handling, or game-side actions that cause
+financial transactions. Do not use OCR or stored screen coordinates to
+operate betting/game controls. Any visual recognition or coordinate
+replay must be confined to a clearly identified local demo/test screen
+with no connection to a live game or financial action.
+
+1.  REQUIRED SOURCE INSPECTION — DO NOT GUESS FILES First extract the
+    complete archive and map the project structure. Search the whole
+    codebase for:
+
+-   Settings screens and every editable setting/control.
+-   ViewModels, state holders, repositories, data sources and
+    dependency-injection bindings.
+-   Room entities, DAOs, database migrations, DataStore or
+    SharedPreferences usage.
+-   Configuration models, defaults, serializers and validation.
+-   Engine/service interfaces and all consumers of settings.
+-   Navigation routes, deep links, back-stack handling and fallback
+    destinations.
+-   Runtime status models, status badges, logs and error handling.
+-   Tests, build files, manifests and permissions.
+
+Known relevant symbol/file from the prior inspection: -
+AutomationEngine.kt contains configuration/status concepts including
+gameAutoCashOutEnabled, gameAutoCashOutStatus and
+gameAutoCashOutVerifiedTarget. Find the exact source path and all
+references. Do not assume these names are sufficient or that the file is
+the only responsible component.
+
+Produce a source map listing exact file paths and each file’s
+responsibility before editing.
+
+2.  PROBLEM A — SETTINGS LOOK EDITABLE BUT MAY NOT CONTROL THE REAL
+    SYSTEM Observed symptom: A user changes a setting, toggle, target,
+    or default in the app, but the effective application behavior does
+    not consistently reflect that change. Some controls may only update
+    UI state, may be overwritten by defaults, may not persist, or may
+    not reach the component that consumes the configuration.
+
+Inspect and report, for every setting: - UI control and its state
+owner. - Update callback/action. - ViewModel/state-holder method. -
+Repository write method. - Actual persistence mechanism and
+key/column. - Read-back/observation path. - Configuration model field. -
+Runtime consumer. - Whether the effective value changes without
+restarting. - Whether the value survives process death/relaunch. -
+Whether any hardcoded default, initialization routine, migration, reset
+path, stale cache, duplicate state, or fallback overwrites the user’s
+choice.
+
+Required fix: Create one authoritative configuration flow. Every
+user-editable setting must have a complete, traceable path from UI ->
+state holder -> validated repository update -> durable persistence ->
+observable configuration -> relevant internal consumer. Remove duplicate
+sources of truth where safe. Do not silently overwrite user choices with
+defaults. Defaults should initialize missing values only; they must not
+block later customization.
+
+Use immutable state updates and observable flows (such as
+StateFlow/Flow) consistently with the project’s existing architecture.
+Handle loading, success and failure explicitly. A save is successful
+only after the persistence operation completes and the updated value has
+been read back or otherwise authoritatively confirmed.
+
+3.  PROBLEM B — FALSE “SAVED AND SYNCED” CONFIRMATION Observed symptom:
+    The UI can report “Settings saved successfully and synced with
+    engine” immediately after calling an asynchronous save operation.
+
+Likely cause to verify: The UI reports success before the
+coroutine/database write and downstream configuration propagation have
+completed. A launched coroutine may fail after the success message has
+already appeared.
+
+Required fix: - Make save methods suspend/await completion where
+appropriate. - Return a typed result such as Success or Failure. - Show
+success only after durable persistence is confirmed. - Do not claim
+engine synchronization unless the receiving internal component
+acknowledges the exact configuration version. - Distinguish “Saved” from
+“Applied internally” and “Runtime state verified”. - Surface errors with
+actionable messages and retain the last known good configuration. -
+Prevent rapid repeated taps from creating out-of-order writes. - Add
+tests for delayed writes, thrown exceptions, cancellation, process
+recreation and stale state.
+
+4.  PROBLEM C — REQUESTED CONFIGURATION IS CONFUSED WITH
+    EFFECTIVE/OBSERVED STATUS Observed symptom: A setting can appear
+    enabled in the app while the status shown by another component or
+    external screen says it is not active. The app may treat the user’s
+    requested value as proof that the runtime has accepted it.
+
+Known concepts to trace in AutomationEngine.kt: -
+gameAutoCashOutEnabled - gameAutoCashOutStatus -
+gameAutoCashOutVerifiedTarget
+
+Root cause to investigate: Requested configuration, persisted
+configuration, internally applied configuration, and externally observed
+state are different facts. They must not be represented by one boolean
+or inferred from one another.
+
+Required safe fix: - Separate desired configuration from internal
+application status. - Give each status a precise meaning and source. -
+Use explicit states such as NOT_CONFIGURED, PENDING, APPLIED_INTERNAL,
+FAILED, STALE and UNKNOWN where suitable. - Track a configuration
+revision/version so a status cannot accidentally confirm an older
+setting. - Acknowledge internal configuration application only from the
+actual internal consumer. - Never report an external application/game
+setting as verified merely because the app toggle is on. - If external
+verification is outside the permitted scope, report it honestly as
+UNKNOWN/NOT_VERIFIED and provide diagnostics rather than attempting to
+manipulate the external game. - Ensure UI labels explain whether they
+refer to saved preference, internal application, or independently
+observed state.
+
+5.  PROBLEM D — DEFAULTS AND INITIALIZATION MAY OVERRIDE CUSTOM VALUES
+    Inspect:
+
+-   First-run initialization.
+-   App startup and service startup.
+-   Database migrations.
+-   Settings reset/restore.
+-   Configuration deserialization.
+-   Null/missing-value fallback logic.
+-   Recomposition and ViewModel recreation.
+-   Any periodic refresh that reloads defaults or stale snapshots.
+
+Required fix: Defaults must be applied only when a value is genuinely
+absent or when the user explicitly requests reset. Migrations must
+preserve existing custom values. Validate numeric/text settings against
+documented bounds without silently replacing valid user input. If a
+value is invalid, explain the validation error and preserve the last
+valid saved value.
+
+6.  PROBLEM E — NAVIGATION FALLS BACK TO HOME/LOBBY OR FAILS TO OPEN THE
+    INTENDED APP SCREEN Observed symptom: A navigation attempt returns
+    to Home/Lobby or fails to reach the intended destination.
+
+Inspect: - Route constants and route argument definitions. -
+NavController calls and route construction. - Deep links and intent
+filters. - Back-stack popUpTo, inclusive and launchSingleTop behavior. -
+Conditional redirects and authentication/session guards. - Lifecycle
+timing and navigation events emitted from recomposing UI. - Exception
+handlers that silently route to Home. - State restoration and process
+recreation. - Destination registration and missing route arguments.
+
+Required safe fix: - Correct invalid/mismatched internal routes and
+argument serialization. - Ensure navigation events are consumed once,
+not repeatedly during recomposition. - Do not use Home/Lobby as a
+blanket catch-all for unrelated failures. - Preserve the intended
+internal destination when recoverable. - If navigation genuinely fails,
+show a clear error and log the attempted route, current route, reason
+and fallback decision. - Add tests for direct navigation, back
+navigation, repeated events, missing arguments, deep links and process
+recreation.
+
+7.  PROBLEM F — INTERACTION DIAGNOSTICS AND RECOVERY Inspect why
+    ordinary in-app controls sometimes fail to respond:
+
+-   Wrong state owner or stale callback.
+-   Disabled/covered control.
+-   Lifecycle timing.
+-   Incorrect semantics or accessibility labels.
+-   Overlay/window layering.
+-   Race conditions and duplicate event handling.
+-   Missing permissions or unavailable service.
+-   Unhandled exceptions.
+
+Required safe fix: - Prefer stable IDs, semantic labels and
+accessibility identifiers for ordinary app UI tests. - Add structured
+diagnostics for failed interactions. - If OCR or coordinates are used,
+restrict them to a local, non-wagering test fixture or demo screen.
+Never replay coordinates against a live gambling game, payment flow or
+other financial-action surface. - Make test failures explicit; do not
+silently redirect or claim success. - Keep user-visible overlays and
+ordinary app controls stable during navigation and UI state changes.
+
+8.  REQUIRED DIAGNOSTIC LOGGING Add structured logs for:
+
+-   Setting key and requested value (avoid secrets).
+-   Configuration revision.
+-   Save start, completion and failure.
+-   Read-back value.
+-   Consumer acknowledgement and revision.
+-   Runtime status and status source.
+-   Navigation attempt, source route, destination route and failure
+    reason.
+-   Lifecycle and state-restoration events relevant to a failure.
+
+Do not log passwords, tokens, private user data, payment details or
+sensitive notification contents. Add log levels and avoid excessive
+repeated logging.
+
+9.  TESTS REQUIRED Add or update unit/integration/UI tests for:
+
+-   Every editable setting: change -> save -> read back -> survives app
+    restart.
+-   Defaults initialize missing values but never overwrite an existing
+    custom value.
+-   Save failure never produces a success message.
+-   Slow writes and concurrent updates cannot reorder the final
+    configuration.
+-   Internal consumer acknowledgement matches the current revision.
+-   Stale acknowledgements cannot mark newer settings as applied.
+-   Requested state and observed state remain distinct.
+-   Navigation reaches the intended internal app destination.
+-   Navigation failure is visible and does not silently route to Home.
+-   UI control interaction diagnostics work in a non-wagering test
+    fixture.
+-   Existing unrelated behavior remains unchanged.
+
+10. IMPLEMENTATION RULES
+
+-   Make changes in the actual source files, not only in documentation
+    or mock UI.
+-   Do not replace real persistence with in-memory state.
+-   Do not hardcode success responses.
+-   Do not hide exceptions.
+-   Do not remove existing user customization.
+-   Do not rewrite unrelated modules.
+-   Preserve architecture, naming conventions and dependency versions
+    unless a change is necessary and justified.
+-   Add database migrations if the schema changes.
+-   Keep secrets and private data out of logs.
+-   Do not claim a fix is complete unless the relevant test/build has
+    actually passed.
+
+11. DELIVERABLES Return all of the following:
+
+A. ROOT-CAUSE REPORT For every confirmed issue: - Symptom. - Exact root
+cause. - Exact source file path(s) and relevant class/function/field. -
+Why the current implementation fails. - Risk/impact. - Fix implemented.
+
+B. ISSUE MATRIX Use columns: Problem | Evidence | Root cause |
+Responsible files | Fix | Test result
+
+C. FILE-BY-FILE CHANGELOG For every modified file: - Exact path. -
+Previous behavior. - New behavior. - Reason for change.
+
+D. PATCHED PROJECT Provide a complete corrected ZIP preserving the
+original project structure.
+
+E. VERIFICATION REPORT List exact commands run, build variant, test
+names, pass/fail results and any environment limitations. If Gradle or
+dependencies cannot be downloaded, say BUILD NOT VERIFIED. Do not imply
+compilation succeeded.
+
+F. REMAINING ISSUES Clearly identify anything not fixed, not testable,
+or dependent on external systems.
+
+12. ACCEPTANCE CRITERIA The work is accepted only when:
+
+-   Every editable setting has a traceable end-to-end configuration
+    path.
+-   Custom values survive restart and are not overwritten by defaults.
+-   Success messages correspond to completed persistence.
+-   Internal applied status is distinct from requested settings.
+-   Stale status cannot confirm a newer configuration.
+-   Internal navigation either reaches its intended destination or
+    reports a meaningful error.
+-   Tests cover the failure cases above.
+-   The ZIP contains the actual source changes.
+-   Verification claims match the commands and results.
+
+Start by extracting and inspecting the complete original ZIP. Report
+exact evidence and file paths before changing code. Then implement the
+safe fixes, run the available tests/build, and package the corrected
+project. Do not invent file paths, causes, test results or successful
+fixes.

@@ -1,0 +1,260 @@
+Proper prompt — coordinated fix (Phases 1–4)
+
+Use this as the single source of truth for implementation. Do not rebuild the app. Fix only the authoritative paths named below.
+
+───
+
+CONTEXT
+
+BetManager already has:
+
+• Authoritative progression: BetManagerRepository.getAuthoritativeProgression / saveAuthoritativeProgression (currentStake, consecutiveLosses, recoveryDeficit, version)
+• Win/loss math: StakeCalculator.onWin / onLoss / resolveAuthoritativeRecovery
+• Settlement: AutomationEngine.applyOutcome, recordCurrentCrashAndSettle, resolveVerifiedOutcome, pending settlement list, isStaleSupersededBet
+• ACO: AutoCashOutVerificationManager + AutoCashOutEnforcer in AutoCashOutEnforcer.kt, scheduled from AutomationEngine
+• Session generation: preparationSessionGeneration in AutomationEngine (partially used)
+
+Business rules that must hold after the fix:
+
+1. Every finalized confirmed win clears all previous unrecovered loss debt (not net-profit math).
+2. ACO must run on every game entry, not first-launch only.
+3. Betting is blocked until game identity, session, ACO (ON + exact target), and recovery state are all verified and current.
+4. One coordinated system: recovery version, session generation, and ACO lifecycle must move together so stale jobs cannot undo a newer authoritative state.
+
+───
+
+ERRORS FOUND (exact)
+
+Phase 1 — Win recovery reset
+
+
+ID
+Error
+Why it breaks the rule
+
+R1
+StakeCalculator.onWin always clears deficit, but clear only happens if applyOutcome(won=true) runs and is not rejected
+Misclassified / “stale” wins leave debt
+
+R2
+applyOutcome early-return on alreadyApplied / staleVersionOrEpoch returns previous losses/deficit unchanged
+A real confirmed win can be ignored; debt stays
+
+R3
+Delayed/older loss settlements can still apply after a newer confirmed win if roundEpochId / progressionVersionAtBet / lastConfirmedWin* markers are missing or lag
+Debt reappears after clear
+
+R4
+Init/session restore adopts snapshot losses/deficit into auth when auth looks clean
+Snapshot can resurrect debt after a win already cleared prefs
+
+R5
+No dedicated recovery-generation token tied to confirmed-win clear; only generic progression version + heuristics
+Stale jobs are not hard-invalidated by “win cleared debt at version V”
+
+R6
+resetAfterWin unused in onWin; dead keepElevatedAfterWin in resolveAuthoritativeRecovery
+Mixed intent; risk of elevated stake without active recovery debt
+
+
+
+Phase 2 — ACO on every game entry
+
+
+ID
+Error
+Why it breaks the rule
+
+A1
+Explicit design: “ACO never blocks a qualified bet” (~4510, ~6005)
+Violates required bet gate
+
+A2
+lastSessionVerifiedAco can survive invalidate when clearSessionFallback=false
+Lobby → re-enter can keep stale READY without live switch/target verify
+
+A3
+ACO invalidation keyed to window missing / wrong game / recover — not hard-bound to session generation
+Not every game entry forces full setup
+
+A4
+Config scheduling throttled + conditional; READY may be reused without CONFIGURING→VERIFYING
+First-launch-like behavior; competing/skipped jobs
+
+A5
+Status enum ≠ required lifecycle (UNAVAILABLE / NEEDS_VERIFICATION / CONFIGURING / VERIFYING / READY / FAILED_RETRYABLE)
+No single coordinated ACO state machine
+
+A6
+Risk of treating non-ACO numbers (ribbon/history/balance/stake) as target if scan path is weak
+Wrong READY
+
+
+
+Phase 3 — Session identity
+
+
+ID
+Error
+Why it breaks the rule
+
+S1
+preparationSessionGeneration exists but ACO READY / node refs / verification are not strictly keyed to it
+Stale READY across entries
+
+S2
+No single “generation++ ⇒ cancel obsolete ACO jobs + clear READY + clear coords/nodes” path
+Obsolete config jobs can complete against old session
+
+
+
+Phase 4 — Betting protection
+
+
+ID
+Error
+Why it breaks the rule
+
+B1
+canAutoBet does not require ACO READY + ON + target match
+Bets can fire with ACO off or wrong target
+
+B2
+Recovery stake can be used from stale progression if late loss/win ordering fails
+Wrong stake after a confirmed win
+
+
+
+───
+
+FILES TO CHECK / MODIFY (authoritative only)
+
+Recovery / settlement (Phase 1)
+• app/src/main/java/com/example/data/engine/StakeCalculator.kt — onWin, onLoss, resolveAuthoritativeRecovery
+• app/src/main/java/com/example/data/engine/AutomationEngine.kt — applyOutcome, recordCurrentCrashAndSettle, resolveVerifiedOutcome, isStaleSupersededBet, init session restore (~1021–1090), lastConfirmedWinVersion / lastConfirmedWinEpoch, pending settlement restore
+• app/src/main/java/com/example/data/local/BetManagerRepository.kt — getAuthoritativeProgression, saveAuthoritativeProgression, session snapshot load/save
+• app/src/main/java/com/example/data/engine/BetSequence.kt — only where it reads authoritative recovery for stake (do not invent a second owner)
+• Models: GameSessionModels.kt / progression-related types if snapshot fields are involved
+
+ACO / session / bet gate (Phases 2–4)
+• app/src/main/java/com/example/data/engine/AutoCashOutEnforcer.kt — AutoCashOutVerificationManager (invalidate, hasMatchingSessionVerifiedTarget, READY assignment, target match)
+• app/src/main/java/com/example/data/engine/AutomationEngine.kt — ACO invalidate triggers, maybeScheduleProactiveAutoCashOutConfig, canAutoBet / bet execution path, preparationSessionGeneration
+• app/src/main/java/com/example/service/AccessibilityController.kt, ScreenEarnerAccessibilityService.kt, ScreenMap.kt, AutoTouchDriver.kt, ScanScheduler.kt — only for evidence of ACO switch + ACO input target (no new controller)
+
+Do not create a second recovery manager or second ACO controller.
+Do not clear recovery on place/tap/unconfirmed win.
+Preserve Safety Zone (five confirmed consecutive losses), strategy matching, settlement/duplicate-bet protections, overlay behaviour.
+
+───
+
+CORRECTNESS REQUIRED (coordinated system)
+
+Treat these as invariants. Any fix that violates one is wrong.
+
+C1 — Single recovery authority
+• Only AuthoritativeProgression in the repository is the source of truth for stake, losses, deficit, version.
+• UI state and session snapshot mirror auth; they must never silently become a newer source of debt after a confirmed win has advanced auth.
+
+C2 — Confirmed win is atomic clear
+On finalized confirmed win only, under the same progression lock as applyOutcome:
+
+1. Set consecutiveLosses = 0
+2. Set recoveryDeficit = 0
+3. Set next stake to configured normal base (or post-recovery recalculated base if that path already exists and is intentional)
+4. Clear pending recovery calculations / invalidate prepared recovery stakes
+5. Advance progression version (and treat this version as “debt cleared at V”)
+6. Persist via existing saveAuthoritativeProgression
+7. Update lastConfirmedWinVersion / lastConfirmedWinEpochbefore releasing any path that can apply a loss
+
+Not on: place, successful tap, unconfirmed win, uncertain settlement.
+
+C3 — Stale loss cannot restore debt
+After a confirmed win at version V / epoch E:
+
+• Any settlement whose progressionVersionAtBet &lt; V or roundEpochId &lt; E (or equivalent strict markers) must not write losses/deficit.
+• Restored pending settlements from snapshot must be dropped or marked superseded if a newer confirmed win version exists.
+• Duplicate win settlement must not corrupt progression (idempotent by signature + version).
+
+C4 — Session generation owns ACO + screen verification
+• One authoritative session generation counter (extend existing preparationSessionGeneration if needed).
+• On new game entry (lobby/loading/exit → real game, or new generation):
+
+• Invalidate ACO READY and session-verified ACO fallback for that session
+• Invalidate old screen coordinates / target-node refs
+• Invalidate old game-screen verification
+• Cancel obsolete ACO configuration jobs for previous generation
+
+• Preserve: requested ACO target, strategy config, normal stake settings, recovery settings, statistics.
+
+C5 — ACO lifecycle (explicit)
+States (map existing statuses if needed, but behaviour must match):
+
+UNAVAILABLE → NEEDS_VERIFICATION → CONFIGURING → VERIFYING → READY | FAILED_RETRYABLE
+
+Triggers for NEEDS_VERIFICATION / re-run:
+ automation start; first supported game detection; every lobby→game transition; every new session generation; ACO switch OFF; live target ≠ requested; verification stale/invalid.
+
+On each new session:
+ preserve requested target → invalidate old verification → detect real ACO switch → detect real ACO input → read live target → enable switch if OFF → edit target only if mismatch → re-read → READY only if switch ON and exact requested target → return to betting screen.
+
+• If already ON + target matches → READY without unnecessary rewrite.
+• Never accept ribbon / historical multiplier / balance / stake as ACO target — only ACO input + accessibility/UI evidence.
+• Do not restart ACO on every ordinary scan; only session entry or verified mismatch, with controlled retries.
+
+C6 — Betting gate (all must be true)
+Bet placement allowed only when:
+
+1. Correct game identity confirmed
+2. Current session generation verified
+3. ACO switch ON
+4. Actual ACO target == requested target (READY)
+5. Recovery state finalized and current (no pending clear/race)
+6. Stake calculated from current authoritative progression
+
+No stale ACO READY and no stale recovery stake may authorize a bet.
+ If ACO verification fails → retry safely; no blind clicks / assume success.
+
+C7 — Ordering
+Settlement (including confirmed-win clear) must finish and persist before any subsequent bet path reads recovery for stake.
+ Session generation bump must happen before ACO jobs for the new session start; old jobs must observe generation and abort.
+
+───
+
+IMPLEMENTATION ORDER
+
+1. Phase 1 only — win clear + stale-loss rejection + stop snapshot resurrection after newer win version. Compile/test recovery cases.
+2. Phase 2 + 3 — session-generation-bound ACO lifecycle + invalidate on every game entry.
+3. Phase 4 — wire bet gate to ACO READY + recovery current.
+4. Test both recovery and ACO suites together.
+
+───
+
+REQUIRED TESTS (must pass; report actual results)
+
+Recovery
+1. Debt present → confirmed win → deficit and losses zero; next bet uses normal base.
+2. Delayed old loss after that win does not restore debt.
+3. Duplicate winning settlement does not corrupt progression.
+4. Unconfirmed win does not clear debt.
+
+ACO
+1. First game entry runs setup.
+2. Exit lobby → re-enter → fresh verification/setup.
+3. ON + correct target → no unnecessary edit.
+4. Wrong target corrected; OFF enabled.
+5. Ribbon/history numbers never become ACO target.
+6. Failed setup retries safely; betting blocked until READY.
+7. Repeated scans do not spawn competing setup jobs for the same generation.
+
+───
+
+DELIVERABLE FORMAT
+
+For each phase report:
+
+• Root cause (file + method + why)
+• Exact files/methods changed
+• How invariants C1–C7 are satisfied
+• Test results (pass/fail per case above)
+
+Do not claim success without verification. Do not rebuild the application.

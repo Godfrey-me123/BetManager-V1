@@ -276,14 +276,14 @@ class StepwiseBetPipelineAndAcoFallbackTest {
         assertTrue(engine.verifyAndConfigureAutoCashOutNow())
         assertEquals(AutoCashOutConfigStatus.READY, engine.state.value.gameAutoCashOutStatus)
 
-        // Subsequent round: ACO re-check becomes unreadable (low OCR confidence), but session already verified 2.00x
+        // Subsequent round: ACO re-check becomes unreadable (low OCR confidence) -> betting MUST be blocked (Invariant C6)
         platform.lowConfidenceAco = true
         platform.acoState = SwitchState.UNREADABLE
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(2_000L))
 
-        assertEquals(1, platform.betClickCount)
-        assertEquals("50.00", platform.lastClickedStake)
+        assertEquals("Transient unreadable ACO must block auto-betting until re-verified READY", 0, platform.betClickCount)
+        assertTrue(engine.state.value.gameAutoCashOutStatus != AutoCashOutConfigStatus.READY)
     }
 
     @Test
@@ -334,8 +334,8 @@ class StepwiseBetPipelineAndAcoFallbackTest {
         engine.start()
         engine.handleScreenEvent(platform.buildMap(1_000L))
 
-        assertEquals("Bet must proceed immediately without being blocked by ACO OFF", 1, platform.betClickCount)
-        assertEquals("50.00", platform.lastClickedStake)
+        assertEquals("Bet must be blocked when Game ACO is OFF / not READY (Invariant C6)", 0, platform.betClickCount)
+        assertTrue(engine.state.value.gameAutoCashOutStatus != AutoCashOutConfigStatus.READY)
     }
 
     @Test
@@ -380,8 +380,7 @@ class StepwiseBetPipelineAndAcoFallbackTest {
                 baseStake = 50.0,
                 autoBalanceBaseStakeEnabled = false,
                 bettingMode = BettingMode.BET_EVERY_ROUND,
-                gameAutoCashOutEnabled = true,
-                gameAutoCashOutTarget = 2.00
+                gameAutoCashOutEnabled = false
             )
         )
         platform.phase = GamePhase.BETTING_OPEN

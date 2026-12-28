@@ -424,15 +424,15 @@ class PostCashOutRoundLockTest {
         engine.handleScreenEvent(platform.buildMap(2000L))
 
         val authDuringFlight = repository.getAuthoritativeProgression(20.0)
-        assertEquals(0.0, authDuringFlight.recoveryDeficit, 0.01)
-        assertEquals(20.0, authDuringFlight.currentStake, 0.01)
+        assertEquals(40.0, authDuringFlight.recoveryDeficit, 0.01)
+        assertEquals(40.0, authDuringFlight.currentStake, 0.01)
         assertEquals(authDuringFlight.currentStake, engine.state.value.currentStake, 0.01)
         assertEquals("Stake field must NOT be edited when game prevents editing in flight", 0, platform.setTextAttemptCount)
         assertEquals("No second bet may be placed during remaining flight", 1, platform.betClickCount)
         assertEquals(RoundTransitionStage.CASHED_OUT_PLANE_IN_FLIGHT, engine.state.value.roundTransitionStage)
 
         // When game DOES permit safe pre-editing during flight, stake is pre-edited without betting
-        platform.currentFieldText = "40.00" // force mismatch to verify safe pre-edit runs
+        platform.currentFieldText = "80.00" // force mismatch to verify safe pre-edit runs
         platform.stakeEditableInFlight = true
         platform.exposeEnabledBetButtonDuringFlight = true
         val preEditDone = CountDownLatch(1)

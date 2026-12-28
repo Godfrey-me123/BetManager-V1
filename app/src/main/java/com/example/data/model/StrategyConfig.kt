@@ -20,6 +20,12 @@ enum class BettingMode {
     USE_STRATEGY_RULES
 }
 
+enum class CashOutMode(val label: String, val shortLabel: String) {
+    GAME_ACO("Game Auto Cash Out", "Game ACO"),
+    TIMED("Timed Cash Out", "Timed"),
+    MANUAL("Manual only", "Manual")
+}
+
 enum class StrategyCategory(val title: String) {
     STANDARD_RECOVERY("Standard Recovery Strategies"),
     MULTIPLIER_WAIT("Multiplier-Range Waiting Strategies"),
@@ -184,7 +190,7 @@ data class StrategyConfig(
     val minFlightTimeBeforeCashOutMs: Long = 1200L,
     val maxBetRetries: Int = 2,
     val retryDelayMs: Long = 350L,
-    val bettingWindowExpiryMs: Long = 6000L,
+    val bettingWindowExpiryMs: Long = 10_000L,
     val dismissKeyboardBeforeBet: Boolean = true,
     val verifyStakeReadBack: Boolean = true,
     val verifyButtonStateBeforeAction: Boolean = true,
@@ -252,6 +258,18 @@ data class StrategyConfig(
         AfterLossMode.DOUBLE -> StakeProgressionMode.DOUBLE_AMOUNT
         AfterLossMode.ADD -> StakeProgressionMode.ADD_AMOUNT
         AfterLossMode.KEEP -> StakeProgressionMode.DISABLED
+    }
+
+    fun resolvedCashOutMode(): CashOutMode = when {
+        gameAutoCashOutEnabled -> CashOutMode.GAME_ACO
+        timedAutoCashOutEnabled -> CashOutMode.TIMED
+        else -> CashOutMode.MANUAL
+    }
+
+    fun withCashOutMode(mode: CashOutMode): StrategyConfig = when (mode) {
+        CashOutMode.GAME_ACO -> copy(gameAutoCashOutEnabled = true, timedAutoCashOutEnabled = false)
+        CashOutMode.TIMED -> copy(gameAutoCashOutEnabled = false, timedAutoCashOutEnabled = true)
+        CashOutMode.MANUAL -> copy(gameAutoCashOutEnabled = false, timedAutoCashOutEnabled = false)
     }
 
     fun getRuleConfigs(): List<StrategyRuleConfig> = deserializeRuleConfigs(ruleConfigsJson)

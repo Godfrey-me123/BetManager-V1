@@ -1,0 +1,129 @@
+## Real causes of “Bet already active for this round”
+
+Nothing on the **visible** game screen has to be wrong. The block is almost always **in-memory engine state**, not a real bet on the table.
+
+The message is raised when **any** of these is true for the current `roundKey`:
+
+| Internal flag | Meaning | Visible on game? |
+|---|---|---|
+| `activeBet != null` | Engine still thinks a bet is live | Not necessarily |
+| `lockedRoundKey == roundKey` | Round was locked after a confirmed or **uncertain** tap | No |
+| `lastBetTapRoundKey == roundKey` | A tap was recorded for this round key | No |
+| `roundKey in roundBetAcceptedSignatures` | Round marked “accepted” | No |
+| `pendingSettlementBets` entry for this `roundKey` | Unsettled / uncertain pending | No |
+| `isBetActionPending` / `isBetExecutionQueuedOrRunning` | Execute path still flagged (up to ~10s) | No |
+| `map.cancelButton` / `map.cashOutButton` in scan | Accessibility/OCR **thinks** cancel/cashout exists | May be false positive |
+
+You can have a clean Bet button and still be blocked.
+
+---
+
+### 1. Uncertain tap locks the round (main cause)
+
+After ACO + stake, if the Bet tap is treated as **TAP_UNCERTAIN** (dispatch delayed / confirmation timeout / phase already `IN_FLIGHT`), the engine does:
+
+- `lockedRoundKey = roundKey`
+- `lastBetTapRoundKey = roundKey`
+- `roundBetAcceptedSignatures.add(roundKey)`
+- `upsertPendingBet(... isTapUncertain = true ...)`
+
+There is **no real bet**, but every later path (auto bet, quick/floating hand, retry) hits:
+
+`hasActiveBet || handLockedForRound` → **“Bet already active for this round”**
+
+That is why stake/ACO can finish and the bet still never runs cleanly.
+
+---
+
+### 2. `roundKey` often does not change when a new round starts
+
+```kotlin
+computeRoundKey(map) = "${pkg}_${gameId}_rnd_$roundEpochCounter"
+```
+
+It is **not** taken from the game UI. It only changes when `roundEpochCounter` increments.
+
+Epoch advances only on specific transitions (`transitionedToNewBettingRound`, recovered round end, post-cashout unlock, or “clean unambiguous open”).
+
+If phase detection misses flight → open, or recovery/post-cashout flags stay set (`postCashOutFlightActive` / `postCashOutRoundEndedAwaitingOpen`), the epoch **never moves**. Same `roundKey` → same lock forever, even on a fresh betting window with nothing on screen.
+
+---
+
+### 3. Ghost clear does not always clear the thing that blocks
+
+`clearGhostBetLockIfIdle` only runs when:
+
+- `gameWindowFound`
+- `activeBet == null`
+- `!isBetActionPending`
+- no cancel / cashout / live multiplier in the **scan**
+- `phase == BETTING_OPEN`
+- Bet button not labeled cancel/cash
+
+Then it still **refuses** to clear if any pending for this round is treated as “real”:
+
+- not marked uncertain, or  
+- balance looks deducted (OCR/balance noise), or  
+- any observed outcome fields set  
+
+`hasPendingBetForRound` counts **all** unsettled pending, including pure uncertain. So the pre-execute guard can still block even when the UI is idle.
+
+If OCR once mis-reads balance drop or a false cancel/cashout, clear is skipped and the lock sticks.
+
+---
+
+### 4. Why stake edit / recovery / quick bet also fail
+
+Same lock set is shared:
+
+- **Auto bet** – pre-execute guard uses `hasPendingBetForRound` + `lockedRoundKey` + `lastBetTapRoundKey` + `isBetActionPending`
+- **Quick / floating BET** – same: `currentRoundUnsettledLock` + `lockedRoundKey` → “Bet already active for current round”
+- **Stake edit** – not locked by `lockedRoundKey` itself, but:
+  - `isBetActionPending` / queued execution can make stake sync **yield**
+  - recovery / “game missing” paths compete with the same session state
+  - retries after uncertain lock never get a clean ownership window
+
+So one uncertain lock blocks the whole pipeline, not only the final Bet tap.
+
+---
+
+### 5. False scan indicators (even with “nothing visible”)
+
+Engine trusts the last `ScreenMap`:
+
+- phantom `cancelButton` / `cashOutButton` (WebView/OCR)
+- sticky `liveMultiplier`
+- wrong `phase` (still `IN_FLIGHT` / not `BETTING_OPEN`)
+
+Any of these:
+
+- skip ghost clear  
+- set `hasActiveOrCurrentPending`  
+- block epoch advance  
+
+Again: nothing real on the table is required.
+
+---
+
+## What is *not* the usual cause
+
+- Overlay covering the Bet button (you already ruled that out)
+- ACO still configuring (that is a different message: “Auto Cash Out not READY”)
+- A real live bet with Cancel/Cash Out you can see
+
+---
+
+## Bottom line
+
+**Root cause:** after a partial/uncertain bet attempt (or a stuck epoch), the engine keeps  
+`lockedRoundKey` + pending uncertain + sometimes a non-advancing `roundEpochCounter`.  
+
+The UI is idle, but internal state still says “this round already has a bet,” so stake/recovery/quick bet/auto bet all refuse with **“Bet already active for this round.”**
+
+The fix has to:
+
+1. Not treat pure uncertain pending as a hard permanent lock when Bet is enabled and idle.  
+2. Advance or rotate `roundKey` when a new clean `BETTING_OPEN` is proven.  
+3. Clear `lockedRoundKey` / `lastBetTapRoundKey` / uncertain pending when there is no confirmed deduction and no cancel/cashout on a stable open window.  
+
+I can write a minimal fix prompt or patch only this path next if you want.

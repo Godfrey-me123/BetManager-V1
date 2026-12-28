@@ -247,6 +247,8 @@ class BetManagerRepository(
                 .remove(KEY_RECOVERY_DEFICIT_EXACT)
                 .remove(KEY_PROGRESSION_VERSION)
                 .remove(KEY_PROGRESSION_UPDATED_AT)
+                .remove(KEY_LAST_CONFIRMED_WIN_VERSION)
+                .remove(KEY_LAST_CONFIRMED_WIN_EPOCH)
                 .remove(KEY_RECOVERY_OWNER_ID)
                 .remove(KEY_RECOVERY_RULE_DB_ID)
                 .remove(KEY_RECOVERY_OWNER_NAME)
@@ -285,9 +287,13 @@ class BetManagerRepository(
     }
 
     fun saveGameSessionSnapshot(snapshot: GameSessionSnapshot) {
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_GAME_SESSION_SNAPSHOT, snapshot.toJsonString())
-            .apply()
+        if (snapshot.intentionallyStopped || !snapshot.sessionActive) {
+            editor.commit()
+        } else {
+            editor.apply()
+        }
     }
 
     fun clearGameSessionSnapshot() {
@@ -331,17 +337,27 @@ class BetManagerRepository(
         )
     }
 
+    fun getLastConfirmedWinVersion(): Long = synchronized(progressionPrefsLock) {
+        prefs.getLong(KEY_LAST_CONFIRMED_WIN_VERSION, 0L).coerceAtLeast(0L)
+    }
+
+    fun getLastConfirmedWinEpoch(): Long = synchronized(progressionPrefsLock) {
+        prefs.getLong(KEY_LAST_CONFIRMED_WIN_EPOCH, 0L).coerceAtLeast(0L)
+    }
+
     fun saveAuthoritativeProgression(
         currentStake: Double,
         consecutiveLosses: Int,
-        recoveryDeficit: Double = 0.0
+        recoveryDeficit: Double = 0.0,
+        markConfirmedWinClear: Boolean = false,
+        confirmedWinEpoch: Long = 0L
     ): AuthoritativeProgression = synchronized(progressionPrefsLock) {
         val safeStake = com.example.data.engine.StakeCalculator.roundCurrency(currentStake.coerceAtLeast(0.01))
         val safeLosses = consecutiveLosses.coerceAtLeast(0)
         val safeDeficit = com.example.data.engine.StakeCalculator.roundCurrency(recoveryDeficit.coerceAtLeast(0.0))
         val nextVersion = prefs.getLong(KEY_PROGRESSION_VERSION, 0L) + 1L
         val nowMs = System.currentTimeMillis()
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_CURRENT_STAKE_EXACT, safeStake.toString())
             .putFloat(KEY_CURRENT_STAKE, safeStake.toFloat())
             .putInt(KEY_CONSECUTIVE_LOSSES, safeLosses)
@@ -349,7 +365,15 @@ class BetManagerRepository(
             .putFloat(KEY_RECOVERY_DEFICIT, safeDeficit.toFloat())
             .putLong(KEY_PROGRESSION_VERSION, nextVersion)
             .putLong(KEY_PROGRESSION_UPDATED_AT, nowMs)
-            .commit()
+        if (markConfirmedWinClear) {
+            val prevWinVer = prefs.getLong(KEY_LAST_CONFIRMED_WIN_VERSION, 0L)
+            val prevWinEpoch = prefs.getLong(KEY_LAST_CONFIRMED_WIN_EPOCH, 0L)
+            editor.putLong(KEY_LAST_CONFIRMED_WIN_VERSION, maxOf(prevWinVer, nextVersion))
+            if (confirmedWinEpoch > 0L) {
+                editor.putLong(KEY_LAST_CONFIRMED_WIN_EPOCH, maxOf(prevWinEpoch, confirmedWinEpoch))
+            }
+        }
+        editor.commit()
         AuthoritativeProgression(
             currentStake = safeStake,
             consecutiveLosses = safeLosses,
@@ -594,6 +618,12 @@ class BetManagerRepository(
         _gameExitAlarmFlow.value = enabled
     }
 
+    fun isAppExited(): Boolean = prefs.getBoolean(KEY_APP_EXITED, false)
+
+    fun setAppExited(exited: Boolean) {
+        prefs.edit().putBoolean(KEY_APP_EXITED, exited).commit()
+    }
+
     fun startOfTodayMs(): Long {
         return Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
@@ -691,6 +721,8 @@ class BetManagerRepository(
         private const val KEY_RECOVERY_DEFICIT_EXACT = "recovery_deficit_exact"
         private const val KEY_PROGRESSION_VERSION = "progression_version"
         private const val KEY_PROGRESSION_UPDATED_AT = "progression_updated_at"
+        private const val KEY_LAST_CONFIRMED_WIN_VERSION = "last_confirmed_win_version"
+        private const val KEY_LAST_CONFIRMED_WIN_EPOCH = "last_confirmed_win_epoch"
         private const val KEY_RECOVERY_OWNER_ID = "continuous_recovery_owner_id"
         private const val KEY_RECOVERY_RULE_DB_ID = "continuous_recovery_rule_db_id"
         private const val KEY_RECOVERY_OWNER_NAME = "continuous_recovery_owner_name"
@@ -723,5 +755,6 @@ class BetManagerRepository(
         private const val KEY_STOPPED_INVALID_BALANCE_REASON = "stopped_invalid_balance_reason"
         private const val KEY_ROI_PREFIX = "calibrated_norm_roi_"
         private const val KEY_AUTO_TAB_SWITCH_ENABLED = "auto_tab_switch_enabled"
+        private const val KEY_APP_EXITED = "app_intentionally_exited"
     }
 }

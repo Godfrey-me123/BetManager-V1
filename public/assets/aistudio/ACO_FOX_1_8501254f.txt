@@ -1,0 +1,202 @@
+BETMANAGER — PRIORITY ACO ENFORCEMENT AND BLOCKER REMOVAL
+Inspect the existing project and implement this directly. Do not rebuild the app, create a second automation controller, or replace working systems unnecessarily.
+1. MAIN REQUIREMENT
+ACO setup must have priority whenever the actual game UI is detected.
+Required behaviour:
+• Whenever the game UI is detected, immediately check the game's built-in Auto Cash Out configuration.
+• If Auto Cash Out is OFF, turn it ON.
+• If the target is missing, incorrect, or not verified, configure it using the user's saved ACO target.
+• If the user manually turns the game's ACO switch OFF, detect this and turn it back ON.
+• If the user changes the target, detect the mismatch and restore the configured target.
+• If the user exits to the lobby and returns, detect the game UI again and configure and verify ACO.
+• Continue checking every 2 seconds until ACO is confirmed correctly configured.
+• Never stop retrying merely because a previous attempt failed.
+• Once configured, continue checking the actual switch and target every 2 seconds while the game UI remains active. Do not unnecessarily rewrite a target that is already correct.
+ACO must not depend on the user pressing Start again.
+2. REMOVE THE EXISTING ACO BLOCKERS
+Inspect and correct these existing areas:
+AutomationEngine.kt
+• maybeScheduleProactiveAutoCashOutConfig()
+• start()
+• reconcileTimedCashOutForMap()
+• Existing reconnect, game-entry, and recovery lifecycle handlers.
+AutoCashOutEnforcer.kt
+• evaluateLiveScan()
+• ACO detection, calibration, switch identification, target-field identification, configuration, and verification paths.
+GameSessionRecoveryManager.kt
+• Recovery-state transitions and game-return handling.
+AccessibilityController.kt
+• Accessibility reconnection and screen-scanning lifecycle.
+ScreenEarnerAccessibilityService.kt
+• Game UI detection, accessibility events, and screen-return detection.
+Remove the following ACO-specific blockers:
+1. Do not skip ACO configuration because isInRecoveryFlow is true.
+2. Do not skip ACO configuration because justRecoveredGame is true.
+3. Do not allow a pending bet action or running bet action to permanently prevent ACO setup.
+4. Do not let sequenceMutex indefinitely delay ACO configuration.
+5. Do not let a temporary cashOutMutex or other automation lock permanently disable ACO setup.
+6. Do not treat an incomplete accessibility tree as proof that ACO controls do not exist.
+7. Do not treat one failed OCR scan as permanent calibration failure.
+8. Do not use stale screen coordinates after a lobby transition, orientation change, or changed game layout.
+9. Do not require manual Start after returning to an already active game.
+10. Do not allow an old failed ACO attempt to prevent a new attempt.
+ACO configuration must have priority over ordinary betting operations.
+3. PRIORITY AND ACTION COORDINATION
+Use the existing central AutomationEngine.
+Implement a priority-based action coordinator:
+1. Detect the game UI.
+2. Check whether ACO is correctly configured.
+3. If not configured, temporarily pause new stake editing and new bet-click operations.
+4. Give ACO exclusive access to the necessary screen interaction.
+5. Detect the actual ACO switch and target field.
+6. Enable the switch if OFF.
+7. Set the configured target if incorrect.
+8. Read back and verify both switch state and target value.
+9. Release the ACO interaction lock.
+10. Resume the normal betting pipeline when its other safety checks pass.
+Do not let bet automation and ACO configuration issue conflicting screen taps.
+Do not cancel an active bet or settlement process simply to configure ACO. Coordinate the screen interaction safely and give ACO priority as soon as the screen can be used.
+A failed ACO attempt must not permanently disable betting or ACO retries.
+4. CONTINUOUS TWO-SECOND ACO MONITOR
+Implement one lifecycle-managed ACO monitor using the existing engine.
+While the game UI is detected:
+• Scan every 2 seconds.
+• Check whether the actual game ACO switch is ON.
+• Check whether the actual target matches the configured target.
+• If either is incorrect, immediately schedule correction.
+• If controls cannot be located, refresh accessibility nodes and OCR evidence, recalibrate the relevant region, and retry.
+• After every successful correction, perform a fresh verification scan.
+• Keep monitoring until the game UI is no longer detected.
+Important:
+• Do not create multiple polling loops.
+• Do not launch overlapping ACO configuration jobs.
+• Do not create a new controller that competes with AutomationEngine.
+• Cancel or suspend the monitor only when the game UI is genuinely absent or the application service is stopped.
+• Restart the monitor automatically when the game UI returns.
+• A temporary scan failure must not terminate the monitor.
+The 2-second interval is for checking and retry scheduling, not permission to issue repeated blind taps.
+5. MANUAL SWITCH-OFF MUST BE CORRECTED
+The game's ACO switch is not allowed to remain OFF while the game UI is active and the user's ACO configuration is enabled in BetManager.
+If the user manually switches it OFF:
+• Detect the OFF state on the next scan.
+• Re-enable it.
+• Verify that it is ON.
+• Restore the configured target if necessary.
+Do not interpret the manually switched-OFF state as a permanent user request to disable BetManager's ACO enforcement.
+Use the existing saved target setting. Do not invent a new target or silently change the user's configured value.
+6. FIX DETECTION AND CALIBRATION FAILURES
+Use the existing hybrid detection architecture:
+• Accessibility/UI tree.
+• OCR.
+• Visual evidence.
+• Calibrated screen regions.
+• Fresh screen bounds.
+If one detection method fails, try the other available methods.
+When the screen layout changes:
+• Recalculate screen bounds.
+• Refresh accessibility nodes.
+• Re-detect the ACO switch.
+• Re-detect the actual target input.
+• Recalibrate only when necessary.
+Distinguish clearly between:
+• ACO switch not found.
+• ACO switch found but OFF.
+• Target field not found.
+• Target field found but value incorrect.
+• Configuration action failed.
+• Configuration succeeded but verification is pending.
+• ACO fully verified.
+Do not display ACO needs fix as a generic final state while the automatic retry system is still working. Show the actual reason and whether another retry is scheduled.
+Never report ACO READY until the actual switch and target have both been verified.
+7. TIMED CASH OUT MUST NOT BREAK
+Preserve the existing distinction between built-in game ACO and BetManager's internal Timed Cash Out.
+Do not allow both systems to execute competing cashout clicks.
+Fix the existing timed cashout retry defects:
+• Temporary recovery conflicts must not permanently invalidate a round.
+• Temporary ACO configuration conflicts must not permanently invalidate a round.
+• Bet-action conflicts must be retryable.
+• cashOutMutex.tryLock() failure must schedule a safe retry instead of permanently cancelling the round.
+• Temporary screen-scan failures must be retryable.
+• A rejected click must not leave cashOutRequested permanently claimed.
+• Do not set dispatchAttempted or cashOutRequested so early that a temporary failure prevents another attempt.
+Preserve the original countdown deadline during temporary interruptions. Do not restart the full configured delay after every scan failure or accessibility interruption.
+Every retry must verify:
+• Same active bet and round.
+• Round still IN_FLIGHT.
+• Cash Out has not already been executed.
+• Correct game and platform.
+• Actual Cash Out control is available.
+• Built-in ACO has not already taken control.
+Keep exactly-once execution after a successful cashout. Never click blindly or cash out a different round.
+8. GAME EXIT AND RETURN
+On every confirmed game return:
+1. Detect the game UI.
+2. Resume the existing engine idempotently if it was paused for a game transition.
+3. Immediately inspect ACO.
+4. Re-detect the switch and target using fresh screen evidence.
+5. Enable and configure ACO if necessary.
+6. Verify the actual result.
+7. Restore the remaining normal automation lifecycle.
+8. Resume betting only after the relevant betting safety checks pass.
+This must work even when the accessibility service never disconnected during the lobby transition.
+Do not require manual dragging of the hand, manual Start, or restarting BetManager.
+Do not automatically restart after an intentional user Stop.
+9. LOGGING AND TESTS
+Add clear logs for:
+• Game UI detected.
+• ACO monitor scan.
+• ACO switch state.
+• Target value detected.
+• ACO blocker detected.
+• Which operation currently owns the screen interaction.
+• ACO priority granted.
+• ACO configuration attempt.
+• ACO verification result.
+• Retry reason and next retry.
+• Game exit and return.
+• Timed Cash Out retry or permanent cancellation reason.
+Add or update tests covering:
+1. ACO setup when recovery is active.
+2. ACO setup while a bet action is pending.
+3. ACO setup while a bet action is running.
+4. ACO setup after lobby return without accessibility disconnection.
+5. ACO setup after accessibility reconnection.
+6. User manually switches ACO OFF.
+7. User manually changes the ACO target.
+8. ACO controls temporarily missing from the accessibility tree.
+9. OCR temporarily failing.
+10. Calibration becoming stale after a screen-layout change.
+11. ACO monitor retrying every 2 seconds without overlapping jobs.
+12. Timed Cash Out retrying after temporary mutex contention.
+13. Timed Cash Out surviving temporary recovery and ACO configuration conflicts.
+14. No duplicate ACO clicks or duplicate cashout execution.
+15. Intentional Stop remaining respected.
+10. STRICT PRESERVATION RULES
+Do not:
+• Rebuild the project.
+• Change the package name.
+• Replace the existing AutomationEngine with another controller.
+• Remove Safety Zone or recovery logic.
+• Remove bet settlement verification.
+• Remove duplicate-bet protection.
+• Remove stake validation.
+• Allow bets while ACO setup owns the screen.
+• Make blind screen taps.
+• Mark ACO READY without verification.
+• Introduce fake success states, TODOs, placeholders, or disconnected controls.
+• Break existing BetPawa, Betway, or other supported game integrations.
+11. IMPLEMENTATION AND DELIVERY
+First inspect the existing implementation and identify every ACO scheduling guard, lifecycle blocker, lock conflict, and permanent retry cancellation.
+Then implement the changes in the existing files and methods.
+Compile the Android project. Run the relevant existing and new tests. Fix any regressions introduced by the changes.
+At completion, report:
+• Exact files changed.
+• Exact blockers removed.
+• How the 2-second monitor works.
+• How ACO gets priority over bet operations.
+• How game return triggers ACO setup.
+• How manual switch-off is corrected.
+• How timed cashout retries work.
+• Tests passed and failed.
+• Build result.
+Do not claim completion for anything that was not implemented, compiled, and tested.

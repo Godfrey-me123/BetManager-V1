@@ -513,4 +513,191 @@ class BackgroundPreEditHandoverTest {
         assertEquals("40.00", platform.currentFieldText)
         assertTrue(platform.recordedOperations.contains("CLICK_BET_BUTTON:40.00"))
     }
+
+    // 8. Identical active pre-edit is retained across rapid scans rather than cancelled and restarted.
+    @Test
+    fun identicalInFlightPreEdit_isRetainedAcrossRapidScans() = runBlocking {
+        startEngineWithConfig(
+            StrategyConfig(
+                baseStake = 30.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                afterLoss = AfterLossMode.DOUBLE
+            )
+        )
+        platform.currentFieldText = "10.00"
+        val setTextStarted = CountDownLatch(1)
+        val releaseSetText = CountDownLatch(1)
+        val setTextCount = AtomicInteger(0)
+        platform.onBeforeSetText = { written ->
+            if (written == "30.00") {
+                setTextCount.incrementAndGet()
+                setTextStarted.countDown()
+                releaseSetText.await(1500, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertTrue(setTextStarted.await(2, TimeUnit.SECONDS))
+
+        // Rapid identical scans while pre-edit is in progress must NOT cancel and restart it.
+        engine.handleScreenEvent(platform.buildMap(1100L))
+        engine.handleScreenEvent(platform.buildMap(1200L))
+        engine.handleScreenEvent(platform.buildMap(1300L))
+        delay(50L)
+
+        releaseSetText.countDown()
+        delay(150L)
+
+        assertEquals(
+            "Idempotent active pre-edit must execute setText once across identical scans",
+            1,
+            setTextCount.get()
+        )
+        assertEquals("30.00", platform.currentFieldText)
+    }
+
+    // 9. A cancelled/yielded pre-edit is not blocked for 700ms on the next eligible scan.
+    @Test
+    fun cancelledPreEdit_retriesImmediatelyWithoutSuppression() = runBlocking {
+        startEngineWithConfig(
+            StrategyConfig(
+                baseStake = 25.0,
+                bettingMode = BettingMode.USE_STRATEGY_RULES,
+                afterLoss = AfterLossMode.DOUBLE
+            )
+        )
+        platform.currentFieldText = "10.00"
+        val firstAttemptBlocked = CountDownLatch(1)
+        val allowFirstToFinish = CountDownLatch(1)
+        val secondAttemptDone = CountDownLatch(1)
+        val setTextAttempts = AtomicInteger(0)
+
+        platform.onBeforeSetText = { written ->
+            if (written == "25.00" && setTextAttempts.incrementAndGet() == 1) {
+                firstAttemptBlocked.countDown()
+                allowFirstToFinish.await(1500, TimeUnit.MILLISECONDS)
+            }
+        }
+        platform.onAfterSetText = { written ->
+            if (written == "25.00" && setTextAttempts.get() >= 2) {
+                secondAttemptDone.countDown()
+            }
+        }
+
+        // Start first pre-edit in CRASHED phase, wait until inside setText, then abort via background exit
+        platform.phase = GamePhase.CRASHED
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertTrue(firstAttemptBlocked.await(2, TimeUnit.SECONDS))
+
+        // Simulate leaving game window briefly (triggers cancelActivePreEdit in PostScanAction.None / Reconnect)
+        val exitMap = ScreenMap(
+            timestampMs = 1100L,
+            packageName = "com.sec.android.app.launcher",
+            gameName = "Home",
+            phase = GamePhase.UNKNOWN,
+            viewportBounds = RectBounds(0, 0, 1080, 1920)
+        )
+        engine.handleScreenEvent(exitMap)
+        allowFirstToFinish.countDown()
+        delay(40L)
+
+        // Reset field text (first attempt was interrupted before valid commit) and return within 150ms (< 700ms)
+        platform.currentFieldText = "10.00"
+        platform.phase = GamePhase.CRASHED
+        engine.handleScreenEvent(platform.buildMap(1200L))
+
+        assertTrue(
+            "Cancelled pre-edit should retry immediately without 700ms suppression",
+            secondAttemptDone.await(2, TimeUnit.SECONDS)
+        )
+        assertEquals("25.00", platform.currentFieldText)
+    }
+
+    // 10. Matching active recovery pre-edit is awaited (never cancelled/restarted) and reused for the bet.
+    @Test
+    fun matchingActiveRecoveryPreEdit_finishesAndIsReusedWithoutDuplicateWrite() = runBlocking {
+        repository.saveAuthoritativeProgression(40.0, consecutiveLosses = 1, recoveryDeficit = 20.0)
+        startEngineWithConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                afterLoss = AfterLossMode.DOUBLE
+            )
+        )
+        platform.currentFieldText = "10.00"
+        val preEditStarted = CountDownLatch(1)
+        val allowPreEditComplete = CountDownLatch(1)
+        val setTextCount = AtomicInteger(0)
+        platform.onBeforeSetText = { written ->
+            if (written == "40.00") {
+                setTextCount.incrementAndGet()
+                preEditStarted.countDown()
+                allowPreEditComplete.await(1500, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        // Start recovery pre-edit during IN_FLIGHT for 40.00.
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(1000L))
+        assertTrue(preEditStarted.await(2, TimeUnit.SECONDS))
+
+        // BETTING_OPEN arrives while recovery pre-edit is still running (takes 120ms > old 100ms timeout).
+        platform.phase = GamePhase.BETTING_OPEN
+        val betDeferred = async(Dispatchers.Default) {
+            engine.handleScreenEvent(platform.buildMap(2000L))
+        }
+        delay(120L)
+        allowPreEditComplete.countDown()
+        betDeferred.await()
+
+        assertEquals(
+            "Matching recovery pre-edit must finish once and be reused without duplicate write",
+            1,
+            setTextCount.get()
+        )
+        assertEquals(1, platform.betButtonClickedCount)
+        assertEquals("40.00", platform.currentFieldText)
+        val setIdx = platform.recordedOperations.indexOf("SET_TEXT:40.00")
+        val clickIdx = platform.recordedOperations.indexOf("CLICK_BET_BUTTON:40.00")
+        assertTrue("SET_TEXT:40.00 must complete before CLICK_BET_BUTTON:40.00", setIdx in 0 until clickIdx)
+        assertTrue(
+            "Bet should reuse the finished matching recovery pre-edit fast path",
+            engine.lastBetExecutionTimings?.usedPreparedStakeFastPath == true
+        )
+    }
+
+    // 11. Open betting window past old 7s budget still executes safely when game stays BETTING_OPEN.
+    @Test
+    fun betSequence_neverAbortsOpenWindowAtOld7sBudget() = runBlocking {
+        assertTrue("BetSequence.BUDGET_MS should be >= 12000ms", BetSequence.BUDGET_MS >= 12_000L)
+        assertTrue("Default bettingWindowExpiryMs should be >= 10000ms", StrategyConfig().bettingWindowExpiryMs >= 10_000L)
+
+        var clockMs = 10_000L
+        val sequence = BetSequence(
+            driver = driver,
+            scheduler = scheduler,
+            timeProvider = { clockMs },
+            authoritativeProgressionProvider = {
+                com.example.data.local.AuthoritativeProgression(currentStake = 20.0, consecutiveLosses = 0, recoveryDeficit = 0.0, version = 1L)
+            }
+        )
+        platform.currentFieldText = "20.00"
+        platform.phase = GamePhase.BETTING_OPEN
+        // Simulate 8s delay between ownership acquisition and pre-bet execution while window remains open
+        val acquiredAt = clockMs
+        clockMs += 8_000L
+        val result = sequence.execute(
+            config = StrategyConfig(baseStake = 20.0),
+            stake = 20.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = StrategyDecision(true, "BudgetTest", "Matched"),
+            ownershipAcquiredAtMs = acquiredAt
+        )
+        assertTrue("Open betting window at 8s elapsed should not falsely abort on old 7s budget", result.placed)
+        assertEquals(1, platform.betButtonClickedCount)
+    }
 }

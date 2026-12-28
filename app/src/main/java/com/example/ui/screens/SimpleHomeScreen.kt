@@ -49,9 +49,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.engine.AcoChipState
 import com.example.data.engine.EngineUiState
 import com.example.data.engine.PatternSignalStage
 import com.example.data.engine.StakeCalculator
+import com.example.data.engine.UiPresentationMapper
+import com.example.data.engine.UiSystemState
+import com.example.data.model.CashOutMode
 import com.example.data.model.RoundRecord
 import com.example.data.model.StrategyConfig
 import com.example.ui.components.BmButton
@@ -60,6 +64,12 @@ import com.example.ui.theme.CoralDanger
 import com.example.ui.theme.EmeraldPrimary
 import com.example.ui.theme.GoldAccent
 import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.StateAcoBlue
+import com.example.ui.theme.StateFindingAmber
+import com.example.ui.theme.StateInRoundPurple
+import com.example.ui.theme.StateSafetyRed
+import com.example.ui.theme.StateStoppedGrey
+import com.example.ui.theme.StateWatchingGreen
 
 @Composable
 fun SimpleHomeScreen(
@@ -82,14 +92,60 @@ fun SimpleHomeScreen(
 ) {
     var showClearHistoryDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     var showRestartSessionDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    val cashOutMode = config.resolvedCashOutMode()
+    val acoPresentation = UiPresentationMapper.mapAcoChip(
+        enabled = cashOutMode == CashOutMode.GAME_ACO,
+        status = engineState.gameAutoCashOutStatus,
+        switchState = engineState.gameAutoCashOutState,
+        requestedTarget = engineState.gameAutoCashOutRequestedTarget ?: config.gameAutoCashOutTarget.takeIf { cashOutMode == CashOutMode.GAME_ACO },
+        verifiedTarget = engineState.gameAutoCashOutVerifiedTarget,
+        warning = engineState.gameAutoCashOutWarning
+    )
+    val uiSystemState = UiPresentationMapper.resolveSystemState(
+        serviceConnected = engineState.serviceConnected,
+        isRunning = engineState.isRunning,
+        isAlarmActive = engineState.isAlarmActive,
+        isSafetyStopped = UiPresentationMapper.isSafetyStopped(engineState.monitorStatusLabel, engineState.statusLine),
+        recoveryState = engineState.recoveryState,
+        cashOutMode = cashOutMode,
+        acoChipState = acoPresentation.state,
+        inRound = UiPresentationMapper.isInRound(engineState.phase, engineState.betLifecycleState)
+    )
+    val nowMs = System.currentTimeMillis()
+    val isScanStale = engineState.isRunning && engineState.lastScanAtMs > 0L && (nowMs - engineState.lastScanAtMs) >= 4_000L
+    val scanAgeMs = if (engineState.lastScanAtMs > 0L) (nowMs - engineState.lastScanAtMs).coerceAtLeast(0L) else 0L
+    val debtJustCleared = engineState.debtClearedAtMs > 0L && (nowMs - engineState.debtClearedAtMs) in 0L..12_000L &&
+        engineState.consecutiveLosses == 0 && engineState.recoveryDeficit <= 0.01
+    val shortSubtitle = UiPresentationMapper.resolveShortSubtitle(
+        uiState = uiSystemState,
+        isAlarmActive = engineState.isAlarmActive,
+        activeAlarmTitle = engineState.activeAlarmTitle,
+        acoPresentation = acoPresentation,
+        rawStatusLine = engineState.statusLine,
+        isScanStale = isScanStale,
+        lastScanAgeMs = scanAgeMs,
+        debtJustCleared = debtJustCleared
+    )
+    val recoveryStrip = UiPresentationMapper.buildRecoveryStrip(
+        baseStake = config.baseStake,
+        nextStake = engineState.currentStake,
+        consecutiveLosses = engineState.consecutiveLosses,
+        recoveryDeficit = engineState.recoveryDeficit,
+        currency = engineState.currency,
+        debtJustCleared = debtJustCleared
+    )
     val statusColor by animateColorAsState(
-        targetValue = when {
-            !engineState.serviceConnected -> CoralDanger
-            engineState.isRunning -> EmeraldPrimary
-            else -> GoldAccent
+        targetValue = when (uiSystemState) {
+            UiSystemState.STOPPED -> StateStoppedGrey
+            UiSystemState.FINDING_GAME -> StateFindingAmber
+            UiSystemState.ACO_SETUP -> StateAcoBlue
+            UiSystemState.WATCHING -> StateWatchingGreen
+            UiSystemState.IN_ROUND -> StateInRoundPurple
+            UiSystemState.BLOCKED_SAFETY -> StateSafetyRed
         },
         label = "statusColor"
     )
+    val pillLabel = if (engineState.isAlarmActive) "STOP ALARM" else uiSystemState.label
 
     Box(
         modifier = modifier
@@ -152,13 +208,11 @@ fun SimpleHomeScreen(
                                         .background(statusColor)
                                 )
                                 Text(
-                                    text = when {
-                                        !engineState.serviceConnected -> "Service Off"
-                                        engineState.isRunning -> "Active"
-                                        else -> "Ready"
-                                    },
+                                    text = pillLabel,
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = statusColor
+                                    color = statusColor,
+                                    maxLines = 1,
+                                    modifier = Modifier.testTag("home_primary_status_pill")
                                 )
                             }
                         }
@@ -264,19 +318,98 @@ fun SimpleHomeScreen(
                             .padding(20.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = uiSystemState.label.uppercase(),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = statusColor
+                            )
+                            Text(
+                                text = cashOutMode.shortLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("home_cashout_mode_badge")
+                            )
+                        }
                         Text(
-                            text = "LIVE STATUS",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = engineState.statusLine,
-                            style = MaterialTheme.typography.titleLarge,
+                            text = shortSubtitle,
+                            style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.testTag("home_status_line")
                         )
+
+                        // Shared Recovery Strip: Base -> Next, Losses, Debt (+ Cont. rec. chip beside, never over pattern)
+                        Surface(
+                            color = if (recoveryStrip.debtJustCleared) EmeraldPrimary.copy(alpha = 0.14f)
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (recoveryStrip.debtJustCleared) EmeraldPrimary.copy(alpha = 0.45f)
+                                else if (recoveryStrip.hasDebt) GoldAccent.copy(alpha = 0.45f)
+                                else MaterialTheme.colorScheme.outline
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("home_recovery_strip")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = recoveryStrip.toHomeLine(),
+                                    fontFamily = MonoFontFamily,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (recoveryStrip.debtJustCleared) EmeraldPrimary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (recoveryStrip.debtJustCleared) {
+                                    Surface(
+                                        color = EmeraldPrimary.copy(alpha = 0.18f),
+                                        shape = RoundedCornerShape(50),
+                                        modifier = Modifier.padding(start = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Debt cleared",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = EmeraldPrimary,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                } else if (engineState.continuousRecoveryEnabled) {
+                                    val crColor = if (engineState.isContinuousRecoveryActive) GoldAccent else EmeraldPrimary
+                                    Surface(
+                                        color = crColor.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(50),
+                                        border = BorderStroke(1.dp, crColor.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .padding(start = 6.dp)
+                                            .testTag("continuous_recovery_home_status")
+                                    ) {
+                                        Text(
+                                            text = if (engineState.isContinuousRecoveryActive) "Cont. rec. ON" else "Cont. rec.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = crColor,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -319,8 +452,8 @@ fun SimpleHomeScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = if (config.timedAutoCashOutEnabled) {
-                                            "Floating BET & CASHOUT Hands"
+                                        text = if (cashOutMode == CashOutMode.TIMED) {
+                                            "Floating BET & CASH Hands"
                                         } else {
                                             "Floating BET Hand"
                                         },
@@ -335,7 +468,7 @@ fun SimpleHomeScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (config.timedAutoCashOutEnabled) {
+                                if (cashOutMode == CashOutMode.TIMED) {
                                     Text(
                                         text = engineState.cashOutTargetSummary,
                                         style = MaterialTheme.typography.bodySmall,
@@ -426,155 +559,82 @@ fun SimpleHomeScreen(
                 }
             }
 
-            // Game Auto Cash Out Status & Verification Card
+            // Unified Cash-Out Mode / 4-State ACO Chip Card
             item {
-                val acoState = engineState.gameAutoCashOutState
-                val acoStatus = engineState.gameAutoCashOutStatus
-                val isReady = acoStatus == com.example.data.engine.AutoCashOutConfigStatus.READY ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.TARGET_VERIFIED
-                val isFailed = acoStatus == com.example.data.engine.AutoCashOutConfigStatus.VERIFICATION_FAILED ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.VERIFY_MISMATCH ||
-                    acoState == SwitchState.OFF
-                val isAttention = acoStatus == com.example.data.engine.AutoCashOutConfigStatus.NEEDS_CALIBRATION ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.CONFIGURING ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.TAB_NOT_ACTIVE ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.OVERLAY_OCCLUDED ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.TREE_EMPTY ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.SCAN_LOW_CONFIDENCE ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.SCAN_REQUIRED ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.SWITCH_ENABLED ||
-                    acoStatus == com.example.data.engine.AutoCashOutConfigStatus.ENABLED
-                val bannerBg = when {
-                    isFailed -> CoralDanger.copy(alpha = 0.14f)
-                    isReady -> EmeraldPrimary.copy(alpha = 0.14f)
-                    isAttention -> GoldAccent.copy(alpha = 0.14f)
-                    else -> MaterialTheme.colorScheme.surfaceVariant
+                val (acoBg, acoBorder, acoAccent) = when (acoPresentation.state) {
+                    AcoChipState.OFF -> Triple(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.outline, MaterialTheme.colorScheme.onSurfaceVariant)
+                    AcoChipState.SETUP -> Triple(StateAcoBlue.copy(alpha = 0.12f), StateAcoBlue, StateAcoBlue)
+                    AcoChipState.READY -> Triple(EmeraldPrimary.copy(alpha = 0.14f), EmeraldPrimary, EmeraldPrimary)
+                    AcoChipState.FIX_NEEDED -> Triple(CoralDanger.copy(alpha = 0.14f), CoralDanger, CoralDanger)
                 }
-                val borderColor = when {
-                    isFailed -> CoralDanger
-                    isReady -> EmeraldPrimary
-                    isAttention -> GoldAccent
-                    else -> MaterialTheme.colorScheme.outline
-                }
-                val iconVector = when {
-                    isFailed -> Icons.Filled.Warning
-                    isReady -> Icons.Filled.CheckCircle
+                val iconVector = when (acoPresentation.state) {
+                    AcoChipState.FIX_NEEDED -> Icons.Filled.Warning
+                    AcoChipState.READY -> Icons.Filled.CheckCircle
                     else -> Icons.Outlined.Info
                 }
-                val iconTint = when {
-                    isFailed -> CoralDanger
-                    isReady -> EmeraldPrimary
-                    isAttention -> GoldAccent
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                val reqTargetText = when (cashOutMode) {
+                    CashOutMode.GAME_ACO -> "${com.example.data.engine.AutoCashOutEnforcer.formatTarget(config.gameAutoCashOutTarget)}×"
+                    CashOutMode.TIMED -> "${com.example.data.engine.StakeCalculator.formatStake(config.timedAutoCashOutSeconds)}s"
+                    CashOutMode.MANUAL -> "Manual"
                 }
-                val stateLabel = when (acoState) {
-                    SwitchState.ON -> "ON"
-                    SwitchState.OFF -> "OFF"
-                    SwitchState.UNREADABLE -> "Not Detected"
-                }
-                val reqTargetText = if (config.gameAutoCashOutEnabled) {
-                    "${com.example.data.engine.AutoCashOutEnforcer.formatTarget(config.gameAutoCashOutTarget)}x"
-                } else {
-                    "Off in settings"
-                }
-                val verifiedVal = engineState.gameAutoCashOutVerifiedTarget ?: engineState.gameAutoCashOutTarget
-                val actualTargetText = verifiedVal?.let {
-                    "${com.example.data.engine.AutoCashOutEnforcer.formatTarget(it)}x"
-                } ?: "—"
-                val resultText = engineState.gameAutoCashOutWarning
-                    ?: engineState.gameAutoCashOutMessage
-                    ?: when {
-                        acoState == SwitchState.OFF -> "Game Auto Cash Out switch is OFF in the game."
-                        acoState == SwitchState.ON -> "Game Auto Cash Out is ON."
-                        else -> "Ensure the game betting panel is visible."
-                    }
 
                 Card(
-                    colors = CardDefaults.cardColors(containerColor = bannerBg),
-                    border = BorderStroke(1.5.dp, borderColor),
+                    colors = CardDefaults.cardColors(containerColor = acoBg),
+                    border = BorderStroke(1.5.dp, acoBorder),
                     modifier = Modifier.fillMaxWidth().testTag("auto_cash_out_warning_banner")
                 ) {
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = iconVector,
-                                contentDescription = "Auto Cash Out Status",
-                                tint = iconTint,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "GAME AUTO CASH OUT • ${engineState.gameName.ifBlank { "Game" }}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = iconTint
-                                )
-                                Text(
-                                    text = "Status: ${acoStatus.displayLabel.uppercase()}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column {
-                                Text(
-                                    text = "Switch State",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                val acoStrength = if (engineState.gameAutoCashOutConfidence > 0f) {
-                                    " ${(engineState.gameAutoCashOutConfidence * 100).toInt()}%"
-                                } else {
-                                    ""
-                                }
-                                Text(
-                                    text = "$stateLabel (${engineState.gameAutoCashOutSource}$acoStrength)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = "Requested",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = reqTargetText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    text = "Verified",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = actualTargetText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = iconTint
-                                )
-                            }
-                        }
-                        Text(
-                            text = resultText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (isFailed) CoralDanger else MaterialTheme.colorScheme.onSurface
+                        Icon(
+                            imageVector = iconVector,
+                            contentDescription = "Cash-out status",
+                            tint = acoAccent,
+                            modifier = Modifier.size(20.dp)
                         )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "CASH-OUT · ${cashOutMode.label}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = acoAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = when (cashOutMode) {
+                                    CashOutMode.GAME_ACO -> acoPresentation.shortReason
+                                    CashOutMode.TIMED -> "Floating CASH hand triggers after $reqTargetText flight"
+                                    CashOutMode.MANUAL -> "No automatic cash-out active"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (acoPresentation.state == AcoChipState.FIX_NEEDED) CoralDanger else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            color = acoAccent.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(1.dp, acoAccent.copy(alpha = 0.45f)),
+                            modifier = Modifier.testTag("home_aco_chip")
+                        ) {
+                            Text(
+                                text = when (cashOutMode) {
+                                    CashOutMode.GAME_ACO -> acoPresentation.chipText
+                                    CashOutMode.TIMED -> "Timed $reqTargetText"
+                                    CashOutMode.MANUAL -> "Off"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = acoAccent,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -740,18 +800,6 @@ fun SimpleHomeScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.testTag("pattern_progress_text")
                             )
-                            if (engineState.continuousRecoveryEnabled) {
-                                Text(
-                                    text = if (engineState.isContinuousRecoveryActive) {
-                                        "Continuous Recovery active (${engineState.continuousRecoveryStrategyName ?: "Pink / Above 10x"}) — returns to signal mode after win"
-                                    } else {
-                                        "Continuous Recovery — Pink & Above 10x: Armed"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (engineState.isContinuousRecoveryActive) GoldAccent else EmeraldPrimary,
-                                    modifier = Modifier.testTag("continuous_recovery_home_status")
-                                )
-                            }
                         }
                     }
                 }

@@ -1,0 +1,132 @@
+BETMANAGER — OVERLAY PROTECTION, AUTOMATION OWNERSHIP AND ACO SESSION RECOVERY
+Modify the existing BetManager Kotlin Android project. Do not rebuild the application, replace working components, or change unrelated functionality.
+PHASE 1 — PROTECT OVERLAY CONTROLS
+1. Inspect FloatingHandsOverlayManager.kt, AutoTouchDriver.kt and AccessibilityController.kt.
+2. Ensure automated game gestures can never activate Hide Overlay, Stop, Start, settings or any other overlay control.
+3. Maintain a registry of protected overlay bounds and exclude them from automated game tap targets.
+4. Overlay controls must respond only to direct user interaction with their own views.
+5. Add confirmation or a deliberate long press to Hide Overlay.
+6. Never let OCR, screen-map detection or automated coordinate selection interpret overlay controls as game controls.
+7. Do not disable all overlay touch handling. The user must still be able to operate and drag the overlay.
+8. If a game control is obscured by the overlay, safely reposition the overlay or use a verified pass-through mechanism. Never blindly click through an interactive overlay.
+PHASE 2 — FIX LIVE OVERLAY UPDATES
+1. Separate overlay rendering from scanning and automation execution.
+2. Use an observable state source such as StateFlow for live values.
+3. Perform UI updates on the main thread only.
+4. Never run OCR, image processing, blocking waits or betting operations on the overlay main thread.
+5. Do not recreate the overlay window for every scan.
+6. Preserve its current screen position during state updates.
+7. Only the designated drag handle should move the overlay.
+8. Show real engine state: game, round, balance, stake, last crash, ACO readiness, automation status and recovery status.
+9. Ensure a failed scan cannot freeze the displayed state indefinitely. Show stale-data status when appropriate.
+PHASE 3 — ENFORCE AUTOMATION OWNERSHIP
+1. When automation is enabled and Start is pressed, the engine must own automatic betting.
+2. A qualified strategy must automatically trigger the existing verified stake-to-BET pipeline.
+3. Manual hand dragging must never be required to restart an otherwise valid automatic strategy signal.
+4. Ensure there is one authoritative betting execution controller.
+5. Serialize automated gestures. Do not allow ACO setup, stake editing, game recovery and BET execution to issue competing gestures.
+6. Preserve valid strategy signals across recoverable execution failures, with strict round identity and expiration checks.
+7. Retry confirmed non-dispatched actions safely. Never duplicate an uncertain or accepted bet.
+8. Release execution locks and lifecycle states correctly after success, cancellation, timeout or failure.
+PHASE 4 — FIX GAME RETURN AND ACO SETUP
+1. Detect transitions between active game, lobby, loading screen and unexpected exit.
+2. When the active game session is lost, invalidate its ACO verification.
+3. Preserve the user's requested ACO target.
+4. When the correct game is reopened, create a new session generation and perform fresh ACO verification.
+5. Identify the actual editable Auto Cash Out target field. Do not accept multiplier ribbon values as ACO target values.
+6. If the switch is OFF or the actual target differs from the requested target, repeat setup.
+7. Verify switch ON and exact target value using live screen evidence.
+8. Mark ACO READY only after successful verification.
+9. If the target already matches and the switch is ON, do not unnecessarily rewrite it.
+10. If the Auto tab or target field cannot be identified, do not mark READY and do not start betting.
+11. Return to the actual betting screen after ACO setup and verify that screen before resuming betting.
+12. If recovery fails, continue controlled recovery attempts without falsely claiming that the game has reopened.
+PHASE 5 — TESTING
+Test all of the following:
+• Automated clicks never activate Hide Overlay.
+• User can still click every intended overlay control.
+• User can drag the overlay using its designated handle.
+• Live values continue updating during long scans.
+• Overlay position does not reset during updates.
+• Start activates automatic strategy execution.
+• Qualified strategies do not require manual hand dragging.
+• Game exit to lobby invalidates old ACO verification.
+• User re-enters the correct game and ACO setup runs again.
+• Incorrect target is corrected and verified.
+• Correct existing target is not unnecessarily rewritten.
+• Betting resumes only after the game screen and ACO are verified.
+• No duplicate taps, competing gestures or stuck execution locks.
+STRICT CHANGE RULES
+• Inspect the actual implementation before editing.
+• Identify every competing state writer and touch dispatcher.
+• Reuse existing services and architecture.
+• Do not introduce a second automation engine.
+• Do not remove existing settlement, duplicate-bet, recovery or Safety Zone protections.
+• Do not change the user's betting strategies or progression rules.
+• Do not break the working ACO configuration flow.
+• Compile after each phase.
+• Run relevant tests and report exact files changed, test results and unresolved issues.
+• Complete and verify each phase before moving to the next.
+• Do not claim a feature works unless it has been tested.
+BETMANAGER — FIX LOSS RECOVERY ACCOUNTING AND CONFIRMED WIN RESET
+Inspect the existing Kotlin implementation before modifying anything.
+The current problem is that BetManager sometimes places a new bet without correctly applying the outstanding unrecovered loss balance. When that bet wins, the application still remembers previous unrecovered losses instead of clearing them.
+Implement the following exact recovery rule.
+1. RECOVERY STAKE MUST BE CALCULATED BEFORE BET AUTHORIZATION
+Before every automatic bet:
+1. Read the authoritative current recovery balance.
+2. Read the configured progression and recovery settings.
+3. Calculate the correct stake using the existing configured recovery rules.
+4. Ensure the prepared stake matches the current recovery calculation.
+5. Revalidate the recovery version immediately before BET execution.
+6. If the recovery state changed after pre-edit, invalidate the prepared stake and recalculate it.
+7. Never authorize a bet using stale recovery information.
+Do not let strategy recognition, pre-edit completion or a manually dragged betting hand bypass the recovery authorization check.
+2. CONFIRMED WIN CLEARS ALL PREVIOUS UNRECOVERED LOSSES
+Implement this explicit business rule:
+A finalized, confirmed win clears the entire outstanding unrecovered loss balance.
+After a confirmed win:
+• Outstanding unrecovered losses = 0.
+• Recovery deficit = 0.
+• Recovery progression returns to its configured normal starting state.
+• Pending recovery amount is cleared.
+• The next eligible bet uses the normal configured base stake.
+• Previous unresolved recovery debt must not be restored by stale asynchronous events.
+The user's rule is intentional: treat the latest confirmed win as having recovered all previous unrecovered losses, regardless of whether its calculated profit mathematically covers the deficit.
+Do not substitute a net-profit recovery calculation for this rule.
+3. SETTLEMENT MUST BE ATOMIC AND VERSIONED
+Use the existing authoritative settlement controller.
+When a win is confirmed:
+1. Verify that the settlement belongs to the correct game and bet.
+2. Ensure it has not already been processed.
+3. Finalize the winning settlement.
+4. Atomically clear the outstanding recovery balance.
+5. Increment or update the recovery-state version.
+6. Invalidate old prepared-stake caches and pending recovery calculations.
+7. Release the settlement lock.
+8. Allow the next eligible strategy to calculate a normal base stake.
+Ensure delayed loss callbacks or previous asynchronous operations cannot overwrite the cleared state.
+4. DO NOT CONFUSE BET ACCEPTANCE WITH SETTLEMENT
+A successful BET tap is not a win.
+A bet being accepted must not reset recovery.
+Only a verified and finalized winning settlement may reset it.
+A timeout, missing result, uncertain settlement or failed click must never clear recovery debt.
+5. TEST CASES
+Test:
+A. Previous unrecovered losses exist, next bet wins: all previous recovery debt is cleared.
+B. Previous unrecovered losses exist, next bet loses: recovery continues using the correct updated state.
+C. Winning settlement is delivered twice: debt is cleared once, with no duplicate progression changes.
+D. Old loss callback arrives after a confirmed win: it must not restore old debt.
+E. New strategy arrives immediately after a confirmed win: it must use normal base stake.
+F. A prepared recovery stake exists when the win is confirmed: invalidate it before another bet can execute.
+G. Settlement is uncertain: preserve the outstanding recovery balance and block unsafe progression.
+STRICT RULES
+• Inspect existing source files and identify the actual source of truth.
+• Do not create another recovery manager.
+• Do not modify ACO behaviour.
+• Do not modify strategy recognition or strategy definitions.
+• Preserve Safety Zone behaviour and its five-confirmed-consecutive-loss activation rule.
+• Preserve existing duplicate-bet and settlement protections.
+• Compile and test after modifications.
+• Report exact files and methods changed, with test results.
+• Do not claim success without verification.

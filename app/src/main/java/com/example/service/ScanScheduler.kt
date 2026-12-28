@@ -9,6 +9,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+enum class ScanMode {
+    SETUP,
+    LIVE
+}
+
 enum class ScanReason {
     START_S1,
     PRE_BET_S2,
@@ -18,15 +23,14 @@ enum class ScanReason {
 }
 
 /**
- * Controlled ScanScheduler (Section 3, Rule R4, Test T9).
- * Full scans happen ONLY on:
+ * Controlled ScanScheduler with explicit SETUP vs LIVE modes:
+ * - SETUP: ACO not READY yet; slower/OCR-heavy scans allowed while preparing.
+ * - LIVE: ACO READY and monitoring active; fast heartbeat (<= 700ms) and burst (<= 350ms) on signal.
  * - S1: User presses Start
  * - S2: Right before each bet attempt
  * - S3: Confirming bet acceptance (max 3 polls @ 150ms)
- * - S4: Slow heartbeat every 5 seconds while running
+ * - S4: Heartbeat while running
  * - S5: Foreground package change, rotation, or keyboard close
- *
- * Ignores per-event content-changed storms and runs scanning off the main thread.
  */
 class ScanScheduler(
     private val platform: DriverPlatform,
@@ -34,12 +38,33 @@ class ScanScheduler(
     private val heartbeatIntervalMs: Long = 5000L,
     private val timeProvider: () -> Long = { System.currentTimeMillis() },
     /** Optional OCR fallback: may only ADD missing evidence to the map. Null = behaviour unchanged. */
-    private val ocrEnricher: (suspend (ScreenMap) -> ScreenMap)? = null
+    private val ocrEnricher: (suspend (ScreenMap) -> ScreenMap)? = null,
+    /** Optional OCR fallback receiving bypassOcrThrottle flag for interactive verification scans. */
+    private val ocrEnricherWithOptions: (suspend (ScreenMap, Boolean) -> ScreenMap)? = null
 ) {
     private var heartbeatJob: Job? = null
     private var lastObservedPackage: String = ""
     private var lastImeState: Boolean = false
     private var lastScanAtMs: Long = 0L
+
+    @Volatile
+    var scanMode: ScanMode = ScanMode.LIVE
+        private set
+
+    @Volatile
+    var isSignalBurstActive: Boolean = false
+        private set
+
+    fun setMode(mode: ScanMode) {
+        scanMode = mode
+        if (mode == ScanMode.SETUP) {
+            isSignalBurstActive = false
+        }
+    }
+
+    fun setBurstMode(active: Boolean) {
+        isSignalBurstActive = active && scanMode == ScanMode.LIVE
+    }
 
     val isHeartbeatActive: Boolean
         get() = heartbeatJob?.isActive == true
@@ -60,27 +85,32 @@ class ScanScheduler(
         activeRecoveryProvider: (() -> Boolean)? = null,
         recoveryIntervalMs: Long = 750L,
         missingGameProvider: (() -> Boolean)? = null,
-        missingGameIntervalMs: Long = 5000L,
+        missingGameIntervalMs: Long = 2000L,
         onHeartbeatScan: suspend (ScreenMap) -> Unit
     ) {
         stopHeartbeat()
-        val effectiveInterval = intervalMs.coerceAtLeast(1500L)
+        val effectiveInterval = intervalMs.coerceAtLeast(500L)
+        val fastLiveInterval = minOf(effectiveInterval, 700L).coerceAtLeast(450L)
+        val burstInterval = 350L
         val fastRecoveryInterval = recoveryIntervalMs.coerceAtLeast(300L)
-        val missingSlowInterval = missingGameIntervalMs.coerceAtLeast(3000L)
+        val missingSlowInterval = missingGameIntervalMs.coerceAtLeast(1500L)
         heartbeatJob = scope.launch {
             while (isActive) {
                 val recovering = activeRecoveryProvider?.invoke() == true
                 val gameMissing = missingGameProvider?.invoke() == true
                 val waitMs = when {
                     recovering -> minOf(effectiveInterval, fastRecoveryInterval)
-                    gameMissing -> maxOf(effectiveInterval, missingSlowInterval)
+                    gameMissing -> missingSlowInterval
+                    scanMode == ScanMode.LIVE && isSignalBurstActive -> burstInterval
+                    scanMode == ScanMode.LIVE -> fastLiveInterval
                     else -> effectiveInterval
                 }
                 delay(waitMs)
                 val map = runScan(
                     reason = ScanReason.HEARTBEAT_S4,
                     preferredBetPanelBounds = preferredBetPanelBoundsProvider?.invoke(),
-                    preferredCashOutPanelBounds = preferredCashOutPanelBoundsProvider?.invoke()
+                    preferredCashOutPanelBounds = preferredCashOutPanelBoundsProvider?.invoke(),
+                    skipOcr = false
                 )
                 onHeartbeatScan(map)
             }
@@ -96,7 +126,8 @@ class ScanScheduler(
         reason: ScanReason,
         preferredBetPanelBounds: RectBounds? = null,
         preferredCashOutPanelBounds: RectBounds? = null,
-        skipOcr: Boolean = false
+        skipOcr: Boolean = false,
+        bypassOcrThrottle: Boolean = false
     ): ScreenMap = withContext(scanDispatcher) {
         val a11yMap = when {
             preferredCashOutPanelBounds != null -> platform.scanScreenWithPanels(
@@ -109,15 +140,29 @@ class ScanScheduler(
         val map = if (skipOcr) {
             a11yMap
         } else {
-            ocrEnricher?.let { enrich ->
-                try {
-                    enrich(a11yMap)
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    a11yMap // OCR is a best-effort supplement; never break the accessibility scan
+            val enrichWithOpts = ocrEnricherWithOptions
+            val enrichSimple = ocrEnricher
+            when {
+                enrichWithOpts != null -> {
+                    try {
+                        enrichWithOpts(a11yMap, bypassOcrThrottle)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        a11yMap
+                    }
                 }
-            } ?: a11yMap
+                enrichSimple != null -> {
+                    try {
+                        enrichSimple(a11yMap)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        a11yMap // OCR is a best-effort supplement; never break the accessibility scan
+                    }
+                }
+                else -> a11yMap
+            }
         }
         lastScreenMap = map
         lastObservedPackage = map.packageName

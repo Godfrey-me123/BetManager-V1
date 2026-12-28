@@ -141,6 +141,30 @@ class RecoveryProgressionTest {
                 cashOutButton = cashOutBtn,
                 autoCashOutState = autoCashOutState,
                 autoCashOutTarget = autoCashOutTarget,
+                autoCashOutStateSource = if (autoCashOutState != SwitchState.UNREADABLE) "A11Y" else "NONE",
+                autoCashOutTargetSource = if (autoCashOutState != SwitchState.UNREADABLE && autoCashOutTarget != null) "A11Y" else "NONE",
+                autoCashOutSwitchTarget = if (autoCashOutState != SwitchState.UNREADABLE) {
+                    UiTarget(
+                        nodeId = "aco_switch_1",
+                        bounds = RectBounds(100, 260, 200, 310),
+                        text = "Auto Cash Out",
+                        isCheckable = true,
+                        isChecked = autoCashOutState == SwitchState.ON,
+                        isClickable = true,
+                        isEnabled = true,
+                        isVisible = true
+                    )
+                } else null,
+                autoCashOutTargetField = if (autoCashOutState != SwitchState.UNREADABLE && autoCashOutTarget != null) {
+                    UiTarget(
+                        nodeId = "aco_target_1",
+                        bounds = RectBounds(210, 260, 320, 310),
+                        text = String.format(java.util.Locale.US, "%.2f", autoCashOutTarget),
+                        isEditable = true,
+                        isEnabled = true,
+                        isVisible = true
+                    )
+                } else null,
                 cashedOutMultiplier = cashedOutMultiplier,
                 winBannerAmount = winBannerAmount,
                 usingHandIndex = 1,
@@ -741,7 +765,7 @@ class RecoveryProgressionTest {
         assertEquals(20.0, auth.currentStake, 0.001)
     }
 
-    // 13. Auto-bet runs independently while Game ACO configures in the background.
+    // 13. Auto-bet is blocked until Game ACO is verified ON with matching target (Invariant C6).
     @Test
     fun autoBetIndependentOfInitialAcoState() = runBlocking {
         platform.autoCashOutState = SwitchState.OFF
@@ -758,7 +782,8 @@ class RecoveryProgressionTest {
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(1000L))
 
-        assertEquals("Auto bet runs independently while ACO configures in background", 1, platform.betButtonClickedCount)
+        assertEquals("Auto bet must remain blocked until Game ACO is READY", 0, platform.betButtonClickedCount)
+        assertTrue(engine.state.value.gameAutoCashOutStatus != com.example.data.engine.AutoCashOutConfigStatus.READY)
     }
 
     // 14. Loss recovery doubles stake, preserves across exit/reopen, and resets to base on win with Game ACO active.
@@ -824,5 +849,135 @@ class RecoveryProgressionTest {
         assertEquals(0, authAfterWin.consecutiveLosses)
         assertEquals(20.0, authAfterWin.currentStake, 0.001)
     }
+
+    // 15. Unconfirmed tap while BETTING_OPEN with enabled BET button clears after 1.5s (no 4s stall).
+    @Test
+    fun unconfirmedTapClearsWithin1500msOnOpenBettingRound() = runBlocking {
+        platform.acceptBetOnClick = false
+        platform.deductBalanceOnAccept = false
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                gameAutoCashOutEnabled = false,
+                timedAutoCashOutEnabled = false
+            )
+        )
+
+        val t0 = System.currentTimeMillis()
+        platform.phase = GamePhase.BETTING_OPEN
+        engine.handleScreenEvent(platform.buildMap(t0))
+        assertEquals(1, platform.betButtonClickedCount)
+        val afterUncertainMs = System.currentTimeMillis()
+
+        // Before 800ms has elapsed since uncertain record, stay locked against duplicate tap
+        engine.handleScreenEvent(platform.buildMap(afterUncertainMs + 500L))
+        assertEquals(1, platform.betButtonClickedCount)
+
+        // After >=800ms in same BETTING_OPEN round with BET button still enabled, unconfirmed stall clears and retries cleanly
+        platform.acceptBetOnClick = true
+        platform.deductBalanceOnAccept = true
+        engine.handleScreenEvent(platform.buildMap(afterUncertainMs + 900L))
+        assertEquals(2, platform.betButtonClickedCount)
+        assertTrue(platform.betAcceptedByGame)
+    }
+
+    // 16. Proactive ACO scan & OCR flags stay active while not READY and disable ACO OCR once READY or on Bet tab.
+    @Test
+    fun autoCashOutOcrAndProactiveScanGatingReflectsStatus() = runBlocking {
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                gameAutoCashOutEnabled = true,
+                gameAutoCashOutTarget = 2.0
+            )
+        )
+        assertTrue(engine.needsProactiveAutoCashOutScan())
+        assertTrue(engine.needsAutoCashOutOcr())
+
+        // Ready scan flips both proactive scan & ACO OCR off
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = 2.0
+        platform.phase = GamePhase.BETTING_OPEN
+        engine.handleScreenEvent(platform.buildMap(1000L))
+
+        val service = org.robolectric.Robolectric.buildService(com.example.service.ScreenEarnerAccessibilityService::class.java).get()
+        val ocrReader = com.example.service.ocr.OcrFallbackReader(service)
+        val cleanBetTabMap = platform.buildMap(1100L).copy(
+            activeTab = com.example.service.ActiveTabState.BET,
+            autoTabButton = UiTarget("auto_tab", RectBounds(200, 10, 320, 60), text = "Auto", isClickable = true, isEnabled = true, isVisible = true),
+            autoCashOutState = SwitchState.UNREADABLE,
+            autoCashOutTarget = null
+        )
+        assertFalse(
+            "Bet tab with visible Auto tab button should not trigger ACO OCR",
+            ocrReader.needsOcr(cleanBetTabMap, includeAutoCashOut = true)
+        )
+        assertFalse(
+            "ACO disabled/READY should skip ACO-only OCR",
+            ocrReader.needsOcr(cleanBetTabMap.copy(autoTabButton = null), includeAutoCashOut = false)
+        )
+        assertTrue(
+            "Missing ACO outside Bet tab must trigger OCR when includeAutoCashOut=true",
+            ocrReader.needsOcr(cleanBetTabMap.copy(autoTabButton = null), includeAutoCashOut = true)
+        )
+    }
+
+    // 17. Simple cycle: qualify -> edit stake -> bet -> verified loss doubles stake -> verified win resets to base stake.
+    @Test
+    fun simpleCycleQualifyEditBetLossDoublesWinResets() = runBlocking {
+        platform.autoCashOutState = SwitchState.ON
+        platform.autoCashOutTarget = 2.0
+        platform.currentFieldText = "10.00"
+        configureEngine(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                gameAutoCashOutEnabled = true,
+                gameAutoCashOutTarget = 2.0,
+                timedAutoCashOutEnabled = false,
+                resetAfterWin = true,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+
+        // Round 1: edits 10.00 -> 20.00 and bets
+        placeSingleBetAndConfirm(1000L)
+        assertEquals("20.00", platform.currentFieldText)
+        assertEquals(980.0, platform.balance!!, 0.01)
+
+        // Round 1 Crash Loss at 1.25x -> stake doubles to 40.00
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(2000L))
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 1.25
+        platform.ribbonMultipliers = listOf(1.25, 1.50, 1.80)
+        engine.handleScreenEvent(platform.buildMap(3000L))
+        assertEquals(40.0, engine.state.value.currentStake, 0.001)
+
+        // Round 2: BETTING_OPEN updates stake to 40.00 and places doubled bet
+        platform.phase = GamePhase.BETTING_OPEN
+        engine.handleScreenEvent(platform.buildMap(4000L))
+        assertEquals("40.00", platform.currentFieldText)
+        assertEquals(2, platform.betButtonClickedCount)
+        assertEquals(940.0, platform.balance!!, 0.01)
+
+        // Round 2 Win at 2.40x -> resets stake back to base 20.00
+        platform.phase = GamePhase.IN_FLIGHT
+        engine.handleScreenEvent(platform.buildMap(5000L))
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.CRASHED
+        platform.lastCrashMultiplier = 2.40
+        platform.ribbonMultipliers = listOf(2.40, 1.25, 1.50)
+        platform.balance = 1020.0
+        engine.handleScreenEvent(platform.buildMap(6000L))
+        assertEquals(20.0, engine.state.value.currentStake, 0.001)
+        assertEquals(0, engine.state.value.consecutiveLosses)
+    }
 }
+
 

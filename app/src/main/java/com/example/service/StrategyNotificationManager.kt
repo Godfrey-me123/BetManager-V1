@@ -698,6 +698,8 @@ class StrategyNotificationManager(
     private val notificationIdSeq = AtomicInteger(2100)
 
     companion object {
+        const val ACO_SETUP_NOTIFICATION_ID = 4105
+
         fun isWithinQuietHours(settings: NotificationSettings, nowMs: Long): Boolean {
             if (!settings.quietHoursEnabled) return false
             val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
@@ -979,9 +981,64 @@ class StrategyNotificationManager(
         gameId = gameId
     )
 
+    fun cancelAcoSetupNotice() {
+        val appCtx = context ?: return
+        runCatching {
+            val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(ACO_SETUP_NOTIFICATION_ID)
+        }
+    }
+
+    suspend fun dispatchAcoOngoingNotice(
+        title: String,
+        message: String,
+        settings: NotificationSettings,
+        nowMs: Long = System.currentTimeMillis(),
+        gameId: String? = null
+    ) {
+        val appCtx = context ?: return
+        if (!settings.masterEnabled || !settings.failureAlertsEnabled) return
+        if (isWithinQuietHours(settings, nowMs)) return
+        if (!dispatcher.hasNotificationPermission(appCtx)) return
+        val channelId = AndroidSystemNotificationDispatcher.resolveChannelId(
+            StrategyNotificationType.MONITORING_ERROR,
+            settings
+        )
+        if (dispatcher === AndroidSystemNotificationDispatcher) {
+            AndroidSystemNotificationDispatcher.ensureAllChannels(appCtx, settings)
+        }
+        val record = NotificationHistoryRecord(
+            strategyId = 0L,
+            strategyName = "Game Auto Cash Out",
+            gameId = gameId.orEmpty(),
+            channelId = channelId,
+            notificationType = StrategyNotificationType.MONITORING_ERROR,
+            title = title,
+            message = message,
+            timestampMs = nowMs,
+            deliveryStatus = NotificationDeliveryStatus.DELIVERED,
+            interactionStatus = NotificationInteractionStatus.UNREAD
+        )
+        val recordId = repository.addNotificationHistory(record)
+        dispatcher.postChannelNotification(
+            context = appCtx,
+            channelId = channelId,
+            notificationId = ACO_SETUP_NOTIFICATION_ID,
+            title = title,
+            message = message,
+            priorityLevel = NotificationPriorityLevel.STANDARD,
+            soundEnabled = false,
+            vibrationEnabled = false,
+            historyRecordId = recordId,
+            targetTab = MainActivity.TAB_LIVE_MONITOR,
+            targetGameId = gameId
+        )
+    }
+
     fun clearSessionCache() {
         lastDeliveredOccurrences.clear()
         lastStrategyDispatchTimes.clear()
         strategyHourDispatchCounts.clear()
+        cancelAcoSetupNotice()
     }
 }

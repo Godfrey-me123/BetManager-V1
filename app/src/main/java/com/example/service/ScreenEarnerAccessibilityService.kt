@@ -45,15 +45,36 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             }
         }
 
+        private var activeMainActivityRef: java.lang.ref.WeakReference<MainActivity>? = null
+
+        fun registerMainActivity(activity: MainActivity) {
+            activeMainActivityRef = java.lang.ref.WeakReference(activity)
+        }
+
+        fun unregisterMainActivity(activity: MainActivity) {
+            if (activeMainActivityRef?.get() === activity) {
+                activeMainActivityRef = null
+            }
+        }
+
         /** True after EXIT / app close: overlays stay hidden and nothing runs until the app is launched again. */
         @Volatile
         var exited: Boolean = false
             private set
 
         /** Called by MainActivity every time the app is launched: leaves the exited state and restores the overlay. */
-        fun onAppLaunched() {
+        fun onAppLaunched(context: Context? = null) {
             exited = false
-            runCatching { sharedEngine?.resumeAfterLaunch() }
+            val appCtx = context?.applicationContext ?: instance?.applicationContext
+            if (appCtx != null) {
+                runCatching {
+                    appCtx.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("app_intentionally_exited", false)
+                        .commit()
+                }
+            }
+            runCatching { sharedEngine?.resumeAfterLaunch(clearExitedFlag = true) }
             instance?.restoreOverlayAfterLaunch()
         }
 
@@ -121,11 +142,22 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
          * wipes play-session progression/history, and launches ACTION_EXIT_APP when requested.
          */
         fun performFullExit(context: Context, relaunchExit: Boolean = true) {
-            if (exited && !relaunchExit) return
-            exited = true
             val appCtx = context.applicationContext
+            runCatching {
+                appCtx.getSharedPreferences("betmanager_state", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("app_intentionally_exited", true)
+                    .commit()
+            }
+            if (exited && !relaunchExit) {
+                runCatching { AlarmAudioController.stopAlarm(appCtx) }
+                runCatching { sharedEngine?.stopForExit() }
+                runCatching { instance?.hideFloatingHand() }
+                return
+            }
+            exited = true
             recordLifecycleDiagnostic(appCtx, "performFullExit", "relaunchExit=$relaunchExit")
-            runCatching { AlarmAudioController.stopAlarm() }
+            runCatching { AlarmAudioController.stopAlarm(appCtx) }
             runCatching { sharedEngine?.stopForExit() }
             CoroutineScope(Dispatchers.IO).launch {
                 runCatching { sharedEngine?.resetForNewSession() }
@@ -136,14 +168,11 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 nm?.cancelAll()
             }
-            if (relaunchExit) runCatching {
-                val exitIntent = Intent(appCtx, MainActivity::class.java).apply {
-                    action = MainActivity.ACTION_EXIT_APP
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (relaunchExit) {
+                // Only close an existing MainActivity instance; never cold-launch the app just to exit it.
+                activeMainActivityRef?.get()?.let { activity ->
+                    runCatching { activity.finishFromExit() }
                 }
-                appCtx.startActivity(exitIntent)
             }
         }
     }
@@ -206,18 +235,19 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         val ocrEnricher = com.example.service.ocr.OcrMapEnricher()
         scheduler = ScanScheduler(
             currentPlatform,
-            ocrEnricher = { map ->
+            ocrEnricherWithOptions = { map, bypassThrottle ->
                 val excludedNow = overlayManager?.excludedBounds().orEmpty()
                 val mapWithOverlay = if (excludedNow.isNotEmpty()) {
                     map.copy(excludedOverlayBounds = (map.excludedOverlayBounds + excludedNow).distinct())
                 } else {
                     map
                 }
+                val needAcoOcr = ::engine.isInitialized && engine.needsAutoCashOutOcr()
                 if (ocrReader.isSupported &&
                     !AccessibilityController.isIgnoredSystemPackage(mapWithOverlay.packageName, packageName) &&
-                    ocrReader.needsOcr(mapWithOverlay)
+                    (bypassThrottle || ocrReader.needsOcr(mapWithOverlay, includeAutoCashOut = needAcoOcr))
                 ) {
-                    val frame = ocrReader.capture()
+                    val frame = ocrReader.capture(bypassThrottle = bypassThrottle)
                     try {
                         ocrEnricher.enrich(
                             map = mapWithOverlay,
@@ -237,6 +267,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         engine.attachPatternAlertManager(alertManager)
         engine.attachStrategyNotificationManager(strategyNotifManager)
         engine.overlayBoundsProvider = { overlayManager?.excludedBounds().orEmpty() }
+        driver.protectedOverlayBoundsProvider = { overlayManager?.protectedControlBounds().orEmpty() }
         engine.currentOrientationProvider = { resources.configuration.orientation }
         engine.appLauncher = { targetPkg, url ->
             var launched = false
@@ -270,9 +301,16 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             }
             launched
         }
+        val persistedExited = repository.isAppExited()
+        exited = persistedExited
         engine.attachAccessibility(driver, scheduler)
-        exited = false
-        runCatching { engine.resumeAfterLaunch() }
+        if (persistedExited) {
+            runCatching { AlarmAudioController.stopAlarm(applicationContext) }
+            runCatching { engine.stopForExit() }
+        } else {
+            runCatching { engine.resumeAfterLaunch(clearExitedFlag = false) }
+            runCatching { engine.onAccessibilityConnectedAcoCheck() }
+        }
         recordLifecycleDiagnostic(applicationContext, "AccessibilityService.onServiceConnected", "exited=$exited")
 
         overlayManager = FloatingHandsOverlayManager(
@@ -294,10 +332,18 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 showToastSafely(if (next) "BET hand Auto Bet ON" else "BET hand Auto Bet OFF")
             },
             onToggleStartStop = {
-                if (engine.state.value.isRunning) engine.stop() else engine.start()
+                if (engine.state.value.isRunning) {
+                    engine.stop()
+                } else {
+                    if (exited || repository.isAppExited()) {
+                        onAppLaunched(this)
+                    }
+                    engine.start()
+                }
             },
             onStakeStep = { dir -> stepBaseStake(dir) },
             onOpenApp = {
+                onAppLaunched(this)
                 runCatching {
                     startActivity(
                         Intent(this, MainActivity::class.java)
@@ -387,11 +433,26 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             onToggleGameAutoCashOut = {
                 serviceScope.launch {
                     val c = repository.getConfig()
-                    val next = !c.gameAutoCashOutEnabled
-                    val updated = c.copy(gameAutoCashOutEnabled = next)
+                    val nextMode = if (c.gameAutoCashOutEnabled) {
+                        com.example.data.model.CashOutMode.MANUAL
+                    } else {
+                        com.example.data.model.CashOutMode.GAME_ACO
+                    }
+                    val updated = c.withCashOutMode(nextMode).normalized()
                     repository.saveConfig(updated)
-                    showToastSafely(if (next) "Game Auto Cash Out ON" else "Game Auto Cash Out OFF")
-                    if (next) {
+                    showToastSafely("Cash-out: ${nextMode.shortLabel}")
+                    if (nextMode == com.example.data.model.CashOutMode.GAME_ACO) {
+                        engine.verifyAndConfigureAutoCashOutNow(knownConfig = updated)
+                    }
+                }
+            },
+            onSelectCashOutMode = { mode ->
+                serviceScope.launch {
+                    val c = repository.getConfig()
+                    val updated = c.withCashOutMode(mode).normalized()
+                    repository.saveConfig(updated)
+                    showToastSafely("Cash-out: ${mode.shortLabel}")
+                    if (mode == com.example.data.model.CashOutMode.GAME_ACO) {
                         engine.verifyAndConfigureAutoCashOutNow(knownConfig = updated)
                     }
                 }
@@ -518,12 +579,28 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                             gameAutoCashOutWarning = ui.gameAutoCashOutWarning,
                             gameExitAlarmEnabled = p.gameExitAlarmEnabled,
                             recoveryState = ui.recoveryState,
-                            serviceConnected = ui.serviceConnected
+                            serviceConnected = ui.serviceConnected,
+                            isScanStale = ui.isRunning && ui.lastScanAtMs > 0L &&
+                                (System.currentTimeMillis() - ui.lastScanAtMs) >= 4_000L,
+                            lastScanAgeMs = if (ui.lastScanAtMs > 0L) {
+                                (System.currentTimeMillis() - ui.lastScanAtMs).coerceAtLeast(0L)
+                            } else 0L,
+                            recoveryDeficitText = if (ui.recoveryDeficit > 0.01) {
+                                "%.2f %s".format(ui.recoveryDeficit, ui.currency)
+                            } else "",
+                            phase = ui.phase,
+                            betLifecycleState = ui.betLifecycleState,
+                            monitorStatusLabel = ui.monitorStatusLabel,
+                            currentStakeValue = ui.currentStake,
+                            baseStakeValue = d.config.baseStake,
+                            recoveryDeficitValue = ui.recoveryDeficit,
+                            currency = ui.currency,
+                            debtClearedAtMs = ui.debtClearedAtMs
                         )
                     )
                     val recoveryMsg = ui.recoveryStatusMessage
                     val isRecoveredNotice = recoveryMsg == "Session resumed" || recoveryMsg == "Game recovered"
-                    if (!exited && (ui.recoveryState.isInRecoveryFlow || isRecoveredNotice)) {
+                    if (!exited && !repository.isAppExited() && (ui.recoveryState.isInRecoveryFlow || isRecoveredNotice)) {
                         val notifKey = "${ui.recoveryState.name}:${recoveryMsg ?: ui.statusLine}"
                         if (notifKey != lastNotifiedRecoveryKey) {
                             lastNotifiedRecoveryKey = notifKey
@@ -533,7 +610,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                                 statusLine = recoveryMsg ?: ui.statusLine
                             )
                         }
-                    } else if (!ui.recoveryState.isInRecoveryFlow && !isRecoveredNotice) {
+                    } else if (exited || repository.isAppExited() || (!ui.recoveryState.isInRecoveryFlow && !isRecoveredNotice)) {
                         lastNotifiedRecoveryKey = null
                     }
                 }
@@ -582,6 +659,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (exited || (::repository.isInitialized && repository.isAppExited())) return
         if (event == null || !::scheduler.isInitialized) return
         val pkg = runCatching { event.packageName?.toString() }.getOrNull()
         val eventType = runCatching { event.eventType }.getOrDefault(-1)
@@ -600,12 +678,15 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         val targetBounds = if (::engine.isInitialized) engine.activeTargetBounds() else null
         val cashOutBounds = if (::engine.isInitialized) engine.activeCashOutScanBounds() else null
 
+        val allowAcoScan = ::engine.isInitialized && engine.needsProactiveAutoCashOutScan()
+
         if (isWindowStateChanged) {
             serviceScope.launch {
                 try {
                     val imeVisible = platform?.hasImeWindow() == true
                     val betPending = ::engine.isInitialized && engine.isBetActionActive()
-                    val allowSamePkg = ::engine.isInitialized && !betPending && engine.state.value.isRunning
+                    val allowSamePkg = ::engine.isInitialized && !betPending &&
+                        (engine.state.value.isRunning || allowAcoScan)
                     val scan = scheduler.onWindowEvent(
                         packageName = pkg,
                         isWindowStateChanged = true,
@@ -613,7 +694,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                         preferredBetPanelBounds = targetBounds,
                         allowSamePackageWindowTransition = allowSamePkg,
                         preferredCashOutPanelBounds = cashOutBounds,
-                        minSamePackageIntervalMs = 250L,
+                        minSamePackageIntervalMs = 150L,
                         allowLauncherExitCheck = launcherExitMonitor
                     )
                     if (scan != null) {
@@ -628,7 +709,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running or clearing a bet lock
+        // Fast throttled live monitoring on TYPE_WINDOW_CONTENT_CHANGED while running, clearing a bet lock, or configuring ACO
         val betPending = ::engine.isInitialized && engine.isBetActionActive()
         if (betPending) {
             trailingContentScanJob?.cancel()
@@ -637,7 +718,8 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         val shouldScanContent = ::engine.isInitialized && (
             engine.state.value.isRunning ||
                 engine.state.value.handAutoBetEnabled ||
-                engine.hasActiveBetLock()
+                engine.hasActiveBetLock() ||
+                allowAcoScan
             )
         if (!shouldScanContent) return
 
@@ -646,7 +728,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 val scan = scheduler.onContentChangedThrottled(
                     packageName = pkg,
                     preferredBetPanelBounds = targetBounds,
-                    minIntervalMs = 350L,
+                    minIntervalMs = 150L,
                     preferredCashOutPanelBounds = cashOutBounds
                 )
                 if (scan != null) {
@@ -655,13 +737,13 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 } else if (trailingContentScanJob?.isActive != true) {
                     trailingContentScanJob = serviceScope.launch {
                         try {
-                            delay(240L)
+                            delay(110L)
                             val trailingTarget = if (::engine.isInitialized) engine.activeTargetBounds() else targetBounds
                             val trailingCashOut = if (::engine.isInitialized) engine.activeCashOutScanBounds() else cashOutBounds
                             val followUp = scheduler.onContentChangedThrottled(
                                 packageName = pkg,
                                 preferredBetPanelBounds = trailingTarget,
-                                minIntervalMs = 220L,
+                                minIntervalMs = 120L,
                                 preferredCashOutPanelBounds = trailingCashOut
                             )
                             if (followUp != null) {
@@ -692,6 +774,9 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
         if (!::scheduler.isInitialized) return
         serviceScope.launch {
             try {
+                if (::engine.isInitialized) {
+                    engine.onScreenLayoutChanged()
+                }
                 val scan = scheduler.onOrientationChanged()
                 engine.handleScreenEvent(scan)
             } catch (e: CancellationException) {

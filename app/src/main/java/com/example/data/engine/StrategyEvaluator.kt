@@ -209,7 +209,9 @@ object StrategyEvaluator {
                         signalStage = PatternSignalStage.NONE,
                         progressPercent = 0f,
                         conditionDescription = "Invalid count ($needed)",
-                        statusText = "Invalid rule: consecutive count must be >= 1"
+                        statusText = "Invalid rule: consecutive count must be >= 1",
+                        strategyDbId = rule.id,
+                        canonicalStrategyId = rule.continuousRecoveryTargetId()
                     )
                 }
                 val lowStreak = recentRoundsNewestFirst.takeWhile { it.crashMultiplier < rule.thresholdMultiplier }
@@ -412,7 +414,9 @@ object StrategyEvaluator {
                         requiredCount = needed,
                         signalStage = if (isPre) PatternSignalStage.PRE_SIGNAL else PatternSignalStage.NONE,
                         conditionDescription = "Pattern [${tokens.joinToString(",")}]",
-                        statusText = "Need $needed rounds for pattern (have $availableCount)"
+                        statusText = "Need $needed rounds for pattern (have $availableCount)",
+                        strategyDbId = rule.id,
+                        canonicalStrategyId = rule.continuousRecoveryTargetId()
                     )
                 }
 
@@ -469,7 +473,7 @@ object StrategyEvaluator {
             StrategyRuleType.MULTIPLIER_THRESHOLD -> {
                 val latest = recentRoundsNewestFirst.firstOrNull()
                 val isMatched = latest != null && latest.crashMultiplier < rule.thresholdMultiplier
-                val sig = if (latest != null) "thresh_${rule.id}_${latest.roundId}_${latest.crashMultiplier}" else ""
+                val sig = if (latest != null) "thresh_${rule.id}_${latest.roundId}_${formatMult(latest.crashMultiplier)}" else ""
                 val isConsumed = isMatched && (sig in consumedSignatures)
 
                 val signalStage = when {

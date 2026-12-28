@@ -1,0 +1,350 @@
+BETMANAGER — FULL DETAILED PROMPT
+NATIVE AUTO-RETURN + ACO UNSTICK + WRONG-GAME / OFF-UI RECOVERY + BET LATENCY
+Do NOT rebuild the application.
+Do NOT create a second recovery manager, ACO controller, or bet sequencer.
+Fix the existing authoritative paths only.
+
+CONTEXT (device-tested failures)
+Native Android app games: auto-return often fails to put the user back on the real game UI.
+ACO previously worked; after repeated tests / after return attempts it sticks on
+"Checking game controls…" while controls are visibly on screen → betting blocked.
+After a partial return into the wrong game or a non-game screen (menu, sheet, wrong title),
+the system does not keep exiting until the correct game betting UI is restored.
+Qualified strategy signals are skipped or late: after stake edit there is still delay before
+Bet click; if stake was calculated but field not updated, edit+click must be fast.
+
+Related earlier work (keep intact):
+• Confirmed-win debt clear + lastConfirmedWin markers
+• ACO session generation + canAutoBet gate
+• UiPresentationMapper (system state, ACO chip, recovery strip, CashOutMode)
+• Browser/native launch candidates via engine.appLauncher + buildLaunchCandidates
+
+───
+
+PART 1 — PROBLEMS / ERRORS (ROOT CAUSES)
+
+P1. NATIVE AUTO-RETURN DOES NOT REACH THE REAL GAME
+Symptoms:
+• User leaves native game while Start is still ON; app may reopen or not; user is not on
+the correct GAME_ACTIVE betting UI for the saved gameTitle.
+• Recovery appears to try then stop.
+
+Root causes:
+R1.1 Launch path relies heavily on getLaunchIntentForPackage(platformPackage).
+Many betting apps return null or open a shell/home activity, not the crash game.
+R1.2 platformPackage / gameTitle on GameSessionSnapshot can be weak or stale
+(WebView host package vs real app package).
+R1.3 After LaunchAppOrUrl succeeds at "app open", there is no strong follow-up loop:
+"if not correct GAME_ACTIVE → back/dismiss → lobby → findMatchingGameTarget → tap".
+R1.4 CONFIRM_MISSING_MS / MAX_CONFIRM_MISSING_MS delay arming GAME_MISSING (~1.2–2s+).
+R1.5 cooldownMsForAttempt 1–3s between attempts; MAX_*_ATTEMPTS exhausts → plan None forever.
+R1.6 attemptGameReconnectionStep returns false if appLauncher == null (service not bound).
+R1.7 sequenceMutex / bet locks can skip reconnect scheduling when state is messy.
+R1.8 Intentional Stop/Exit correctly disables return — must not be confused with accidental leave.
+
+P2. ACO STUCK ON "Checking game controls…"
+Symptoms:
+• AcoChip SETUP shortReason = "Checking game controls…"
+• Mapped from AutoCashOutConfigStatus.SCAN_REQUIRED or NOT_DETECTED
+• Controls visible to human; engine never reaches READY → canAutoBet false when Game ACO on.
+
+Root causes:
+R2.1 After recovery boundary, invalidatePreparedStakeState(bumpSessionGeneration=true)
+clears ACO READY; full re-verify required.
+R2.2 scan.autoCashOutState stays UNREADABLE / switch not resolved even when UI shows switch
+(WebView, custom view, wrong panel, BET tab vs AUTO tab).
+R2.3 activeTab == BET while ACO controls live under AUTO tab → not detected.
+R2.4 Overlay occlusion or lowConfidenceAutoCashOut blocks progress without clear recovery.
+R2.5 treeEmpty / accessibility cannot see nodes; OCR path not forced hard enough on ACO input only.
+R2.6 maybeScheduleProactiveAutoCashOutConfig throttled; configure loop does not escalate
+when status is stuck NOT_DETECTED/SCAN_REQUIRED for many scans while gameWindowFound.
+R2.7 UiPresentationMapper maps NOT_DETECTED/SCAN_REQUIRED → "Checking game controls…"
+with no timeout escalation to FIX_NEEDED + concrete reason.
+
+P3. WRONG GAME / HINDERED UI AFTER RETURN
+Symptoms:
+• Accidental open of wrong game title on same platform.
+• Click/navigation opens menu, profile, deposit, dialog, non-betting surface.
+• System does not reliably exit that surface and re-enter the saved game.
+
+Root causes:
+R3.1 isWrongGameActive + NavigateBack is mostly one-step; not a persistent goal loop
+toward saved gameTitle GAME_ACTIVE.
+R3.2 Non-game in-app surfaces not always classified as recovery-worthy
+(OTHER_PLATFORM_PAGE / dialogs / sheets).
+R3.3 findMatchingGameTarget / findLobbyNavigationTarget fail when labels differ slightly
+or cards are image-only.
+R3.4 After wrong landing, cooldown + attempt budget burn on useless launches instead of
+systematic back → lobby → correct card.
+
+P4. BET DELAYS / SKIPPED BETS AFTER STRATEGY MATCH
+Symptoms:
+• Rule matched but bet not placed in time (window closed).
+• Stake was calculated; field still wrong; edit happens late; click after long settle.
+• After successful edit, still waits before Bet click.
+
+Root causes:
+R4.1 BetSequence settleLayoutAndVerifyStake / closeKeyboardAndWaitLayoutSettleDetailed
+adds post-edit latency even when value already verified and no IME.
+R4.2 Prepared-stake fast path cancelled on session gen bump / recovery / preEdit cancel
+→ full sync path every time after return.
+R4.3 Engine post-signal delays (e.g. 60–130ms chains), delayedCrash hold 2–4s,
+ACO not READY blocking canAutoBet entirely.
+R4.4 Recovery job and bet execution contend on sequenceMutex; qualified signal dropped
+or deferred past betting window.
+R4.5 Pre-click progression version re-check aborts sequence if anything touched progression.
+R4.6 Any single step or sum of waits > ~1s on the critical path (signal → click) risks skip.
+
+───
+
+PART 2 — PARTIALS ALREADY PRESENT (DO NOT REIMPLEMENT FROM SCRATCH)
+
+PARTIAL — Auto-return skeleton
+• GameSessionRecoveryManager.evaluate → GAME_MISSING
+• planReconnectionAction: LaunchAppOrUrl / NavigateBack / TapTarget
+• findMatchingGameTarget (exact + word-boundary), findLobbyNavigationTarget
+• recordAttemptOutcome: failed dispatch → GAME_MISSING (no wedge REOPENING_GAME) — tested
+• AutomationEngine.attemptGameReconnectionStep + gameReconnectionJob
+• ScreenEarnerAccessibilityService.buildLaunchCandidates + engine.appLauncher (real startActivity)
+• Browser URL vs native package candidate order
+• Tests: AutoReturnAndOverlayStabilityTest (native retry, browser URL fallback, post-return ACO)
+
+PARTIAL — ACO
+• Full configure/verify pipeline in AutoCashOutVerificationManager
+• Session generation on snapshots; canAutoBet requires READY + ON + target + gen
+• Proactive schedule when not READY; invalidate on depart/recover
+• UiPresentationMapper mapAcoChip (Off / Setup / Ready / Fix needed)
+
+PARTIAL — Bet path
+• BetSequence: authoritative stake read → prepared fast path OR field sync → verify → click
+• Background pre-edit job in AutomationEngine
+• Fast-path flags when prepared stake still valid
+• StakeCalculator / AuthoritativeProgression intact
+
+PARTIAL — UI
+• FINDING_GAME while recovery flow; recovery strip; cash-out mode exclusivity
+
+WHAT IS ONLY PARTIAL (must complete):
+• Native: launch ≠ guarantee correct game UI (missing post-launch navigation loop)
+• ACO: no stuck-detector escalation when controls visible but UNREADABLE for N scans
+• Wrong-game / modal: no persistent "reach correct game" policy
+• Bet: post-edit settle still too heavy; critical path not budgeted to <<1s
+
+───
+
+PART 3 — FILES RESPONSIBLE
+
+AUTO-RETURN / WRONG GAME / OFF-UI
+app/src/main/java/com/example/data/engine/GameSessionRecoveryManager.kt
+evaluate, planReconnectionAction, findMatchingGameTarget, findLobbyNavigationTarget,
+isWrongGameActive, isSameBettingPlatform, recordAttemptOutcome, cooldownMsForAttempt,
+CONFIRM_MISSING_, LOADING_GRACE_MS, MAX__ATTEMPTS
+app/src/main/java/com/example/data/engine/AutomationEngine.kt
+processScreenMap recovery branch, schedule gameReconnectionJob,
+attemptGameReconnectionStep, sessionIntentionallyStopped, appLauncher usage,
+invalidatePreparedStakeState on recovery boundary
+app/src/main/java/com/example/service/ScreenEarnerAccessibilityService.kt
+buildLaunchCandidates, engine.appLauncher Intent launch
+app/src/main/java/com/example/service/AutoTouchDriver.kt
+performRecoveryBack, (stub openUrlInPackage — prefer appLauncher, do not rely on stub)
+app/src/main/java/com/example/service/AccessibilityController.kt
+isLauncherPackage, isBrowserPackage, package helpers
+app/src/main/java/com/example/data/model/GameSessionModels.kt
+GameSessionSnapshot fields: platformPackage, gameTitle, fullGameUrl, isBrowserPlatform, …
+
+ACO STUCK
+app/src/main/java/com/example/data/engine/AutoCashOutEnforcer.kt
+AutoCashOutVerificationManager evaluate/configure, status NOT_DETECTED/SCAN_REQUIRED,
+tab handling, occlusion, target match, sessionGeneration
+app/src/main/java/com/example/data/engine/AutomationEngine.kt
+maybeScheduleProactiveAutoCashOutConfig, ACO invalidate, canAutoBet acoReadyForCurrentSession
+app/src/main/java/com/example/data/engine/UiPresentationState.kt
+mapAcoChip "Checking game controls…", resolveSystemState ACO_SETUP
+app/src/main/java/com/example/service/ScreenMap.kt / ocr/* / SwitchVisualAnalyzer.kt
+autoCashOutState population, ACO input vs ribbon discrimination
+app/src/main/java/com/example/service/ScanScheduler.kt
+scan cadence during ACO setup
+
+BET LATENCY
+app/src/main/java/com/example/data/engine/BetSequence.kt
+prepared fast path, stake sync, settleLayoutAndVerifyStake, click path, delays
+app/src/main/java/com/example/data/engine/AutomationEngine.kt
+canAutoBet, post-signal queue, preEditJob, delayedCrash hold, sequenceMutex,
+executeBetForMap / bet execution
+app/src/main/java/com/example/service/AutoTouchDriver.kt
+closeKeyboardAndWaitLayoutSettleDetailed, verifyStakeImmediatelyBeforeTap, click helpers
+
+TESTS TO EXTEND
+AutoReturnAndOverlayStabilityTest.kt
+RecoverySequenceAndReconnectionTest.kt
+AutoCashOutControlTest.kt / AutoCashOutSwitchAndOverlayTest.kt
+PreparedStakeFastPathAndTimingTest.kt
+StakeEditingAndBetClickOrderTest.kt
+CoordinatedRecoveryAndAcoLifecycleTest.kt
+
+───
+
+PART 4 — FIXES REQUIRED
+
+FIX A — NATIVE (AND SHARED) "REACH CORRECT GAME UI" LOOP
+Goal state while Running && !intentionallyStopped && hasIdentifiedGameAndPlatform:
+Same platform (or reopened platform) + correct gameTitle + GAME_ACTIVE betting UI
+(gameWindowFound, not wrong game, betting controls available when phase allows).
+
+A1. After any LaunchAppOrUrl that opens the platform but not the correct game:
+Next plans must prioritize (in order, every attempt cycle):
+1) Dismiss blocking non-game UI if detectable (close/X/back on sheet) via NavigateBack
+2) If wrongGameActive → NavigateBack (repeat with short cooldown, cap backs)
+3) If GAME_LOBBY / PLATFORM_HOME → findMatchingGameTarget(saved) → TapTarget
+4) Else findLobbyNavigationTarget → TapTarget toward casino/games
+5) Else LaunchAppOrUrl again only if process dead / off package
+Do not burn all attempts on package launch alone.
+
+A2. Strengthen snapshot at identification time:
+- platformPackage = real foreground app package of the game
+- gameTitle stable; optional aliases
+- isBrowserPlatform accurate
+
+A3. Reduce time-to-first-attempt on clear launcher exit (still avoid false positive on 1-frame flicker).
+Cap cooldown growth for transient (non-hard-error) native reopen.
+
+A4. Log every plan: package, screenType, wrongGame, attempt, reason, dispatched true/false.
+
+A5. Keep: Stop/Exit → no auto-return. Own BetManager package → no hijack.
+Optional: UI "Return to game" invokes attemptGameReconnectionStep manually.
+
+FIX B — ACO UNSTICK WHEN CONTROLS ARE VISIBLE
+B1. Stuck detector (gameWindowFound && Game ACO enabled && status in
+{NOT_DETECTED, SCAN_REQUIRED, SCAN_LOW_CONFIDENCE} for N consecutive scans, e.g. 5–8):
+- Force Auto tab if BET tab active and Auto controls exist
+- Force targeted rescan of ACO switch + ACO value input only
+- Escalate OCR/switch visual path bound to ACO input (never ribbon/history/balance/stake)
+- If overlay occludes → FIX_NEEDED reason already defined; hide BM overlay over ACO bounds
+
+B2. mapAcoChip:
+- READY only when status == READY (and ON + target match) — do not treat TARGET_VERIFIED as Ready
+when it would disagree with canAutoBet
+- After stuck threshold: SETUP → FIX_NEEDED with shortReason like
+"Controls visible but not readable — retrying" / "Open Auto tab" / "Move overlay"
+
+B3. Do not leave users on "Checking game controls…" indefinitely while gameWindowFound.
+Continue retries with bounded backoff; surface actionable Fix needed.
+
+B4. After successful SESSION_ACTIVE post-return, schedule ACO configure immediately once
+(reset lastAutoCashOutConfigAttemptMs) without waiting for long throttle.
+
+FIX C — WRONG GAME / HINDERED UI (POLICY)
+C1. Define recovery "surface classes": CORRECT_GAME | WRONG_GAME | LOBBY_OR_HOME |
+BLOCKING_SHEET_OR_MENU | EXTERNAL | LOGIN
+C2. Policy:
+CORRECT_GAME → recovery idle / SESSION_ACTIVE
+WRONG_GAME → back / exit game until lobby or correct card
+BLOCKING_SHEET_OR_MENU → back/close until game or lobby
+LOBBY_OR_HOME → tap matching game card
+EXTERNAL → LaunchAppOrUrl then continue loop
+LOGIN → stop aggressive actions; message only
+C3. Same attempt budget should prefer navigation toward correct game over repeated cold launches.
+
+FIX D — BET CRITICAL PATH (STRATEGY MATCH → CLICK) UNDER ~1s WHEN POSSIBLE
+Invariant: Once decision.shouldBet && canAutoBet && BETTING_OPEN, minimize work to:
+ensure stake field == targetStake → click Bet.
+No ACO reconfiguration inside that window (already stated in BetSequence comments — enforce).
+
+D1. Prepared fast path:
+• If prepared stake still matches authoritative target, field live value matches,
+same session gen, no IME → skip heavy layout settle; verify once → click.
+D2. If field does not match calculated stake:
+• Edit immediately (existing sync); then light verify; click.
+• Avoid multi-round settle loops; single short settle only if IME was open.
+D3. closeKeyboardAndWaitLayoutSettleDetailed:
+• If !hasIme && stake already verified → near-zero settleInterval / skip extended wait.
+D4. Do not run attemptGameReconnectionStep while canAutoBet is true and gameWindowFound
+and phase BETTING_OPEN (reconnect only when game not usable).
+D5. Keep delayedCrash hold only when a just-settled loss needs progression before next bet;
+do not apply long holds when no pending settlement requires it.
+D6. Measure/log signal→click elapsed ms; abort only on true safety failures, not soft timeouts
+that could have clicked.
+
+FIX E — DO NOT REGRESS
+• Confirmed win debt clear + stale loss rejection
+• ACO bet gate when Game ACO mode on
+• Session generation invalidation rules
+• Safety Zone / stopAfterLosses
+• Strategy matching, duplicate settlement protection
+• Overlay hide/restore for taps
+• Browser URL fallback behavior already tested
+
+───
+
+PART 5 — IMPLEMENTATION ORDER
+1. FIX A + C (reach correct game UI loop; wrong-game / sheet handling) — native focus
+2. FIX B (ACO unstick + chip/gate alignment + post-return immediate schedule)
+3. FIX D (bet path latency / prepared stake / settle skip)
+4. Extend tests; compile; report
+
+───
+
+PART 6 — TESTS REQUIRED
+NATIVE RETURN
+T1. Launcher exit while Running → launch attempted; if mock lands on lobby, next step taps
+matching gameTitle card → SESSION_ACTIVE path
+T2. Failed launch → GAME_MISSING not REOPENING_GAME wedge; retry
+T3. Stop → no launch
+
+WRONG GAME / OFF UI
+T4. wrongGameActive true → NavigateBack (or equivalent), not treated as SESSION_ACTIVE
+T5. After backs + lobby map with card → TapTarget for saved title
+
+ACO UNSTICK
+T6. gameWindowFound + many scans NOT_DETECTED → escalates (tab force / fix reason), not silent forever
+T7. mapAcoChip READY only when status READY (gate-aligned)
+T8. Post SESSION_ACTIVE → ACO schedule allowed without long artificial throttle
+
+BET LATENCY
+T9. Prepared stake valid → operation order includes fast path; no long settle when no IME
+T10. Field mismatch → edit then click; stake sync before click; signal-to-click path does not
+insert ACO configure steps
+T11. canAutoBet true + BETTING_OPEN → reconnect not scheduled in same post-scan action
+
+───
+
+PART 7 — CONSTRAINTS
+• No application rebuild
+• No second RecoveryManager / ACO manager / BetSequence
+• Never accept multiplier ribbon / history / balance / stake as ACO target
+• Never clear recovery debt except finalized confirmed win
+• Never auto-return after intentional Stop/Exit
+• Prefer appLauncher over stubbed driver.openUrlInPackage
+• Compile and run extended tests; report method-level changes
+
+───
+
+PART 8 — DELIVERABLE
+1. Root causes addressed (map to R1.* R2.* R3.* R4.*)
+2. Exact files/methods changed
+3. Native post-launch navigation order (final)
+4. ACO stuck escalation rules
+5. Bet critical-path timing changes (what wait removed/capped)
+6. Test results T1–T11
+7. Remaining device-only risks (OEM intents, image-only game cards, WebView-only ACO)
+8. No success claim without evidence for native reach-game loop + ACO unstick + faster click path
+
+BETMANAGER — COPY-PASTE MASTER
+Native return + ACO unstick + wrong-game UI + bet latency
+
+Execute in full:
+prompts/08_NATIVE_RETURN_ACO_UNSTICK_BET_LATENCY_FULL_PROMPT.txt
+
+ONE-PARAGRAPH TASK
+While automation is RUNNING and not intentionally stopped, native (and shared) recovery
+must not only launch the app package but loop until the CORRECT saved game’s betting UI is
+active: dismiss sheets, leave wrong games, lobby → tap matching gameTitle, relaunch only if
+needed. When game controls are visible but ACO stays NOT_DETECTED/SCAN_REQUIRED (“Checking
+game controls…”), escalate: Auto tab, targeted rescan/OCR on real ACO switch+input, overlay
+clear, FIX_NEEDED with reason; READY chip only when status==READY aligned with canAutoBet.
+On strategy match with canAutoBet and BETTING_OPEN: edit stake only if needed, then click with
+minimal settle (skip heavy settle when no IME and stake already verified); do not run reconnect
+or ACO configure on that critical path; keep signal→click under ~1s when possible.
+Do not rebuild; do not replace RecoveryManager/ACO/BetSequence; preserve win-clear and gates.
+
+DELIVER: root causes fixed, files/methods, tests T1–T11, timing changes, residual risks.

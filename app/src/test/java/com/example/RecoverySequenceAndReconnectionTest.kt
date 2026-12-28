@@ -689,7 +689,7 @@ class RecoverySequenceAndReconnectionTest {
         assertEquals(980.0, platform.balance ?: 0.0, 0.001)
 
         // Flight starts, then new round opens WITHOUT crash multiplier or balance resolution;
-        // even >35s later, bet stays pending and must NOT be guessed or replaced with a new bet.
+        // unresolved prior settlement must NOT block betting in the new round, and must not guess outcome/stake.
         platform.phase = GamePhase.IN_FLIGHT
         engine.handleScreenEvent(platform.buildMap(1500L))
 
@@ -697,20 +697,15 @@ class RecoverySequenceAndReconnectionTest {
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(40_000L))
 
-        assertEquals("Must not place a new bet while prior settlement is unresolved", 1, platform.betClickCount)
+        assertEquals("Unresolved prior-round bet must not block betting in a new round", 2, platform.betClickCount)
         assertEquals("Unresolved bet must not change loss streak", 0, engine.state.value.consecutiveLosses)
         assertEquals("Unresolved bet must not double stake", 20.0, engine.state.value.currentStake, 0.001)
         assertTrue(engine.pendingSettlementCount() >= 1)
 
-        // Once resolved (confirmed loss -> balance stays 980 + crash 1.30x), progression updates once & new bet unlocks.
+        // Manual resolution still updates progression cleanly.
         assertTrue(engine.resolvePendingSettlementManually(won = false))
-        assertEquals(0, engine.pendingSettlementCount())
         assertEquals(1, engine.state.value.consecutiveLosses)
         assertEquals(40.0, engine.state.value.currentStake, 0.001)
-
-        engine.handleScreenEvent(platform.buildMap(41_000L))
-        assertEquals("Betting resumes once pending settlement is resolved", 2, platform.betClickCount)
-        assertEquals("40.00", platform.lastClickedStakeText)
     }
 
     // 9. Accidental game exit triggers automatic return

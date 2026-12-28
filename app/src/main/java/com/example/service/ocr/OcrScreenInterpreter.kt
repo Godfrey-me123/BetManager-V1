@@ -405,16 +405,22 @@ object OcrScreenInterpreter {
 
         // 4d. Primary Bet / Cancel / CashOut buttons and Stake field (fallback when Accessibility exposes no inner nodes)
         val panelTopY = rawAutoTab?.bounds?.bottom ?: rawBetTab?.bounds?.bottom ?: (frame.height / 3)
-        val panelBottomY = acoLabel?.bounds?.bottom?.plus(30)
+        val secondPanelTabTopY = findSecondPanelTabTopY(inGame, rawBetTab, rawAutoTab)
+        val basePanelBottomY = acoLabel?.bounds?.bottom?.plus(30)
             ?: inGame.firstOrNull {
                 val tl = it.text.trim().lowercase()
                 tl == "all bets" || tl == "previous" || tl == "total win"
             }?.bounds?.top
             ?: frame.height
+        val panelBottomY = if (secondPanelTabTopY != null && secondPanelTabTopY > panelTopY + 40) {
+            minOf(basePanelBottomY, secondPanelTabTopY - 8)
+        } else {
+            basePanelBottomY
+        }
 
         val betButtonTargetEv = detectOcrBetButton(inGame, rawBetTab, rawAutoTab, panelTopY, panelBottomY, frame.capturedAtMs)
-        val cancelButtonTargetEv = detectOcrCancelButton(inGame, panelTopY, panelBottomY, frame.capturedAtMs)
-        val cashOutButtonTargetEv = detectOcrCashOutButton(inGame, acoLabel, panelTopY, panelBottomY, frame.capturedAtMs)
+        val cancelButtonTargetEv = detectOcrCancelButton(inGame, betButtonTargetEv?.value, panelTopY, panelBottomY, frame.capturedAtMs)
+        val cashOutButtonTargetEv = detectOcrCashOutButton(inGame, acoLabel, betButtonTargetEv?.value, panelTopY, panelBottomY, frame.capturedAtMs)
         val stakeFieldTargetEv = detectOcrStakeField(
             lines = inGame,
             betButton = betButtonTargetEv?.value,
@@ -606,14 +612,20 @@ object OcrScreenInterpreter {
 
     private fun detectOcrCancelButton(
         lines: List<OcrLine>,
+        betButton: com.example.service.UiTarget?,
         panelTopY: Int,
         panelBottomY: Int,
         capturedAtMs: Long
     ): Evidence<com.example.service.UiTarget>? {
         val candidate = lines.firstOrNull { line ->
-            line.bounds.top >= panelTopY - 20 &&
+            val t = line.text.trim().lowercase()
+            val matchesSlot = betButton == null || betButton.bounds.overlaps(line.bounds)
+            matchesSlot &&
+                line.bounds.top >= panelTopY - 20 &&
                 line.bounds.bottom <= panelBottomY + 40 &&
-                line.text.trim().lowercase().let { it == "cancel" || it.startsWith("cancel ") }
+                !t.contains("auto") &&
+                !t.contains("cash") &&
+                (t == "cancel" || t == "cancel bet" || t.startsWith("cancel "))
         } ?: return null
         return Evidence(
             value = com.example.service.UiTarget(
@@ -636,18 +648,37 @@ object OcrScreenInterpreter {
     private fun detectOcrCashOutButton(
         lines: List<OcrLine>,
         acoLabel: OcrLine?,
+        betButton: com.example.service.UiTarget?,
         panelTopY: Int,
         panelBottomY: Int,
         capturedAtMs: Long
     ): Evidence<com.example.service.UiTarget>? {
         val candidate = lines.firstOrNull { line ->
             val t = line.text.trim().lowercase()
-            line !== acoLabel &&
-                line.bounds.top >= panelTopY - 20 &&
-                line.bounds.bottom <= panelBottomY + 40 &&
-                !t.contains("auto") &&
+            val matchesActionText = !t.contains("auto") &&
                 !t.contains("cashed") &&
-                (t.startsWith("cash out") || t.startsWith("cashout"))
+                (t == "cash out" || t == "cashout" || t.startsWith("cash out ") || t.startsWith("cashout "))
+            if (!matchesActionText) return@firstOrNull false
+            if (line === acoLabel) return@firstOrNull false
+            if (acoLabel != null && sameRow(line, acoLabel)) return@firstOrNull false
+            if (line.bounds.top < panelTopY - 20 || line.bounds.bottom > panelBottomY + 40) return@firstOrNull false
+            if (betButton != null && !betButton.bounds.overlaps(line.bounds)) return@firstOrNull false
+
+            // Reject split "Auto" + "Cash Out" row labels or rows containing a switch / multiplier target
+            val hasSplitAutoPrefix = lines.any { other ->
+                other !== line &&
+                    sameRow(other, line) &&
+                    other.bounds.right <= line.bounds.left + 16 &&
+                    other.text.trim().lowercase().let { it == "auto" || it.startsWith("auto ") || it.endsWith(" auto") }
+            }
+            val hasTargetOrToggleOnRow = lines.any { other ->
+                other !== line &&
+                    sameRow(other, line) &&
+                    other.bounds.left >= line.bounds.right - 8 &&
+                    (other.text.trim().lowercase() in setOf("on", "off") ||
+                        OcrNumberParser.parseTargetValue(other.text) != null)
+            }
+            !hasSplitAutoPrefix && !hasTargetOrToggleOnRow
         } ?: return null
         return Evidence(
             value = com.example.service.UiTarget(
@@ -741,6 +772,34 @@ object OcrScreenInterpreter {
             }
         }
         return null to null
+    }
+
+    private fun findSecondPanelTabTopY(
+        lines: List<OcrLine>,
+        firstBetTab: OcrLine?,
+        firstAutoTab: OcrLine?
+    ): Int? {
+        val anchorBottom = maxOf(firstBetTab?.bounds?.bottom ?: 0, firstAutoTab?.bounds?.bottom ?: 0)
+        if (anchorBottom <= 0) return null
+        val betTabs = lines.filter {
+            it.bounds.top > anchorBottom + 40 &&
+                it.text.trim().equals("bet", ignoreCase = true)
+        }
+        val autoTabs = lines.filter {
+            it.bounds.top > anchorBottom + 40 &&
+                it.text.trim().equals("auto", ignoreCase = true)
+        }
+        for (b in betTabs.sortedBy { it.bounds.top }) {
+            val pairedAuto = autoTabs.firstOrNull { a ->
+                sameRow(a, b) &&
+                    a.bounds.left > b.bounds.left &&
+                    (a.bounds.left - b.bounds.right) <= maxOf(b.bounds.width * 3, 280)
+            }
+            if (pairedAuto != null) {
+                return minOf(b.bounds.top, pairedAuto.bounds.top)
+            }
+        }
+        return null
     }
 
     private fun computeSwitchBounds(

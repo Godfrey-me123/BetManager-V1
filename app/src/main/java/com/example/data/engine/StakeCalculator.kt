@@ -68,13 +68,12 @@ object StakeCalculator {
                 deficit > 0.01 ||
                 continuousRecoveryActive
             )
-        val keepElevatedAfterWin = !config.resetAfterWin &&
-            progression.currentStake.isFinite() &&
-            progression.currentStake > clampedBase + config.stakeTolerance
-        val rawStake = if (progression.currentStake.isFinite() && progression.currentStake > 0.0) {
-            progression.currentStake
-        } else {
-            clampedBase
+        val rawStake = when {
+            isRecoveryActive && progression.currentStake.isFinite() && progression.currentStake > 0.0 ->
+                progression.currentStake
+            config.autoBalanceBaseStakeEnabled && progression.currentStake.isFinite() && progression.currentStake > 0.0 ->
+                progression.currentStake
+            else -> clampedBase
         }
         val targetStake = if (rawStake.isFinite() && rawStake > 0.0) {
             clampStake(rawStake, config.minStake, config.maxStake)
@@ -108,11 +107,24 @@ object StakeCalculator {
         maxStake: Double = 0.0
     ): StakeProgressionResult {
         val safeBase = clampStake(baseStake, minStake, maxStake)
+        val safePrev = clampStake(previousStake.coerceAtLeast(safeBase), minStake, maxStake)
+        val netProfit = when {
+            actualProfit != null && actualProfit.isFinite() && actualProfit > 0.0 -> actualProfit
+            else -> safePrev * (targetMultiplier.coerceAtLeast(1.01) - 1.0)
+        }
+        val newDeficit = roundCurrency((currentDeficit - netProfit).coerceAtLeast(0.0))
+        val cleared = newDeficit <= 0.01
+        val nextStake = if (cleared) {
+            safeBase
+        } else {
+            // Keep recovery stake until deficit is fully cleared
+            clampStake(safePrev, minStake, maxStake)
+        }
         return StakeProgressionResult(
-            nextStake = safeBase,
+            nextStake = nextStake,
             consecutiveLosses = 0,
             shouldStop = false,
-            recoveryDeficit = 0.0
+            recoveryDeficit = if (cleared) 0.0 else newDeficit
         )
     }
 

@@ -100,6 +100,28 @@ class AutoReturnAndOverlayStabilityTest {
                 activeTab = activeTab,
                 autoCashOutState = acoState,
                 autoCashOutTarget = acoTarget,
+                autoCashOutSwitchTarget = if (activeTab == ActiveTabState.AUTO) {
+                    UiTarget(
+                        nodeId = "aco_switch_1",
+                        bounds = RectBounds(100, 1520, 220, 1580),
+                        text = "Auto Cash Out",
+                        isCheckable = true,
+                        isChecked = acoState == SwitchState.ON,
+                        isClickable = true,
+                        isEnabled = true,
+                        isVisible = true
+                    )
+                } else null,
+                autoCashOutTargetField = if (activeTab == ActiveTabState.AUTO) {
+                    UiTarget(
+                        nodeId = "aco_target_1",
+                        bounds = RectBounds(250, 1520, 420, 1580),
+                        text = acoTarget?.let { String.format(java.util.Locale.US, "%.2f", it) }.orEmpty(),
+                        isEditable = true,
+                        isEnabled = true,
+                        isVisible = true
+                    )
+                } else null,
                 autoCashOutStateSource = "A11Y",
                 autoCashOutTargetSource = "A11Y",
                 autoCashOutConfidence = 0.95f,
@@ -445,5 +467,42 @@ class AutoReturnAndOverlayStabilityTest {
         )
         val lobbyPlan = manager.planReconnectionAction(missingSnap, lobbyMap, "com.example.betmanager", 9_000L)
         assertTrue(lobbyPlan is RecoveryActionPlan.NavigateBack)
+    }
+
+    // 6. Changing requested ACO target while READY invalidates stale READY state immediately without game exit/return
+    @Test
+    fun acoTargetChange_whileReady_invalidatesStaleReadyWithoutGameExit() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 100.0,
+                autoBalanceBaseStakeEnabled = false,
+                bettingMode = BettingMode.USE_STRATEGY_RULES,
+                gameAutoCashOutEnabled = true,
+                gameAutoCashOutTarget = 2.00
+            )
+        )
+        engine.start()
+        engine.handleScreenEvent(platform.buildMap(1_000L))
+        assertTrue(engine.verifyAndConfigureAutoCashOutNow())
+        assertEquals(AutoCashOutConfigStatus.READY, engine.state.value.gameAutoCashOutStatus)
+        assertEquals(2.00, engine.state.value.gameAutoCashOutVerifiedTarget ?: 0.0, 0.001)
+
+        // Update requested target in config without leaving the game (live screen still shows old 2.00x)
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 100.0,
+                autoBalanceBaseStakeEnabled = false,
+                bettingMode = BettingMode.USE_STRATEGY_RULES,
+                gameAutoCashOutEnabled = true,
+                gameAutoCashOutTarget = 3.50
+            )
+        )
+        engine.handleScreenEvent(platform.buildMap(2_000L))
+
+        assertTrue(
+            "Changing ACO target from 2.00 to 3.50 must invalidate stale READY immediately",
+            engine.state.value.gameAutoCashOutStatus != AutoCashOutConfigStatus.READY
+        )
+        assertNull(engine.state.value.gameAutoCashOutVerifiedTarget)
     }
 }

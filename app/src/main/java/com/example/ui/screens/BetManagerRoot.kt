@@ -243,6 +243,7 @@ fun BetManagerRoot(
                             onToggleAlertVibration = viewModel::toggleAlertVibration,
                             onToggleGameExitAlarm = viewModel::toggleGameExitAlarm,
                             onToggleContinuousRecovery = viewModel::toggleContinuousRecoveryPinkAbove10x,
+                            onSelectCashOutMode = viewModel::selectCashOutMode,
                             onToggleTimedAutoCashOut = viewModel::toggleTimedAutoCashOut,
                             onTimedAutoCashOutSecondsChange = viewModel::updateTimedAutoCashOutSeconds,
                             onSaveConfig = viewModel::saveStrategyConfig

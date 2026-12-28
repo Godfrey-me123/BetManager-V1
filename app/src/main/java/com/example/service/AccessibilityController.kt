@@ -216,72 +216,125 @@ object AccessibilityController {
         // Detect Bet buttons (exclude "Bet" tab headers by checking action wording or size/context).
         val betButtons = findBetActionButtons(visibleNodes)
             .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
+        val allCancelButtons = findCancelActionButtons(visibleNodes, visibleNodes)
+            .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
+        val cashOutButtons = findCashOutActionButtons(visibleNodes)
+            .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
 
-        val matchedPreferred = if (preferredBetPanelBounds != null && betButtons.isNotEmpty()) {
-            betButtons.firstOrNull {
-                it.target.bounds.containsPoint(preferredBetPanelBounds.centerX, preferredBetPanelBounds.centerY) ||
-                    it.target.bounds.overlaps(preferredBetPanelBounds)
-            } ?: betButtons.minByOrNull { it.target.bounds.distanceSqTo(preferredBetPanelBounds) }
+        fun boundsMatchPanelSlot(a: RectBounds, b: RectBounds): Boolean =
+            !a.isEmpty && !b.isEmpty && (
+                a.overlaps(b) ||
+                    b.containsPoint(a.centerX, a.centerY) ||
+                    a.containsPoint(b.centerX, b.centerY)
+                )
+
+        // Combined list of all panel primary action buttons so a second panel showing CANCEL or CASH OUT
+        // still establishes a panel boundary between Panel 1 and Panel 2.
+        val allPanelAnchors = (betButtons + allCancelButtons + cashOutButtons)
+            .distinctBy { it.id }
+
+        val overlappingPreferredCancel = if (preferredBetPanelBounds != null) {
+            allCancelButtons.firstOrNull { boundsMatchPanelSlot(it.target.bounds, preferredBetPanelBounds) }
+        } else {
+            null
+        }
+        val overlappingPreferredBet = if (preferredBetPanelBounds != null) {
+            betButtons.firstOrNull { boundsMatchPanelSlot(it.target.bounds, preferredBetPanelBounds) }
+        } else {
+            null
+        }
+        val overlappingPreferredCashOut = if (preferredBetPanelBounds != null && preferredCashOutPanelBounds == null) {
+            cashOutButtons.firstOrNull { boundsMatchPanelSlot(it.target.bounds, preferredBetPanelBounds) }
         } else {
             null
         }
 
-        val selectedBetButton = matchedPreferred ?: betButtons.firstOrNull()
-        val selectedIndex = if (selectedBetButton != null) {
-            (betButtons.indexOfFirst { it.id == selectedBetButton.id }.takeIf { it >= 0 } ?: 0) + 1
+        val matchedPreferred = when {
+            preferredBetPanelBounds == null || betButtons.isEmpty() -> null
+            overlappingPreferredBet != null -> overlappingPreferredBet
+            overlappingPreferredCancel != null || overlappingPreferredCashOut != null -> null
+            else -> betButtons.minByOrNull { it.target.bounds.distanceSqTo(preferredBetPanelBounds) }
+        }
+
+        val selectedBetButton = if (preferredBetPanelBounds != null && (overlappingPreferredCancel != null || overlappingPreferredCashOut != null) && overlappingPreferredBet == null) {
+            null
+        } else {
+            matchedPreferred ?: betButtons.firstOrNull()
+        }
+        val selectedPanelAnchor = selectedBetButton
+            ?: overlappingPreferredCancel
+            ?: overlappingPreferredCashOut
+            ?: allCancelButtons.firstOrNull()
+            ?: cashOutButtons.firstOrNull()
+
+        val distinctPanelsBySlot = mutableListOf<ScannedNode>()
+        for (anchor in allPanelAnchors.sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.target.bounds.left })) {
+            if (distinctPanelsBySlot.none { boundsMatchPanelSlot(it.target.bounds, anchor.target.bounds) }) {
+                distinctPanelsBySlot += anchor
+            }
+        }
+        val selectedIndex = if (selectedPanelAnchor != null) {
+            (distinctPanelsBySlot.indexOfFirst { boundsMatchPanelSlot(it.target.bounds, selectedPanelAnchor.target.bounds) }
+                .takeIf { it >= 0 } ?: 0) + 1
         } else {
             1
         }
 
-        val panelCount = betButtons.size.coerceAtLeast(
+        val panelCount = maxOf(
+            betButtons.size,
+            distinctPanelsBySlot.size,
             if (visibleNodes.any { isStakeStepperMinus(it.target) }) 1 else 0
         )
 
-        // Isolate the horizontal and vertical band for the chosen Bet panel when multiple Bet panels exist
-        val aboveBetBottom = betButtons
-            .filter { selectedBetButton != null && it.target.bounds.bottom <= selectedBetButton.target.bounds.top }
+        // Isolate the horizontal and vertical band for the chosen panel across ALL panel action slots
+        val otherPanelAnchors = allPanelAnchors.filter { anchor ->
+            selectedPanelAnchor == null || (
+                anchor.id != selectedPanelAnchor.id &&
+                    !boundsMatchPanelSlot(anchor.target.bounds, selectedPanelAnchor.target.bounds)
+                )
+        }
+        val aboveBetBottom = otherPanelAnchors
+            .filter { selectedPanelAnchor != null && it.target.bounds.bottom <= selectedPanelAnchor.target.bounds.top }
             .maxOfOrNull { it.target.bounds.bottom }
-        val belowBetTop = betButtons
-            .filter { selectedBetButton != null && it.target.bounds.top >= selectedBetButton.target.bounds.bottom }
+        val belowBetTop = otherPanelAnchors
+            .filter { selectedPanelAnchor != null && it.target.bounds.top >= selectedPanelAnchor.target.bounds.bottom }
             .minOfOrNull { it.target.bounds.top }
 
-        val panelMinY = if (selectedBetButton != null && aboveBetBottom != null) {
-            (aboveBetBottom + selectedBetButton.target.bounds.top) / 2
+        val panelMinY = if (selectedPanelAnchor != null && aboveBetBottom != null) {
+            (aboveBetBottom + selectedPanelAnchor.target.bounds.top) / 2
         } else {
             Int.MIN_VALUE
         }
-        val panelMaxY = if (selectedBetButton != null && belowBetTop != null) {
-            (selectedBetButton.target.bounds.bottom + belowBetTop) / 2
+        val panelMaxY = if (selectedPanelAnchor != null && belowBetTop != null) {
+            (selectedPanelAnchor.target.bounds.bottom + belowBetTop) / 2
         } else {
             Int.MAX_VALUE
         }
 
-        val leftOfBetRight = betButtons
+        val leftOfBetRight = otherPanelAnchors
             .filter {
-                selectedBetButton != null &&
-                    it.id != selectedBetButton.id &&
-                    it.target.bounds.verticalOverlap(selectedBetButton.target.bounds) > 0 &&
-                    it.target.bounds.right <= selectedBetButton.target.bounds.left
+                selectedPanelAnchor != null &&
+                    it.target.bounds.verticalOverlap(selectedPanelAnchor.target.bounds) > 0 &&
+                    it.target.bounds.right <= selectedPanelAnchor.target.bounds.left
             }
             .maxOfOrNull { it.target.bounds.right }
-        val rightOfBetLeft = betButtons
+        val rightOfBetLeft = otherPanelAnchors
             .filter {
-                selectedBetButton != null &&
-                    it.id != selectedBetButton.id &&
-                    it.target.bounds.verticalOverlap(selectedBetButton.target.bounds) > 0 &&
-                    it.target.bounds.left >= selectedBetButton.target.bounds.right
+                selectedPanelAnchor != null &&
+                    it.target.bounds.verticalOverlap(selectedPanelAnchor.target.bounds) > 0 &&
+                    it.target.bounds.left >= selectedPanelAnchor.target.bounds.right
             }
             .minOfOrNull { it.target.bounds.left }
 
-        val panelMinX = if (selectedBetButton != null && leftOfBetRight != null) {
+        val panelMinX = if (selectedPanelAnchor != null && leftOfBetRight != null) {
             leftOfBetRight + 1
         } else {
             Int.MIN_VALUE
         }
-        val panelMaxX = if (selectedBetButton != null && rightOfBetLeft != null) {
+        val panelMaxX = if (selectedPanelAnchor != null && rightOfBetLeft != null) {
             minOf(
-                selectedBetButton.target.bounds.right + 24,
-                (selectedBetButton.target.bounds.right + rightOfBetLeft) / 2
+                selectedPanelAnchor.target.bounds.right + 24,
+                (selectedPanelAnchor.target.bounds.right + rightOfBetLeft) / 2
             )
         } else {
             Int.MAX_VALUE
@@ -291,32 +344,45 @@ object AccessibilityController {
             it.target.bounds.top in panelMinY until panelMaxY &&
                 it.target.bounds.centerX.toInt() in panelMinX..panelMaxX
         }
+        val panelNodeIds = panelNodes.mapTo(HashSet()) { it.id }
 
         val cancelButtons = findCancelActionButtons(panelNodes, visibleNodes)
             .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
-        val cancelButton = if (preferredBetPanelBounds != null && cancelButtons.isNotEmpty()) {
-            (cancelButtons.firstOrNull {
-                it.target.bounds.containsPoint(preferredBetPanelBounds.centerX, preferredBetPanelBounds.centerY) ||
-                    it.target.bounds.overlaps(preferredBetPanelBounds)
-            } ?: cancelButtons.minByOrNull { it.target.bounds.distanceSqTo(preferredBetPanelBounds) })?.target
-        } else {
-            cancelButtons.firstOrNull()?.target
+        val cancelButton = when {
+            overlappingPreferredCancel != null -> overlappingPreferredCancel.target
+            selectedBetButton != null && selectedBetButton.target.isEnabled -> {
+                // Only match Cancel if it shares the same slot as selectedBetButton (never leak another panel's Cancel)
+                cancelButtons.firstOrNull { boundsMatchPanelSlot(it.target.bounds, selectedBetButton.target.bounds) }?.target
+            }
+            preferredBetPanelBounds != null && cancelButtons.isNotEmpty() -> {
+                (cancelButtons.firstOrNull { boundsMatchPanelSlot(it.target.bounds, preferredBetPanelBounds) }
+                    ?: if (otherPanelAnchors.isEmpty()) cancelButtons.minByOrNull { it.target.bounds.distanceSqTo(preferredBetPanelBounds) } else null)
+                    ?.target
+            }
+            else -> cancelButtons.firstOrNull()?.target
         }
-        val cashOutButtons = findCashOutActionButtons(visibleNodes)
-            .sortedWith(compareBy<ScannedNode> { it.target.bounds.top }.thenBy { it.treeOrder })
+
         val cashOutFocusBounds = preferredCashOutPanelBounds
         val matchedCashOutButton = if (cashOutButtons.isNotEmpty()) {
             when {
                 cashOutFocusBounds != null -> {
                     cashOutButtons.firstOrNull {
-                        it.target.bounds.containsPoint(cashOutFocusBounds.centerX, cashOutFocusBounds.centerY) ||
-                            it.target.bounds.overlaps(cashOutFocusBounds)
+                        boundsMatchPanelSlot(it.target.bounds, cashOutFocusBounds)
                     } ?: cashOutButtons.minByOrNull { it.target.bounds.distanceSqTo(cashOutFocusBounds) }
                 }
-                else -> {
-                    val panelNodeIds = panelNodes.mapTo(HashSet()) { it.id }
-                    cashOutButtons.firstOrNull { it.id in panelNodeIds } ?: cashOutButtons.firstOrNull()
+                overlappingPreferredCashOut != null -> overlappingPreferredCashOut
+                selectedBetButton != null && selectedBetButton.target.isEnabled -> {
+                    cashOutButtons.firstOrNull {
+                        it.id in panelNodeIds &&
+                            boundsMatchPanelSlot(it.target.bounds, selectedBetButton.target.bounds)
+                    }
                 }
+                preferredBetPanelBounds != null -> {
+                    cashOutButtons.firstOrNull {
+                        it.id in panelNodeIds && boundsMatchPanelSlot(it.target.bounds, preferredBetPanelBounds)
+                    } ?: cashOutButtons.firstOrNull { it.id in panelNodeIds }
+                }
+                else -> cashOutButtons.firstOrNull { it.id in panelNodeIds }
             }?.target
         } else {
             null
@@ -375,7 +441,11 @@ object AccessibilityController {
             betButton = selectedBetButton?.target,
             cancelButton = cancelButton,
             panelButtonsTopY = panelTopY,
-            cashOutButton = matchedCashOutButton ?: cashOutButtons.firstOrNull()?.target
+            cashOutButton = matchedCashOutButton ?: if (selectedBetButton == null && preferredBetPanelBounds == null && otherPanelAnchors.isEmpty()) {
+                cashOutButtons.firstOrNull()?.target
+            } else {
+                null
+            }
         )
         val hasCrashGameEvidence = selectedBetButton != null ||
             cancelButton != null ||
@@ -1018,17 +1088,23 @@ object AccessibilityController {
             return texts
         }
 
+        val maxAllowedWidth = (maxScreenWidth * 0.85f).toInt()
         for (node in panelNodes) {
             if (!isCancelButton(node.target)) continue
             val parent = node.parentId?.let { nodeById[it] }
             val parentLower = parent?.target?.primaryText()?.trim()?.lowercase().orEmpty()
             val promoteParent = !node.target.isClickable &&
                 parent != null &&
+                parent.target.isVisible &&
+                parent.target.isEnabled &&
+                !parent.target.isEditable &&
+                !parent.target.isCheckable &&
                 (parent.target.isClickable || parent.target.className.contains("Button", ignoreCase = true)) &&
                 parent.target.bounds.height in 36..360 &&
-                parent.target.bounds.width in 48..(maxScreenWidth * 0.85f).toInt() &&
+                parent.target.bounds.width in 48..maxAllowedWidth &&
                 !parentLower.contains("auto") &&
-                !parentLower.contains("cash")
+                !parentLower.contains("cash") &&
+                !isExitControlCandidate(parent.target)
             val chosen = if (promoteParent && parent != null) {
                 parent.copy(
                     target = parent.target.copy(
@@ -1038,7 +1114,10 @@ object AccessibilityController {
             } else {
                 node
             }
-            if (matchedIds.add(chosen.id)) {
+            val c = chosen.target
+            val validSize = c.bounds.width in 48..maxAllowedWidth && c.bounds.height in 32..360
+            val validControl = c.isClickable || c.className.contains("Button", ignoreCase = true)
+            if (c.isVisible && c.isEnabled && !c.isEditable && !c.isCheckable && validSize && validControl && matchedIds.add(chosen.id)) {
                 results += chosen
             }
         }
@@ -1047,9 +1126,10 @@ object AccessibilityController {
         for (node in panelNodes) {
             if (node.id in matchedIds) continue
             val t = node.target
+            if (!t.isVisible || !t.isEnabled || t.isCheckable) continue
             if (!(t.isClickable || t.className.contains("Button", ignoreCase = true))) continue
             if (t.isEditable || t.primaryText().isNotBlank()) continue
-            if (t.bounds.width < 48 || t.bounds.width > (maxScreenWidth * 0.85f).toInt()) continue
+            if (t.bounds.width < 48 || t.bounds.width > maxAllowedWidth) continue
             if (t.bounds.height !in 36..360) continue
             val childTexts = collectDescendantTexts(node.id)
             if (childTexts.isEmpty()) continue
@@ -1059,7 +1139,7 @@ object AccessibilityController {
                 c == "cancel" || c == "cancel bet" || c.startsWith("cancel ") || c.startsWith("cancel\n") || c.startsWith("cancel\r")
             } || combinedLower == "cancel" || combinedLower == "cancel bet" || combinedLower.startsWith("cancel ")
             val excluded = combinedLower.contains("auto") || combinedLower.contains("cash") || combinedLower.contains("alarm")
-            if (hasExplicitCancelChild && !excluded && matchedIds.add(node.id)) {
+            if (hasExplicitCancelChild && !excluded && !isExitControlCandidate(t) && matchedIds.add(node.id)) {
                 results += node.copy(
                     target = t.copy(text = childTexts.joinToString("\n"))
                 )
@@ -1070,15 +1150,28 @@ object AccessibilityController {
     }
 
     private fun isCancelButton(target: UiTarget): Boolean {
+        if (!target.isVisible || !target.isEnabled || target.bounds.isEmpty) return false
+        if (target.isEditable || target.isCheckable) return false
+        if (isExitControlCandidate(target)) return false
         val txt = target.primaryText().trim().lowercase()
         val id = target.viewId.lowercase()
-        if (txt.contains("alarm") || id.contains("alarm")) return false
-        return txt == "cancel" ||
+        if (txt.contains("alarm") || id.contains("alarm") ||
+            txt.contains("auto") || txt.contains("cash") ||
+            txt.contains("close") || txt.contains("dismiss")
+        ) {
+            return false
+        }
+        val explicitCancelText = txt == "cancel" ||
             txt == "cancel bet" ||
             txt.startsWith("cancel\n") ||
             txt.startsWith("cancel\r") ||
-            txt.startsWith("cancel ") ||
-            (id.contains("cancel") && !txt.contains("auto") && !txt.contains("cash"))
+            txt.startsWith("cancel ")
+        val explicitCancelId = id.contains("cancel") &&
+            !id.contains("search") &&
+            !id.contains("dialog") &&
+            !id.contains("close") &&
+            (target.isClickable || target.className.contains("Button", ignoreCase = true))
+        return explicitCancelText || explicitCancelId
     }
 
     private fun isStakeStepperMinus(target: UiTarget): Boolean {
@@ -1389,7 +1482,12 @@ object AccessibilityController {
 
     private fun collectClickableTargets(visibleNodes: List<ScannedNode>): List<UiTarget> {
         val seenKeys = mutableSetOf<String>()
-        val results = mutableListOf<UiTarget>()
+        val priorityResults = mutableListOf<UiTarget>()
+        val generalResults = mutableListOf<UiTarget>()
+        val priorityKeywords = listOf(
+            "aviator", "jetx", "spaceman", "crash", "balloon", "zeppelin",
+            "flyx", "mines", "plinko", "casino", "games", "lobby"
+        )
         for (node in visibleNodes) {
             val t = node.target
             if (!t.isVisible || !t.isEnabled || t.bounds.isEmpty) continue
@@ -1398,12 +1496,15 @@ object AccessibilityController {
             if (label.isBlank() && t.viewId.isBlank()) continue
             if (t.bounds.width < 32 || t.bounds.height < 24) continue
             val key = "${label.lowercase()}|${t.bounds.left},${t.bounds.top},${t.bounds.right},${t.bounds.bottom}"
-            if (seenKeys.add(key)) {
-                results += t
-                if (results.size >= 60) break
+            if (!seenKeys.add(key)) continue
+            val haystack = "${label.lowercase()} ${t.viewId.lowercase()}"
+            if (priorityKeywords.any { haystack.contains(it) }) {
+                priorityResults += t
+            } else if (generalResults.size < 300) {
+                generalResults += t
             }
         }
-        return results
+        return (priorityResults + generalResults).take(300)
     }
 
     private fun detectBalanceAndCurrency(
@@ -1651,9 +1752,11 @@ object AccessibilityController {
         var autoTargetField: UiTarget? = null
 
         if (autoCashLabel != null) {
+            val rowTolerance = maxOf(autoCashLabel.target.bounds.height * 2, 80)
             val rowNodes = panelNodes.filter { n ->
-                val sameParent = autoCashLabel.parentId != null && n.parentId == autoCashLabel.parentId
-                val sameRow = abs(n.target.bounds.centerY - autoCashLabel.target.bounds.centerY) <= 100f
+                val dy = abs(n.target.bounds.centerY - autoCashLabel.target.bounds.centerY)
+                val sameParent = autoCashLabel.parentId != null && n.parentId == autoCashLabel.parentId && dy <= 120
+                val sameRow = dy <= rowTolerance
                 sameParent || sameRow
             }
             val switchNode = if (autoCashLabel.target.isCheckable && autoCashLabel.target.isChecked != null) {
@@ -1684,21 +1787,35 @@ object AccessibilityController {
                 val t = n.target
                 val lower = t.primaryText().trim().lowercase()
                 val idLower = t.viewId.lowercase()
+                val clsLower = t.className.lowercase()
+                val isActualInputControl = t.isEditable ||
+                    clsLower.contains("edittext") ||
+                    clsLower.contains("textinput") ||
+                    idLower.contains("cashout") ||
+                    idLower.contains("autocash") ||
+                    idLower.contains("auto_cash") ||
+                    idLower.contains("target") ||
+                    (t.isClickable &&
+                        abs(t.bounds.centerY - autoCashLabel.target.bounds.centerY) <= rowTolerance &&
+                        t.bounds.centerX >= autoCashLabel.target.bounds.left &&
+                        (ANY_MULTIPLIER_REGEX.containsMatchIn(lower) ||
+                            com.example.service.ocr.OcrNumberParser.parseTargetValue(lower) != null))
                 t.nodeId != stakeField?.nodeId &&
                     t.nodeId != autoCashLabel.id &&
                     t.nodeId != switchNode?.id &&
                     t.nodeId != autoSwitchTarget?.nodeId &&
+                    t.isEnabled &&
+                    t.isVisible &&
                     !t.isCheckable &&
                     !lower.contains("auto") &&
                     !lower.contains("cancel") &&
                     !lower.contains("bet") &&
                     !lower.contains("cash out") &&
                     !lower.contains("cashout") &&
+                    !lower.contains("balance") &&
+                    !lower.contains("won") &&
                     lower != "-" && lower != "+" && lower != "−" &&
-                    (t.isEditable || idLower.contains("cashout") || idLower.contains("target") ||
-                        ANY_MULTIPLIER_REGEX.containsMatchIn(lower) ||
-                        com.example.service.ocr.OcrNumberParser.parseTargetValue(lower) != null ||
-                        parseNumericValue(lower) != null)
+                    isActualInputControl
             }
             autoTargetField = targetCandidate?.target
             autoTarget = targetCandidate?.let {

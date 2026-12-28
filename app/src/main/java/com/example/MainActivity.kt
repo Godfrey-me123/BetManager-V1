@@ -56,6 +56,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    fun finishFromExit() {
+        runOnUiThread {
+            explicitExitRequested = true
+            finishAllAndRemoveTask()
+        }
+    }
+
     private fun finishAllAndRemoveTask() {
         runCatching { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         runCatching { finishAffinity() }
@@ -71,10 +78,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        handleExitIntent(intent)
+        if (handleExitIntent(intent)) return
+        com.example.service.ScreenEarnerAccessibilityService.registerMainActivity(this)
+        if (!explicitExitRequested && (
+                com.example.service.ScreenEarnerAccessibilityService.exited ||
+                    getSharedPreferences("betmanager_state", MODE_PRIVATE)
+                        .getBoolean("app_intentionally_exited", false)
+                )
+        ) {
+            com.example.service.ScreenEarnerAccessibilityService.onAppLaunched(applicationContext)
+        }
     }
 
     override fun onDestroy() {
+        com.example.service.ScreenEarnerAccessibilityService.unregisterMainActivity(this)
         com.example.service.ScreenEarnerAccessibilityService.recordLifecycleDiagnostic(
             applicationContext,
             "MainActivity.onDestroy",
@@ -91,7 +108,8 @@ class MainActivity : ComponentActivity() {
         if (handleExitIntent(intent)) return
         captureDeepLinkExtras(intent)
 
-        com.example.service.ScreenEarnerAccessibilityService.onAppLaunched()
+        com.example.service.ScreenEarnerAccessibilityService.registerMainActivity(this)
+        com.example.service.ScreenEarnerAccessibilityService.onAppLaunched(applicationContext)
 
         enableEdgeToEdge()
 
@@ -121,6 +139,7 @@ class MainActivity : ComponentActivity() {
                     onSwitchToOverlay = { moveTaskToBack(true) },
                     onExitActivity = {
                         explicitExitRequested = true
+                        com.example.service.ScreenEarnerAccessibilityService.performFullExit(applicationContext, relaunchExit = false)
                         finishAllAndRemoveTask()
                     }
                 )

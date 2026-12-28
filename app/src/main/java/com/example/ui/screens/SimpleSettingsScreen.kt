@@ -52,6 +52,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.model.AfterLossMode
 import com.example.data.model.BettingMode
+import com.example.data.model.CashOutMode
 import com.example.data.model.StrategyConfig
 import com.example.ui.theme.EmeraldPrimary
 
@@ -94,6 +95,7 @@ fun SimpleSettingsScreen(
     onToggleAlertVibration: (Boolean) -> Unit = {},
     onToggleGameExitAlarm: (Boolean) -> Unit = {},
     onToggleContinuousRecovery: (Boolean) -> Unit = {},
+    onSelectCashOutMode: (CashOutMode) -> Unit = {},
     onToggleTimedAutoCashOut: (Boolean) -> Unit = {},
     onTimedAutoCashOutSecondsChange: (Double) -> Unit = {},
     onSaveConfig: ((StrategyConfig) -> Unit)? = null,
@@ -156,11 +158,8 @@ fun SimpleSettingsScreen(
     var selectedContinuousRecovery by remember(config.continuousRecoveryPinkAbove10x) {
         mutableStateOf(config.continuousRecoveryPinkAbove10x)
     }
-    var selectedTimedAutoCashOut by remember(config.timedAutoCashOutEnabled) {
-        mutableStateOf(config.timedAutoCashOutEnabled)
-    }
-    var selectedGameAutoCashOut by remember(config.gameAutoCashOutEnabled) {
-        mutableStateOf(config.gameAutoCashOutEnabled)
+    var selectedCashOutMode by remember(config.gameAutoCashOutEnabled, config.timedAutoCashOutEnabled) {
+        mutableStateOf(config.resolvedCashOutMode())
     }
     var gameAutoCashOutTargetText by remember {
         mutableStateOf(config.gameAutoCashOutTarget.toString())
@@ -237,7 +236,7 @@ fun SimpleSettingsScreen(
         val dLoss = dailyLossText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.dailyLossLimit
         val dProfit = dailyProfitText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.dailyProfitTarget
         val bFloor = balanceFloorText.toDoubleOrNull()?.takeIf { it >= 0.0 } ?: config.balanceFloor
-        val hBeat = heartbeatText.toLongOrNull()?.coerceIn(2000L, 15000L) ?: config.scanHeartbeatMs
+        val hBeat = heartbeatText.toLongOrNull()?.coerceIn(500L, 15000L) ?: config.scanHeartbeatMs
         val tol = toleranceText.toDoubleOrNull()?.coerceIn(0.01, 1.0) ?: config.stakeTolerance
         val sBal = startingBalanceText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: config.startingBalance
         val bStakePct = baseStakePercentageText.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: config.baseStakePercentage
@@ -252,9 +251,9 @@ fun SimpleSettingsScreen(
             stopAfterLosses = sLosses,
             cashOutTarget = cTarget,
             targetMultiplier = cTarget,
-            timedAutoCashOutEnabled = selectedTimedAutoCashOut,
+            timedAutoCashOutEnabled = selectedCashOutMode == CashOutMode.TIMED,
             timedAutoCashOutSeconds = tCashOutSeconds,
-            gameAutoCashOutEnabled = selectedGameAutoCashOut,
+            gameAutoCashOutEnabled = selectedCashOutMode == CashOutMode.GAME_ACO,
             gameAutoCashOutTarget = gTarget,
             bettingMode = selectedBettingMode,
             dailyLossLimit = dLoss,
@@ -284,7 +283,7 @@ fun SimpleSettingsScreen(
             onAddAmountChange(aAmount)
             onStopAfterLossesChange(sLosses)
             onCashOutTargetChange(cTarget)
-            onToggleTimedAutoCashOut(selectedTimedAutoCashOut)
+            onSelectCashOutMode(selectedCashOutMode)
             onTimedAutoCashOutSecondsChange(tCashOutSeconds)
             onBettingModeChange(selectedBettingMode)
             onDailyLossLimitChange(dLoss)
@@ -445,116 +444,87 @@ fun SimpleSettingsScreen(
                             .testTag("target_multiplier_input")
                     )
 
-                    Row(
+                    Text(
+                        text = "Cash-out mode",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                    Text(
+                        text = when (selectedCashOutMode) {
+                            CashOutMode.GAME_ACO -> "Recommended: uses the game's built-in Auto Cash Out switch and target. CASH hand stays hidden."
+                            CashOutMode.TIMED -> "Uses the floating CASH hand after confirmed upward flight. Game ACO setup is off."
+                            CashOutMode.MANUAL -> "No automatic cash-out. You control cash-out manually."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    SingleChoiceSegmentedButtonRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .testTag("cashout_mode_selector")
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp)
-                        ) {
-                            Text(
-                                text = "Timed Auto Cashout (CASHOUT Hand)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (selectedTimedAutoCashOut) {
-                                    "ON: CASHOUT hand requests Cash Out after ${formatTimedSecondsInput(parsedTimedSeconds?.takeIf { isTimedSecondsValid } ?: config.timedAutoCashOutSeconds)}s of confirmed upward flight"
-                                } else {
-                                    "OFF: Separate from multiplier Auto Cash Out; existing BET & game Auto Cash Out rules apply"
+                        val cashOutOptions = listOf(
+                            CashOutMode.GAME_ACO to "Game ACO",
+                            CashOutMode.TIMED to "Timed",
+                            CashOutMode.MANUAL to "Manual"
+                        )
+                        cashOutOptions.forEachIndexed { index, (mode, label) ->
+                            SegmentedButton(
+                                selected = selectedCashOutMode == mode,
+                                onClick = {
+                                    selectedCashOutMode = mode
+                                    onSelectCashOutMode(mode)
                                 },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (selectedTimedAutoCashOut) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                                shape = SegmentedButtonDefaults.itemShape(index = index, count = cashOutOptions.size),
+                                modifier = Modifier.testTag("cashout_mode_${mode.name.lowercase()}")
+                            ) {
+                                Text(label, maxLines = 1)
+                            }
                         }
-                        Switch(
-                            checked = selectedTimedAutoCashOut,
-                            onCheckedChange = { checked ->
-                                selectedTimedAutoCashOut = checked
-                                onToggleTimedAutoCashOut(checked)
+                    }
+
+                    AnimatedVisibility(visible = selectedCashOutMode == CashOutMode.GAME_ACO) {
+                        OutlinedTextField(
+                            value = gameAutoCashOutTargetText,
+                            onValueChange = { raw -> gameAutoCashOutTargetText = raw },
+                            label = { Text("Game Auto Cash Out target (e.g. 2.50x)") },
+                            isError = !isGameTargetValid,
+                            supportingText = {
+                                Text(if (isGameTargetValid) "Configured on game before bet placement." else "Enter target >= 1.01")
                             },
-                            modifier = Modifier.testTag("timed_cashout_toggle")
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .testTag("game_autocashout_target_input")
                         )
                     }
 
-                    OutlinedTextField(
-                        value = timedCashOutSecondsText,
-                        onValueChange = { raw ->
-                            timedCashOutSecondsText = raw
-                        },
-                        label = { Text("Cashout Time (seconds)") },
-                        isError = !isTimedSecondsValid,
-                        supportingText = {
-                            Text(
-                                if (isTimedSecondsValid) {
-                                    "Default: 6s. CASHOUT hand waits this many seconds after active flight and moving multiplier confirm (0.5s - 300s)."
-                                } else {
-                                    "Enter a positive number between 0.5 and 300 seconds."
-                                }
-                            )
-                        },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("timed_cashout_seconds_input")
-                    )
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(end = 12.dp)
-                        ) {
-                            Text(
-                                text = "Built-in Game Auto Cash Out",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (selectedGameAutoCashOut) {
-                                    "ON: Verifies game switch is ON and target is set before placing bet"
-                                } else {
-                                    "OFF: Game Auto Cash Out configuration skipped"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (selectedGameAutoCashOut) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = selectedGameAutoCashOut,
-                            onCheckedChange = { checked ->
-                                selectedGameAutoCashOut = checked
+                    AnimatedVisibility(visible = selectedCashOutMode == CashOutMode.TIMED) {
+                        OutlinedTextField(
+                            value = timedCashOutSecondsText,
+                            onValueChange = { raw -> timedCashOutSecondsText = raw },
+                            label = { Text("Cashout Time (seconds)") },
+                            isError = !isTimedSecondsValid,
+                            supportingText = {
+                                Text(
+                                    if (isTimedSecondsValid) {
+                                        "Default: 6s. Floating CASH hand waits after upward flight confirms (0.5s - 300s)."
+                                    } else {
+                                        "Enter a positive number between 0.5 and 300 seconds."
+                                    }
+                                )
                             },
-                            modifier = Modifier.testTag("game_autocashout_toggle")
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp)
+                                .testTag("timed_cashout_seconds_input")
                         )
                     }
-
-                    OutlinedTextField(
-                        value = gameAutoCashOutTargetText,
-                        onValueChange = { raw -> gameAutoCashOutTargetText = raw },
-                        label = { Text("Game Auto Cash Out target (e.g. 2.50x)") },
-                        isError = !isGameTargetValid,
-                        supportingText = {
-                            Text(if (isGameTargetValid) "Configured on game before bet placement." else "Enter target >= 1.01")
-                        },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("game_autocashout_target_input")
-                    )
                 }
             }
 

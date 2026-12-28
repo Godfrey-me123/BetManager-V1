@@ -629,20 +629,20 @@ class PreparedStakeFastPathAndTimingTest {
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(4000L))
         assertEquals(
-            "Unresolved pending settlement must block placing another bet in Round 2",
-            1,
+            "Unresolved pending settlement from Round 1 must not block placing a bet in Round 2",
+            2,
             platform.betClickCount.get()
         )
         assertTrue(engine.pendingSettlementCount() >= 1)
 
-        // Now resolve the pending bet via confirmed win (balance jumps 1000 -> 1040 + crash event),
-        // then verify pre-edit + fast-path execution proceeds cleanly in Round 3.
+        // Round 2 settles on CRASHED (win), while Round 1 remains pending in pendingSettlementBets.
+        // Neither pre-edit nor Round 3's fast-path bet may be blocked by the older unresolved Round 1 record.
         platform.balance = 1040.0
         platform.ribbonMultipliers = listOf(2.15, 1.80, 2.30)
         platform.lastCrashMultiplier = 2.15
         platform.phase = GamePhase.CRASHED
         engine.handleScreenEvent(platform.buildMap(4500L))
-        assertEquals(0, engine.pendingSettlementCount())
+        assertEquals(1, engine.pendingSettlementCount())
 
         platform.betAcceptedByGame = false
         platform.phase = GamePhase.IN_FLIGHT

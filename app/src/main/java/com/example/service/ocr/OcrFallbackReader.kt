@@ -152,7 +152,7 @@ class OcrFallbackReader(
     val isSupported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
     /** True when accessibility left something we need (so the screenshot cost is justified). */
-    fun needsOcr(map: ScreenMap): Boolean {
+    fun needsOcr(map: ScreenMap, includeAutoCashOut: Boolean = true): Boolean {
         if (!map.gameWindowFound && map.platformScreenType == com.example.service.PlatformScreenType.LOGIN_SCREEN) {
             return false
         }
@@ -171,21 +171,29 @@ class OcrFallbackReader(
                     (map.ribbonMultipliers.isEmpty() && map.lastCrashMultiplier == null)
             com.example.service.GamePhase.UNKNOWN -> true
         }
-        val missingAutoCashOutControls = map.autoCashOutState == SwitchState.UNREADABLE ||
-            (map.autoCashOutState == SwitchState.ON && map.autoCashOutTarget == null) ||
-            map.autoCashOutSwitchTarget == null ||
-            map.autoCashOutTargetField == null ||
-            map.autoTabButton == null ||
-            map.activeTab == com.example.service.ActiveTabState.UNKNOWN
+        // When the game's Bet tab is confirmed active with a visible Auto tab button,
+        // ACO controls are hidden inside the Auto tab until switched, so don't force full-screen OCR on every frame.
+        val onBetTabWithAutoTabVisible = map.activeTab == com.example.service.ActiveTabState.BET &&
+            map.autoTabButton != null
+        val missingAutoCashOutControls = includeAutoCashOut &&
+            !onBetTabWithAutoTabVisible &&
+            (
+                map.autoCashOutState == SwitchState.UNREADABLE ||
+                    (map.autoCashOutState == SwitchState.ON && map.autoCashOutTarget == null) ||
+                    map.autoCashOutSwitchTarget == null ||
+                    map.autoCashOutTargetField == null ||
+                    map.autoTabButton == null ||
+                    map.activeTab == com.example.service.ActiveTabState.UNKNOWN
+                )
         return map.balance == null ||
             missingAutoCashOutControls ||
             missingPhaseMultiplier
     }
 
-    suspend fun capture(): OcrFrame? {
+    suspend fun capture(bypassThrottle: Boolean = false): OcrFrame? {
         if (!isSupported) return null
         val now = clock()
-        if (now - lastAtMs < minIntervalMs) return null
+        if (!bypassThrottle && now - lastAtMs < minIntervalMs) return null
         lastAtMs = now
         val bmp = screenshot() ?: return null
         return try {

@@ -1,0 +1,577 @@
+=== AI EXECUTION COMMANDS (INSPECT & FIX) ===
+COMMAND: Execute a complete, phased audit and fix of this repository based strictly on the specifications below.
+
+1. INSPECT FIRST (Do not guess or modify yet):
+   - Read and trace every file listed in "PART B" and "SECTION 5" (GameSessionRecoveryManager.kt, AutomationEngine.kt, AutoTouchDriver.kt, AccessibilityController.kt, GameSessionModels.kt, UiPresentationState.kt, and the test files).
+   - Map every actual code defect you find directly to the Hard Stops (H1–H6) and Soft Failures (S1–S12) defined below.
+   - Check whether native package launching and browser `openUrlInPackage` in `AutoTouchDriver.kt` are properly implemented or stubbed.
+
+2. FIX SECOND (Targeted modifications only — NO REBUILD):
+   - Apply the required fixes in `PART C`, `PART D`, and `SECTION 4` to harden auto-return for both native apps and browser games.
+   - Ensure `planReconnectionAction` follows the exact priority order for native and browser branches, and never wedges in `REOPENING_GAME` on failed dispatch.
+   - Fix UI/logic consistency: `AcoChipState.READY` must match `canAutoBet` ACO gate, surface short block reasons, and keep `intentionallyStopped` disabling auto-return.
+
+3. VERIFY & TEST:
+   - Extend and run `AutoReturnAndOverlayStabilityTest.kt`, `RecoverySequenceAndReconnectionTest.kt`, and `GameExitAndAlarmTest.kt` to cover N1–N4, B1–B4, and S1–S6.
+   - Compile the project and verify zero regressions in confirmed-win debt clear, ACO session generation, or overlay state.
+
+4. REPORT DELIVERABLE:
+   - Output the final report following the exact structure in `PART G` and `SECTION 8` (root causes mapped to H/S IDs, exact files/methods changed, behavior matrix, and test pass/fail results).
+=============================================
+
+BETMANAGER — FULL DETAILED PROMPT
+AUTO-RETURN TO GAME + SYSTEM CONSISTENCY (NO REBUILD)
+
+CONTEXT
+Engine Phases 1–4 (confirmed-win debt clear, ACO on every game entry, session generation,
+bet gate) and UI presentation mapper (UiSystemState, AcoChip, recovery strip, CashOutMode)
+are largely in place in v5.
+
+Reported product failure:
+Automatic return to the game after leaving the game (user or accidental) is not working
+reliably.
+
+This prompt prioritises fixing auto-return with root-cause honesty, then closing remaining
+UI/logic consistency gaps. Do NOT rebuild the app. Do NOT create a second recovery manager.
+
+───
+
+PART A — WHY AUTO-RETURN FAILS (AUTHORITATIVE ANALYSIS)
+
+Auto-return is implemented as:
+GameSessionRecoveryManager.evaluate / planReconnectionAction
+• AutomationEngine.attemptGameReconnectionStep
+• schedule via gameReconnectionJob from processScreenMap
+
+Intended path (accidental leave while automation still RUNNING):
+1. Session snapshot exists: sessionActive, !intentionallyStopped, hasIdentifiedGameAndPlatform
+2. Scans show departure (launcher / other package / lobby without game / wrong game)
+3. After confirm scans/time → recoveryState = GAME_MISSING
+4. attemptGameReconnectionStep runs under sequenceMutex
+5. planReconnectionAction chooses:
+LaunchAppOrUrl | NavigateBack | TapTarget (lobby card)
+6. On dispatch → VERIFYING_GAME
+7. When game window found again → SESSION_ACTIVE (“Session resumed”)
+
+HARD STOPS (return deliberately disabled):
+H1. sessionIntentionallyStopped == true
+Set by Stop / Exit paths. evaluate() returns IDLE; attemptGameReconnectionStep returns false.
+USER EXIT/STOP MUST NOT auto-return under current design.
+H2. !_state.isRunning
+H3. !hasIdentifiedGameAndPlatform (session never locked onto a game)
+H4. Current package is BetManager (own app) → plan = None (do not hijack BM UI)
+H5. LOGIN_SCREEN on same platform → plan = None
+H6. map.hasImeWindow → plan = None
+
+SOFT FAILURES (accidental leave, still Running — return still fails):
+S1. Confirm delay: multiple missing scans / CONFIRM_MISSING_MS / LOADING_GRACE before GAME_MISSING
+S2. cooldownMsForAttempt between retries — feels stuck
+S3. recoveryAttemptCount >= MAX_RECOVERY_ATTEMPTS or MAX_TRANSIENT_RECOVERY_ATTEMPTS → exhausted
+S4. sequenceMutex.tryLock() fails (bet sequence holds lock)
+S5. isBetActionPending / isBetExecutionQueuedOrRunning interaction with gameVisibleNow
+S6. findLobbyNavigationTarget finds no card → weak fallback to Back/URL
+S7. LaunchAppOrUrl / package launch fails; urlFailureCount escalation
+S8. performRecoveryBack not proceedable on device/WebView
+S9. isSameBettingPlatform / isWrongGameActive misclassification
+S10. Blank packageName scan branch weak reopen behaviour
+S11. gameReconnectionJob single-flight stuck or cancelled incorrectly
+S12. On recovery boundary, invalidatePreparedStakeState(bumpSessionGeneration=true) —
+correct for ACO, but user sees ACO_SETUP after return (must re-verify; not same as “failed return”)
+
+PRODUCT DISTINCTION (must preserve unless product changes):
+• Intentional Stop/Exit → NO auto-return (keep)
+• Accidental leave while Start active → MUST auto-return reliably
+If product later wants “Exit but keep watching and pull me back”, that is a NEW explicit
+mode — do not silently overload Stop/Exit.
+
+───
+
+PART B — FILES TO INSPECT / FIX (AUTO-RETURN)
+
+Primary:
+app/src/main/java/com/example/data/engine/GameSessionRecoveryManager.kt
+- evaluate()
+- planReconnectionAction()
+- findLobbyNavigationTarget()
+- recordAttemptOutcome()
+- isRecoveryExhausted()
+- cooldownMsForAttempt()
+- constants: CONFIRM_MISSING_MS, LOADING_GRACE_MS, MAX_*_ATTEMPTS
+
+app/src/main/java/com/example/data/engine/AutomationEngine.kt
+- processScreenMap recoveryEval block
+- schedule / gameReconnectionJob
+- attemptGameReconnectionStep()
+- sessionIntentionallyStopped / stop() / exit paths
+- buildUpdatedSessionSnapshot / persist snapshot
+- recovery boundary invalidatePreparedStakeState
+
+app/src/main/java/com/example/service/AutoTouchDriver.kt
+- performRecoveryBack()
+- launch package / openUrl paths used by recovery
+
+app/src/main/java/com/example/service/AccessibilityController.kt
+- isLauncherPackage, isIgnoredSystemPackage, package helpers
+
+Models:
+app/src/main/java/com/example/data/model/GameSessionModels.kt (GameSessionSnapshot, GameRecoveryState)
+
+Tests (extend, do not delete):
+AutoReturnAndOverlayStabilityTest.kt
+RecoverySequenceAndReconnectionTest.kt
+GameExitAndAlarmTest.kt
+
+UI (status only — recovery flow messaging):
+UiPresentationState.kt (FINDING_GAME while recovery flow)
+SimpleHomeScreen.kt / FloatingHandsOverlayManager.kt (subtitle shows recovery message)
+
+───
+
+PART C — REQUIRED FIXES FOR AUTO-RETURN
+
+C1. Separate “intentional leave” from “accidental leave” clearly in logs and UI
+- When intentionallyStopped: status subtitle e.g. “Stopped — auto-return off”
+- When GAME_MISSING and Running: primary state FINDING_GAME, subtitle e.g.
+“Returning to {gameTitle}… (attempt N)”
+
+C2. Ensure accidental path always schedules reconnect when:
+isRunning && !intentionallyStopped && hasIdentifiedGameAndPlatform
+&& recoveryState in {GAME_MISSING, REOPENING_GAME, VERIFYING_GAME}
+&& !recovery exhausted
+- Do not drop schedule solely because a previous job finished without advancing state
+- If plan was None but not exhausted, re-evaluate on next scan with fresh map
+
+C3. Strengthen planReconnectionAction fallbacks (order):
+1) If same platform + GAME_LOBBY/PLATFORM_HOME → find and tap game card (improve matcher:
+title, partial title, known game keywords from snapshot.gameTitle)
+2) Else if browser session with valid fullGameUrl and urlFailureCount under max → Launch URL
+3) Else Launch platform package
+4) Else NavigateBack (limited times)
+5) Else None only when exhausted
+Log every plan decision with reason + package + screenType + attempt count.
+
+C4. Never wedge in REOPENING_GAME
+- On failed dispatch: return to GAME_MISSING (retryable) as existing tests require
+- On success: VERIFYING_GAME then SESSION_ACTIVE when game valid
+- Cooldown must not be so large that return feels dead (cap reasonably; keep backoff)
+
+C5. Mutex / bet interaction
+- If game is NOT visible, do not block reconnect solely because a stale bet lock exists;
+clear timed-out locks first (already partially present — verify)
+- If game IS visible and bet in progress, do not steal focus (keep)
+
+C6. Own-app rule
+- Keep: do not auto-navigate while user is inside BetManager UI
+- Optional: if Running + GAME_MISSING + user on BM, show explicit UI action
+“Return to game” button that calls the same attemptGameReconnectionStep
+(user-initiated return from BM is OK; automatic hijack is not)
+
+C7. After successful SESSION_ACTIVE
+- ACO re-verify for new session generation (already bumped on recovery boundary) —
+expected; ensure UI shows ACO_SETUP then READY, not a false “failed return”
+- Betting remains blocked until ACO READY when Game ACO mode enabled
+
+C8. Do NOT enable auto-return after intentional Stop/Exit unless product adds a new setting
+e.g. “Keep session and auto-reopen game after leave” default OFF.
+
+───
+
+PART D — REMAINING SYSTEM CONSISTENCY (P1)
+
+D1. Ready chip ⇔ bet gate
+UiPresentationMapper.mapAcoChip currently treats TARGET_VERIFIED like Ready.
+canAutoBet requires status == READY.
+Fix: chip READY only when status == READY (and switch ON + target match when enabled).
+TARGET_VERIFIED → SETUP or intermediate, not user-facing Ready.
+Goal: UI Ready always means canAutoBet ACO gate can pass (same session gen).
+
+D2. Surface block reason when shouldBet && !canAutoBet
+Use existing reject reasons (acoNotReady, recoveryGate, …) as one short subtitle line
+on Home + Overlay (via resolveShortSubtitle or dedicated field).
+Do not spam logs only.
+
+D3. Notifications
+ACO notices: one sticky aligned to AcoChipState (Setup… / Fix needed); cancel on READY.
+
+───
+
+PART E — FLOW CHECKLIST (VERIFY AFTER FIX)
+
+Accidental leave (engine still Running):
+1. Start automation on identified game, ACO READY, Watching.
+2. Switch to launcher (or another app) without pressing Stop.
+3. Expect: recoveryState GAME_MISSING within confirm window; FINDING_GAME UI;
+reconnect attempts logged; game reopens or lobby card tapped; SESSION_ACTIVE;
+ACO_SETUP → READY; then bets allowed again.
+4. First launch fail → stays GAME_MISSING (not wedged REOPENING_GAME); retry succeeds.
+
+Intentional leave:
+5. Press Stop or Exit → intentionallyStopped; NO auto-return; UI shows stopped, not “Returning…”.
+
+Own app:
+6. While Running, open BetManager UI → no forced navigation; optional manual “Return to game”.
+
+Login:
+7. Land on login → no infinite back loop; status explains waiting/login.
+
+Win clear regression:
+8. Debt then confirmed win → debt 0; delayed loss cannot restore; next stake base.
+
+ACO regression:
+9. Lobby re-enter → new session gen → ACO not READY until verified; bet blocked until READY.
+
+UI regression:
+10. Home and Overlay same UiSystemState, same ACO chip, same recovery strip.
+11. CashOutMode exclusivity: Game / Timed / Manual.
+
+───
+
+PART F — IMPLEMENTATION CONSTRAINTS
+• Do not rebuild the application.
+• Do not create another recovery manager or ACO controller.
+• Preserve: confirmed-win debt clear, lastConfirmedWin markers, session generation,
+ACO bet gate, Safety Zone / stopAfterLosses, strategy matching, settlement protections,
+overlay hide/restore, TYPE_ACCESSIBILITY_OVERLAY model.
+• Prefer targeted fixes in GameSessionRecoveryManager + attemptGameReconnectionStep.
+• Compile and extend AutoReturnAndOverlayStabilityTest / RecoverySequenceAndReconnectionTest.
+• Report: root causes found (with method names), files changed, test results, and whether
+intentional Stop still correctly disables auto-return.
+
+───
+
+PART G — DELIVERABLE FORMAT
+1. Root causes confirmed on device/logic (map to H1–H6 / S1–S12)
+2. Exact files/methods changed
+3. Behaviour matrix:
+Accidental leave | Intentional stop | Own app | Login | Exhausted attempts
+4. Test results (pass/fail per Part E items)
+5. No success claim without verifying accidental leave while Running actually reopens game
+(or taps correct lobby card) in the test harness / documented manual check
+
+BETMANAGER — FULL DETAILED PROMPT
+AUTOMATIC RETURN TO GAME (BROWSER + NATIVE APPS)
+Target: existing BetManager codebase. Do NOT rebuild the application.
+Do NOT create a second recovery manager. Fix and harden the existing path.
+
+GOAL
+While automation is RUNNING and the session was NOT intentionally stopped,
+if the user leaves the game (accidentally or by navigating away — Home, recents,
+another app, lobby, wrong game, browser tab change), the system MUST automatically
+return to the SAME identified game on:
+
+A) Native app games (package-based platforms, e.g. BetPawa app)
+B) Browser games (Chrome/WebView/Custom Tabs with fullGameUrl)
+
+After successful return:
+• recoveryState → SESSION_ACTIVE
+• Session generation rules for ACO still apply (re-verify ACO before betting)
+• Progression, pending settlements, strategies, stats preserved
+
+Intentional Stop / Exit MUST continue to disable auto-return (unless a future
+explicit setting is added; do not add that setting in this task unless already present).
+
+───
+
+1. CURRENT ARCHITECTURE (USE THESE — DO NOT REPLACE)
+
+───
+
+GameSessionRecoveryManager.kt
+• evaluate(saved, map, isRunning, driver, eventTimeMs)
+→ RecoveryEvaluation (updatedSnapshot, recoveryState, blockAutoBet, …)
+• planReconnectionAction(saved, map, ownAppPackageName, eventTimeMs)
+→ RecoveryActionPlan: None | LaunchAppOrUrl | NavigateBack | TapTarget
+• recordAttemptOutcome(...)
+• isRecoveryExhausted(...)
+• findLobbyNavigationTarget(...)
+• isSameBettingPlatform / isWrongGameActive / classifyEffectiveScreen
+• Constants: CONFIRM_MISSING_MS, LOADING_GRACE_MS, MAX_RECOVERY_ATTEMPTS,
+MAX_TRANSIENT_RECOVERY_ATTEMPTS, MAX_BACK_FALLBACK_ATTEMPTS, MAX_URL_FAILURES,
+cooldownMsForAttempt
+
+AutomationEngine.kt
+• processScreenMap → recoveryEval → schedule gameReconnectionJob
+• attemptGameReconnectionStep(mapOverride, nowMs, snapshotOverride)
+• sessionIntentionallyStopped, stop(), exit paths
+• activeSessionSnapshot persistence via repository
+• On recovery boundary: invalidatePreparedStakeState(bumpSessionGeneration=true)
+
+AutoTouchDriver.kt / AccessibilityController.kt
+• performRecoveryBack
+• package launch / openUrlInPackage (or equivalent used by recovery)
+• isLauncherPackage, isIgnoredSystemPackage
+
+Models
+• GameSessionSnapshot: gameTitle, platformPackage, fullGameUrl, isBrowserPlatform,
+recoveryState, recoveryAttemptCount, urlFailureCount, gameMissingSinceMs,
+intentionallyStopped, sessionActive, hasIdentifiedGameAndPlatform, …
+
+Tests to extend
+• AutoReturnAndOverlayStabilityTest.kt
+• RecoverySequenceAndReconnectionTest.kt
+• GameExitAndAlarmTest.kt
+
+───
+
+2. WHY IT FAILS TODAY (FIX THESE)
+
+───
+
+HARD STOPS (keep intentional; document in UI):
+H1. intentionallyStopped / Stop / Exit → no auto-return (KEEP)
+H2. !isRunning → no auto-return (KEEP)
+H3. !hasIdentifiedGameAndPlatform → nothing to return to (KEEP; ensure identification is solid)
+H4. Current package is BetManager → plan None (KEEP auto-hijack off; optional manual button)
+H5. LOGIN_SCREEN → plan None (KEEP; no auto-login)
+H6. IME open → plan None (KEEP; retry when IME closes)
+
+SOFT FAILURES (MUST FIX for browser + native):
+S1. Confirm delay too strict or missing-scan logic never reaches GAME_MISSING
+S2. Cooldown too aggressive → appears dead
+S3. Attempts exhausted too early without useful actions
+S4. sequenceMutex / stale bet locks block reconnect when game is NOT visible
+S5. findLobbyNavigationTarget weak matching → never taps game card
+S6. Browser: fullGameUrl missing, invalid, or openUrl always fails; urlFailureCount not recovered
+S7. Native: package launch fails once and does not retry cleanly
+S8. performRecoveryBack fails on WebView/OEM; no alternate path
+S9. isSameBettingPlatform / isBrowserPlatform misclassification (browser treated as native or reverse)
+S10. Blank packageName scans stall recovery
+S11. gameReconnectionJob single-flight stuck; no reschedule on next scan
+S12. Wedge in REOPENING_GAME after failed dispatch (tests already forbid this — enforce)
+
+───
+
+3. PLATFORM-SPECIFIC REQUIRED BEHAVIOUR
+
+───
+
+3.1 NATIVE APP GAMES
+Session must store at minimum:
+• platformPackage (non-blank)
+• gameTitle
+• isBrowserPlatform = false
+• hasIdentifiedGameAndPlatform = true when GAME_ACTIVE seen
+
+Reopen plan priority when GAME_MISSING / wrong game / external package:
+1. If still on same platform package and screen is GAME_LOBBY or PLATFORM_HOME:
+TapTarget via improved findLobbyNavigationTarget(gameTitle, aliases)
+2. Else LaunchAppOrUrl(packageName = platformPackage, fullUrl = null)
+→ start the native app (main activity / existing launch helper)
+3. If launch fails: NavigateBack limited times (MAX_BACK_FALLBACK_ATTEMPTS)
+4. Retry launch after cooldown
+5. Only then exhaust
+
+On VERIFYING_GAME:
+• Accept SESSION_ACTIVE when gameWindowFound && same platform && !wrongGame
+
+3.2 BROWSER GAMES
+Session must store at minimum:
+• platformPackage (browser package, e.g. chrome / custom tab host if known)
+• fullGameUrl (https URL used when session was identified)
+• isBrowserPlatform = true
+• gameTitle
+• hasIdentifiedGameAndPlatform = true
+
+Reopen plan priority:
+1. If same browser package and GAME_LOBBY / PLATFORM_HOME / site home with visible game card:
+TapTarget matching gameTitle
+2. If fullGameUrl valid AND urlFailureCount < MAX_URL_FAILURES:
+LaunchAppOrUrl(packageName = platformPackage, fullUrl = fullGameUrl)
+→ open URL in the same browser package when possible
+3. If URL launch fails: increment urlFailureCount; fallback LaunchAppOrUrl(package only)
+to bring browser to foreground, then next cycles try lobby tap or URL again
+4. NavigateBack limited times if inside wrong path on same browser
+5. Exhaust only after package+url+back paths have been tried per attempt budget
+
+URL validity:
+• Must be http/https
+• Prefer same host family as when session was saved (if host known)
+• Reject blank, javascript:, about:blank, nonsense
+
+3.3 SHARED RULES (BOTH)
+• While user is on launcher / other app: prefer LaunchApp (native) or Launch URL/package (browser)
+• While user is on wrong game on same platform: NavigateBack or lobby navigation toward saved gameTitle
+• Never auto-return when intentionallyStopped or !isRunning
+• Never auto-login
+• Never force-navigate while package is BetManager (optional UI: “Return to game” calls same executor)
+
+───
+
+4. IMPLEMENTATION REQUIREMENTS
+
+───
+
+4.1 evaluate() — arm GAME_MISSING reliably
+• When Running + valid session + game not present (launcher, other package, lobby without game,
+wrong game after confirm): set GAME_MISSING with gameMissingSinceMs, missingScanCount
+• Respect short grace for LOADING_OR_ERROR / blank package to avoid false exits
+• After grace/confirm: must reach GAME_MISSING so reconnect can schedule
+• blockAutoBet = true while in recovery flow
+
+4.2 Scheduling
+• When recoveryState is GAME_MISSING, REOPENING_GAME, or VERIFYING_GAME (and not exhausted):
+ensure attemptGameReconnectionStep is scheduled from processScreenMap
+• If previous job finished without SESSION_ACTIVE, next scan may schedule again (respect cooldown)
+• Single-flight OK; must not permanently suppress future schedules after failure
+
+4.3 attemptGameReconnectionStep
+• Entry guards: isRunning && !sessionIntentionallyStopped && snapshot recovery not IDLE/SESSION_ACTIVE
+• Clear timed-out bet locks before tryLock when game not visible
+• If game not visible, do not skip solely due to stale pending flags without timeout clear
+• Apply plan; on success → VERIFYING_GAME; on failure → GAME_MISSING (retryable), never wedge REOPENING_GAME
+• Persist snapshot + update UI recoveryState / recoveryStatusMessage / short subtitle
+
+4.4 planReconnectionAction — browser vs native branch
+Explicit branch on saved.isBrowserPlatform (and/or non-blank fullGameUrl):
+
+Pseudocode intent (adapt to existing sealed class):
+if (!sessionActive || intentionallyStopped || !hasIdentifiedGameAndPlatform) None
+if (IME) None
+if (game visible && same platform && !wrongGame) None
+if (own BetManager package) None
+if (LOGIN_SCREEN same platform) None
+if (exhausted) None
+
+if (samePlatform && (GAME_LOBBY || PLATFORM_HOME)) {
+lobbyTap = findLobbyNavigationTarget(...)
+if (lobbyTap != null) return TapTarget
+}
+if (saved.isBrowserPlatform || !saved.fullGameUrl.isNullOrBlank()) {
+if (validUrl && urlFailureCount < MAX) return LaunchAppOrUrl(pkg, url)
+return LaunchAppOrUrl(pkg, fullUrl = null) // foreground browser
+} else {
+return LaunchAppOrUrl(pkg, fullUrl = null) // native app
+}
+if (attemptCount < MAX_BACK) return NavigateBack
+return None
+
+4.5 findLobbyNavigationTarget — improve for both platforms
+• Match against saved.gameTitle (exact, contains, case-insensitive)
+• Optional: strip common suffixes (e.g. "Crash", "Aviator") soft match
+• Prefer clickable targets that look like game cards, not generic "Home"/"Profile"
+• Log candidate texts when no match (diagnostic)
+
+4.6 Driver capabilities
+• Native: launch package must actually start the app (verify implementation not stubbed false)
+• Browser: openUrlInPackage(url, packageName) must work; if currently stubbed return false,
+implement real path via existing accessibility/driver helpers or Intent from service context
+• performRecoveryBack: keep; use only as fallback
+
+4.7 UI messaging (use existing UiPresentationMapper)
+• recovery flow → UiSystemState.FINDING_GAME
+• Subtitle examples:
+"Returning to {gameTitle}… (attempt N)"
+"Opening app…" / "Opening game link…"
+"Stopped — auto-return off" when intentionallyStopped
+• After SESSION_ACTIVE: normal WATCHING / ACO_SETUP as appropriate
+• Do not show “Ready to bet” until ACO gate satisfied when Game ACO mode on
+
+4.8 Preserve on return
+• Authoritative progression (stake, losses, deficit)
+• Pending settlements (subject to existing stale/win markers)
+• Strategies, config, requested ACO target, statistics
+• Invalidate ACO READY for new session generation; re-verify
+
+───
+
+5. FILES TO MODIFY (EXPECTED)
+
+───
+
+data/engine/GameSessionRecoveryManager.kt (evaluate, plan, lobby match, browser/native branch)
+data/engine/AutomationEngine.kt (schedule, attemptGameReconnectionStep, locks, messages)
+service/AutoTouchDriver.kt (launch package / openUrl if broken or stubbed)
+service/AccessibilityController.kt (helpers if needed)
+data/model/GameSessionModels.kt (only if snapshot fields missing for URL/browser flag)
+data/engine/UiPresentationState.kt (subtitle strings for return attempts)
+tests: AutoReturnAndOverlayStabilityTest.kt
+tests: RecoverySequenceAndReconnectionTest.kt (add browser + native cases)
+
+Optional small UI:
+SimpleHomeScreen / Overlay — show recovery subtitle only (mapper-driven)
+
+───
+
+6. TESTS REQUIRED (MUST PASS)
+
+───
+
+NATIVE
+N1. Running + identified native session + exit to launcher → LaunchAppOrUrl(package, null) dispatched
+N2. First launch fail → state GAME_MISSING (not stuck REOPENING_GAME); second attempt succeeds → VERIFYING_GAME
+N3. Same platform lobby → TapTarget with game title match when card present
+N4. Stop pressed → no launch / no back recovery actions
+
+BROWSER
+B1. Running + identified browser session with fullGameUrl + exit → LaunchAppOrUrl(pkg, url) preferred
+B2. URL launch fail → urlFailureCount++; later attempt package-only or retry URL per rules
+B3. Browser on site home with game card → TapTarget works
+B4. Invalid/blank URL → does not crash; falls back to package launch
+
+SHARED
+S1. Intentional Stop/Exit → zero auto-return actions
+S2. Own BetManager package → plan None
+S3. LOGIN_SCREEN → plan None
+S4. Successful return → SESSION_ACTIVE; progression unchanged by reconnect itself
+S5. After return, ACO not READY until re-verify when Game ACO enabled; canAutoBet false until READY
+S6. No wedge in REOPENING_GAME after failed dispatch
+
+───
+
+7. CONSTRAINTS
+
+───
+
+• Do not rebuild the app
+• Do not replace GameSessionRecoveryManager with a new class
+• Do not clear recovery debt on reconnect (only confirmed win clears debt)
+• Do not weaken ACO bet gate or session generation rules
+• Preserve Safety Zone / stopAfterLosses, strategy matching, settlement, overlay occlusion hide/restore
+• Compile after changes; run the tests above
+• Report root causes (map to H/S list), files/methods changed, test matrix results
+
+───
+
+8. DELIVERABLE
+
+───
+
+1. Root causes fixed (H/S ids)
+2. Browser vs native plan order (final)
+3. Exact files/methods changed
+4. Test results N1–N4, B1–B4, S1–S6
+5. Note any remaining device-only limits (OEM back gesture, browser intent restrictions)
+6. No success claim without native + browser test coverage passing
+
+BETMANAGER — COPY-PASTE MASTER PROMPT
+AUTO-RETURN FOR BROWSER + NATIVE (NO REBUILD)
+
+Read and execute: prompts/06_AUTO_RETURN_BROWSER_AND_NATIVE_FULL_PROMPT.txt
+
+TASK IN ONE PARAGRAPH
+Harden existing GameSessionRecoveryManager + AutomationEngine.attemptGameReconnectionStep
+so that while automation is RUNNING and not intentionally stopped, leaving the game
+(launcher, other app, lobby, wrong game, browser navigation) automatically returns to the
+same identified game for BOTH native app packages and browser games (fullGameUrl).
+Improve lobby card matching, package launch, URL open, fallbacks, scheduling, and
+no-wedge-on-REOPENING_GAME. Keep Stop/Exit as no auto-return. Keep ACO session re-verify
+after return. Extend AutoReturnAndOverlayStabilityTest and RecoverySequenceAndReconnectionTest
+for native and browser matrices.
+
+NON-NEGOTIABLES
+• No app rebuild; no second recovery manager
+• Intentional Stop/Exit → no auto-return
+• Accidental leave while Running → must reopen native OR browser game
+• Failed dispatch → GAME_MISSING retryable, never stuck REOPENING_GAME
+• Preserve win debt clear, ACO bet gate, session generation, strategies, settlements
+• Report root causes, files changed, test results for native + browser
+
+=== AI POST-EXECUTION CHECKLIST ===
+Before concluding your response, confirm each item:
+[ ] All listed files were inspected prior to editing.
+[ ] Root causes are explicitly mapped to H1–H6 and S1–S12.
+[ ] Native (N1–N4), Browser (B1–B4), and Shared (S1–S6) tests were added/updated and executed.
+[ ] Project compiles with zero new errors.
+[ ] No new recovery manager or ACO controller was created.
+[ ] Final deliverable report strictly follows PART G and SECTION 8.
+=====================================

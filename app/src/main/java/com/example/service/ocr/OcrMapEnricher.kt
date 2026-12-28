@@ -128,11 +128,32 @@ class OcrMapEnricher(
         if (m.autoCashOutClearButton == null && cur.autoCashOutClearTarget != null) {
             m = m.copy(autoCashOutClearButton = cur.autoCashOutClearTarget.value); used += "autoCashOutClear"
         }
+        val anchorBetBounds = m.betButton?.bounds ?: cur.betButtonTarget?.value?.bounds
+        val acoRowBounds = listOfNotNull(
+            m.autoCashOutSwitchTarget?.bounds,
+            m.autoCashOutTargetField?.bounds,
+            cur.autoCashOutSwitchTarget?.value?.bounds,
+            cur.autoCashOutTargetField?.value?.bounds
+        ).filter { !it.isEmpty }
+        fun overlapsAcoRow(bounds: com.example.service.RectBounds): Boolean =
+            acoRowBounds.any { aco ->
+                aco.overlaps(bounds) ||
+                    (aco.verticalOverlap(bounds) > 0 && abs(aco.centerY - bounds.centerY) <= maxOf(aco.height, bounds.height, 24))
+            }
+
         if (m.cancelButton == null && cur.cancelButtonTarget != null) {
-            m = m.copy(cancelButton = cur.cancelButtonTarget.value); used += "cancelButton"
+            val cand = cur.cancelButtonTarget.value
+            val matchesSlot = anchorBetBounds == null || anchorBetBounds.overlaps(cand.bounds)
+            if (matchesSlot && !overlapsAcoRow(cand.bounds)) {
+                m = m.copy(cancelButton = cand); used += "cancelButton"
+            }
         }
         if (m.cashOutButton == null && cur.cashOutButtonTarget != null) {
-            m = m.copy(cashOutButton = cur.cashOutButtonTarget.value); used += "cashOutButton"
+            val cand = cur.cashOutButtonTarget.value
+            val matchesSlot = anchorBetBounds == null || anchorBetBounds.overlaps(cand.bounds)
+            if (matchesSlot && !overlapsAcoRow(cand.bounds)) {
+                m = m.copy(cashOutButton = cand); used += "cashOutButton"
+            }
         }
         if (m.betButton == null && m.cancelButton == null && cur.betButtonTarget != null) {
             val candidate = cur.betButtonTarget.value

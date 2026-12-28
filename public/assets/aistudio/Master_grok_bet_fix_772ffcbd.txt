@@ -1,0 +1,140 @@
+BETMANAGER — AUTHORITATIVE REWIRE (BET / RECOVERY / AUTO-RETURN / SCAN / ACO)
+
+Inspect the existing project. Do not rebuild the app, redesign UI, change strategy rule definitions, or rewrite ACO math formulas. Wire one source of truth per concern and remove duplicate/overlapping gates that skip bets, stop recovery, or abandon return-to-game.
+
+───
+
+ERRORS TO ELIMINATE
+
+1. Pattern consumed without a real bet (AutomationEngine IN_FLIGHT / uncertain paths) → rule looks met, shouldBet dies until streak reset.
+2. Ghost round lock (lockedRoundKey, uncertain pendingSettlementBets, sticky roundEpochCounter) → “Bet already active” with idle Bet button.
+3. Recovery attempt caps (MAX_RECOVERY_*, URL/back ceilings) → return-to-game stops while still outside game UI.
+4. Lobby/home preferred over game card → lands on home instead of game.
+5. Loss recovery unstructured → deficit only rises on loss; onWin zeros everything and ignores profit; loss blocked on fragile OCR balance ±0.05; UI/session/auth triple state.
+6. Slow heartbeat + ACO work inside open window → missed strategy windows.
+7. Duplicate block lists in canAutoBet, pre-execute, floating hand, BetSequence — same lock expressed 4 ways.
+
+───
+
+ONE SOURCE OF TRUTH (MANDATORY)
+
+
+Concern
+Single owner
+Rule
+
+Progression (stake, losses, deficit)
+AuthoritativeProgression via BetManagerRepository only
+UI + session read-only mirrors; never invent parallel counters
+
+Round identity
+roundEpochCounter advanced only on proven new BETTING_OPEN after flight/crash/end
+computeRoundKey stays derived from it; clear ghost locks when epoch advances
+
+Bet liveness
+Confirmed activeBet or pending with accepted evidence
+Uncertain-only is not a hard lock
+
+Pattern fire
+consumedPatternSignatures
+Add only after confirmed bet accepted (not IN_FLIGHT, not failed, not uncertain-only)
+
+ACO readiness
+AutoCashOutVerificationManager snapshot READY
+Bet path never re-configures ACO; only reads READY
+
+In-game presence
+gameWindowFound + not wrong game + same platform
+Recovery success condition; loop until true
+
+Scan vs bet
+Scheduler modes: SETUP vs LIVE
+Heavy/OCR-ACO scans only in SETUP; LIVE is fast and bet-first
+
+
+
+───
+
+FIX BY AREA (DIRECT)
+
+A. StakeCalculator.kt + AutomationEngine.applyOutcome
+• Loss:deficit += stake, losses++, next stake from afterLoss (DOUBLE/ADD/KEEP); honor stopAfterLosses as pause at base without corrupting auth mid-settle.
+• Win: reduce deficit by actual net profit (or stake×(target−1) if profit unknown); losses = 0; nextStake = base when deficit &lt;= 0.01, else keep recovery stake from mode until deficit cleared.
+• Void / no-bet: no progression change.
+• Remove dead params that do nothing; onWin must implement deficit pay-down (current “always zero deficit + base” is wrong for recovery-till-base).
+• Balance:balanceDeductedConfirmed = bet accepted only. Loss/win from crash vs target / cashout / win banner; balance is backup, not the only key to apply a loss.
+
+B. AutomationEngine.kt — bet path
+• Consume trigger signature only after confirmed acceptance.
+• Before canAutoBet / execute: if phase BETTING_OPEN, Bet enabled, no cancel/cashout/live mult, no confirmed active/pending → clearlockedRoundKey, lastBetTapRoundKey, uncertain-only pending, stuck lifecycle → WAITING_FOR_SIGNAL.
+• canAutoBet / floating hand / BetSequence guards must use the same helper: hasHardBetBlock() (confirmed active / cancel / cashout / in-flight / ACO not READY when Game ACO on).
+• Do not start bet budget until BETTING_OPEN && (ACO READY if Game ACO).
+• On HIGH_SIGNAL or shouldBet: enter LIVE burst scan until bet dispatched or window closed.
+
+C. ScanScheduler.kt + scan call sites
+• LIVE (running, ACO already READY): heartbeat ≤ 500–800 ms; on strategy signal ≤ 300–400 ms burst.
+• SETUP (ACO not READY): allow slower/OCR-heavy scans; pause auto-bet only while acoConfigRunning / not READY.
+• Scanning must never hold bet mutex or skip executeBetForMap once hard blocks are clear.
+• No scan path may call full ACO ensure during an open betting window.
+
+D. AutoCashOutEnforcer.kt + engine ACO scheduling
+• No attempt cap that abandons ACO forever; retry with short cooldown until READY or user stops.
+• When READY for session generation: stop proactive re-entry; bet path only verifies snapshot.
+• Layout/orientation → mark SCAN_REQUIRED and re-run SETUP; do not interleave with BetSequence.
+
+E. GameSessionRecoveryManager.kt + recovery dispatch
+• Remove max attempt stop (MAX_RECOVERY_* / exhausted → None). Loop until in-game UI success.
+• Keep short cooldown (≈1–2 s) between actions only.
+• Order: match game card by title → tap game → casino/crash/games (not home first) → Back → relaunch package → URL if browser+valid → repeat.
+• No link required if game card node exists.
+• Still no action on login or BetManager own UI.
+• Success = correct game window found → SESSION_ACTIVE; until then recovery may run; auto-bet stays gated by recovery only while not in-game.
+
+F. BetSequence.kt
+• Keep single sequence: trust prepared ACO → sync stake → tap Bet.
+• Abort only on hasHardBetBlock() / phase not open / budget after ownership.
+• Remove reliance on caller passing stale uncertain locks as permanent.
+
+G. StrategyEvaluator.kt
+• isConsumed only if signature was stored post-confirmed bet.
+• Status text must not show “Bet Ready” when consumed.
+
+───
+
+CONNECTIONS (MUST WIRE)
+
+text
+Crash/signal → Evaluator.shouldBet
+  → LIVE scan burst
+  → hasHardBetBlock()? no
+  → ACO snapshot READY (if Game ACO) else skip ACO
+  → ownership + open phase
+  → BetSequence (stake → tap)
+  → confirmed accept → consume signature + set activeBet
+  → settle once → applyOutcome → AuthoritativeProgression only
+  → win pays deficit → base when deficit cleared
+  → loss increases deficit/stake until win recovery completes
+
+Exit / wrong screen → Recovery loop (no max) until game UI
+  → SESSION_ACTIVE → LIVE scans resume
+
+
+───
+
+DO NOT BREAK
+
+• Working Game ACO target ensure when not READY
+• Confirmed double-bet protection
+• Stake read-back before tap
+• Strategy rule definitions / UI screens
+• Timed cashout formulas
+
+───
+
+DONE WHEN
+
+1. Met strategy → bet in same open window (no false consume, no ghost lock, LIVE scans fast).
+2. ACO setup never runs inside bet window; READY is enough.
+3. Loss recovery continues until a win clears deficit and stake returns to base.
+4. Auto-return retries until real game UI; no attempt ceiling.
+5. One auth progression record; one hard-block helper; one consume-on-confirm rule.

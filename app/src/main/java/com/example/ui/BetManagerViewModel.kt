@@ -24,6 +24,7 @@ import com.example.data.local.BetManagerDatabase
 import com.example.data.local.BetManagerRepository
 import com.example.data.model.AfterLossMode
 import com.example.data.model.BettingMode
+import com.example.data.model.CashOutMode
 import com.example.data.model.CrashRecord
 import com.example.data.model.CustomPatternStrategy
 import com.example.data.model.DiagnosticLogEntry
@@ -318,16 +319,20 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun toggleTimedAutoCashOut(enabled: Boolean) {
+    fun selectCashOutMode(mode: CashOutMode) {
         updateConfig(resetEngineProgression = false) {
-            it.copy(timedAutoCashOutEnabled = enabled).normalized()
+            it.withCashOutMode(mode).normalized()
         }
         viewModelScope.launch {
             repository.log(
                 LogCategory.STRATEGY,
-                "Timed Auto Cashout (CASHOUT Hand) ${if (enabled) "enabled" else "disabled"}"
+                "Cash-out mode set to ${mode.label}"
             )
         }
+    }
+
+    fun toggleTimedAutoCashOut(enabled: Boolean) {
+        selectCashOutMode(if (enabled) CashOutMode.TIMED else CashOutMode.MANUAL)
     }
 
     fun updateTimedAutoCashOutSeconds(seconds: Double) {
@@ -346,15 +351,7 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun toggleGameAutoCashOut(enabled: Boolean) {
-        updateConfig(resetEngineProgression = false) {
-            it.copy(gameAutoCashOutEnabled = enabled).normalized()
-        }
-        viewModelScope.launch {
-            repository.log(
-                LogCategory.STRATEGY,
-                "Built-in Game Auto Cash Out ${if (enabled) "enabled" else "disabled"}"
-            )
-        }
+        selectCashOutMode(if (enabled) CashOutMode.GAME_ACO else CashOutMode.MANUAL)
     }
 
     fun updateGameAutoCashOutTarget(target: Double) {
@@ -475,7 +472,7 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updateHeartbeatMs(ms: Long) {
-        updateConfig { it.copy(scanHeartbeatMs = ms.coerceIn(2000L, 15000L)) }
+        updateConfig { it.copy(scanHeartbeatMs = ms.coerceIn(500L, 15000L)) }
     }
 
     fun updateStakeTolerance(tol: Double) {

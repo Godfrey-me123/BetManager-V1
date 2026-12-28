@@ -1,0 +1,229 @@
+BETMANAGER — TARGETED EXECUTION PIPELINE AND RECOVERY REPAIR
+Work on the EXISTING uploaded project betmanager-v1 (15).zip.
+The ACO enforcement now works. Do not undo it.
+The current problems are:
+1. Stake editing is unreliable or slow.
+2. After stake editing, the transition to the actual BET button click has problems.
+3. Recovery produces errors or fails to resume cleanly.
+4. The app appears to have lost or stopped correctly following the user's selected strategies.
+5. Previous working betting behaviour, recovery progression and execution speed must remain intact.
+Your task is to find and remove the actual blockers causing these problems, not weaken safety checks.
+1. AUDIT BEFORE CHANGING CODE
+Inspect these existing files first:
+• AutomationEngine.kt
+• BetSequence.kt
+• GameSessionRecoveryManager.kt
+• StakeCalculator.kt
+• StrategyEvaluator.kt
+• StrategyConfig.kt
+• StrategyRule.kt
+• BetManagerViewModel.kt
+• StrategyScreen.kt
+• AutoTouchDriver.kt
+• ScanScheduler.kt
+Trace the complete execution path:
+Strategy detection → strategy qualification → bet request → stake preparation → stake editing → read-back verification → progression validation → BET button click → bet confirmation → outcome settlement → recovery update.
+Identify every lock, mutex, cancellation, timeout, stale-state check, ACO priority gate, recovery gate and retry that can interrupt this path.
+Report the actual root causes before modifying code.
+2. REPAIR ACO PRIORITY WITHOUT DAMAGING BETTING
+Keep the existing ACO enforcement and two-second monitoring.
+However, correct the coordination so ACO does not unnecessarily interrupt betting preparation.
+Inspect:
+• isAcoPriorityBlockingBet()
+• schedulePreEditStake()
+• maybePreEditStake()
+• executeBetForMap()
+• waitForPreEditHandover()
+• requestBetExecutionPriority()
+• releaseBetExecutionPriority()
+• sequenceMutex
+• acoPriorityRequested
+• acoConfigRunning
+Required behaviour:
+• Strategy evaluation must continue while ACO is being checked or configured.
+• Pattern progress must continue updating.
+• A qualified strategy signal must not silently disappear because ACO was temporarily busy.
+• Stake calculation and non-interactive preparation must remain available.
+• ACO must have exclusive screen interaction while actually configuring its controls.
+• Stake editing and BET clicking must wait only when ACO genuinely owns or needs the screen.
+• Once ACO is READY, immediately release the interaction lock and resume the waiting betting pipeline.
+• Do not repeatedly cancel valid prepared stakes because the ACO monitor performed another scan.
+• Do not repeatedly reset progression versions or session generations without a real invalidating event.
+• Do not create competing controllers or polling loops.
+Keep the final rule: if built-in ACO is enabled, do not dispatch a new bet until ACO is verified READY.
+Do not confuse this final safety requirement with blocking strategy evaluation or cancelling all stake preparation.
+3. REPAIR STAKE EDIT TO BET CLICK
+Inspect the entire BetSequence.execute() pipeline and its interaction with AutomationEngine.
+Find why stake editing succeeds but the subsequent BET click becomes delayed, rejected or interrupted.
+Specifically investigate:
+• Repeated stake synchronization.
+• Duplicate screen scans.
+• Accessibility node refreshes.
+• Keyboard dismissal and layout settling.
+• Stale prepared-stake cache.
+• Progression-version changes.
+• sequenceMutex waiting.
+• ACO screen ownership.
+• Bet-priority handover.
+• Overlay interference.
+• Button detection and button revalidation.
+• Driver availability and touch dispatch.
+• Bet click result verification.
+Required execution:
+1. Obtain the authoritative stake and progression version.
+2. Check whether the visible stake field already matches.
+3. Reuse a valid prepared stake without rewriting it.
+4. If editing is necessary, edit once using the fastest reliable existing method.
+5. Read back the actual stake.
+6. Verify the progression version.
+7. Dismiss the keyboard only when necessary.
+8. Obtain a fresh, lightweight confirmation of the BET button.
+9. Verify that the same stake is still present.
+10. Click BET immediately.
+11. Confirm whether the game accepted the bet.
+Do not repeat expensive scans when an existing fresh scan is sufficient.
+Do not add arbitrary delays.
+Do not wait for a background pre-edit job that has already completed.
+Do not invalidate a valid prepared stake merely because a handover timeout expired.
+If the stake changed, the progression version changed, the game changed or the field cannot be verified, stop safely and resynchronize.
+Target the existing under-four-second execution objective from qualified signal to BET click wherever the device and game UI permit. Preserve all final safety checks.
+4. REPAIR RECOVERY ERRORS
+Inspect GameSessionRecoveryManager.evaluate() and all recovery transitions in AutomationEngine.
+Correct these behaviours:
+• A temporary missing screen must not become a permanent game exit.
+• A confirmed return must transition out of recovery correctly.
+• RECOVERY_PENDING, VERIFYING_GAME, RESTORING_SESSION, READY_TO_RESUME and SESSION_ACTIVE must not become stuck or conflict.
+• blockAutoBet must be released after the required return verification.
+• reconnectingSyncPending must clear correctly.
+• ACO must still configure immediately after game return.
+• Recovery must not unnecessarily cancel strategy evaluation.
+• Recovery must not repeatedly invalidate a valid stake preparation after the game is confirmed active.
+• A recovery retry must not create a second active bet.
+• A pending or uncertain bet must remain protected against duplicate placement.
+Preserve and restore:
+• Current authoritative stake.
+• Consecutive losses.
+• Recovery deficit.
+• Active bet.
+• Pending settlement records.
+• Current strategy configuration.
+• Continuous recovery ownership.
+• Session and round identifiers.
+Do not reset recovery simply to clear an error message.
+Only clear or change recovery data after a confirmed event.
+Keep the existing confirmed outcome and settlement rules intact.
+5. RESTORE CORRECT STRATEGY FOLLOWING
+Trace how the selected strategies are loaded and used.
+Inspect:
+• Enabled legacy strategy rules.
+• Custom pattern strategies.
+• Strategy priority ordering.
+• Strategy IDs and canonical IDs.
+• StrategyEvaluator.evaluateWithProgress().
+• StrategyEvaluator.evaluateFromMultipliers().
+• executeBetForMap().
+• Signal ownership validation.
+• Consumed trigger signatures.
+• Strategy progress displayed in the UI.
+The app must follow the user's enabled and selected strategies.
+Required behaviour:
+1. Read the actual saved strategy configuration.
+2. Evaluate the correct enabled strategies.
+3. Respect their configured priorities.
+4. Track pattern progress continuously.
+5. Trigger only when the selected strategy's actual conditions are satisfied.
+6. Preserve the correct strategy name and ID through execution.
+7. Do not silently substitute a different strategy.
+8. Do not consume a trigger simply because ACO or recovery temporarily prevented execution.
+9. Do not lose a qualified signal during a temporary ACO configuration or recovery transition.
+10. Re-evaluate against fresh round data before acting on a delayed signal.
+11. Prevent duplicate execution of the same trigger.
+12. Keep cooldown, consumed-signature and custom-strategy behaviour intact.
+If the existing strategy-follow behaviour is missing or disconnected, identify the exact missing connection and repair it using the existing strategy architecture.
+Do not invent a new strategy mode or replace the existing strategy engine.
+6. PRESERVE BETTING AND RECOVERY RULES
+Do not change:
+• Stake percentage calculation.
+• Base stake calculation.
+• Win/loss progression.
+• Recovery debt calculation.
+• Safety Zone behaviour.
+• Five-loss protection.
+• Selected Safety Zone strategies.
+• Confirmed-win reset behaviour.
+• Continuous recovery.
+• Pending settlement protection.
+• Duplicate bet prevention.
+• Balance and stake validation.
+• Existing ACO target settings.
+• Timed Cash Out behaviour.
+• BetPawa, Betway and other game integrations.
+Do not bypass final stake verification or bet confirmation.
+Do not allow a new bet while an earlier bet remains unresolved.
+Do not change the user's strategy configuration or silently reset settings.
+7. PERFORMANCE REQUIREMENTS
+Improve the existing execution pipeline rather than adding more background work.
+• One authoritative strategy evaluation per valid scan.
+• No duplicate pre-edit jobs for the same stake and progression version.
+• No overlapping bet execution jobs.
+• No unnecessary screen scans.
+• No unnecessary keyboard dismissal.
+• No unnecessary stake rewriting.
+• No indefinite mutex waits.
+• No ACO monitor starvation.
+• No recovery retry loops that compete with betting.
+• No repeated cancellation and recreation of valid jobs.
+Use existing timing logs to identify the slow stage.
+Log: strategyToRequest, lockWait, preEditWait, stakeSync, readBack, layoutSettle, freshScan, progressionCheck, betTap, tapToConfirmation, and totalSignalToTap.
+8. REQUIRED REGRESSION TESTS
+Add or update tests proving:
+Stake and click
+• Already-correct stake is reused.
+• Incorrect stake is edited and verified.
+• BET click follows successful verification immediately.
+• A stale stake cannot be clicked.
+• A changed progression version forces safe resynchronization.
+• ACO scanning does not repeatedly cancel valid stake preparation.
+• No unnecessary 1.5-second wait remains when no pre-edit handover is active.
+Recovery
+• Game exit and return restores the same session.
+• Recovery clears after confirmed game return.
+• Recovery does not reset the stake or loss history.
+• Pending settlement remains protected.
+• No duplicate bet occurs after reconnection.
+• ACO is configured after return.
+Strategy following
+• Selected enabled strategy is followed.
+• Strategy priority is respected.
+• Custom strategy selection remains effective.
+• Qualified signals survive temporary ACO blocking.
+• Temporary recovery blocking does not consume a strategy trigger.
+• A stale signal is re-evaluated before execution.
+• The correct strategy name and ID are recorded.
+Regression
+• Safety Zone still works.
+• Five-loss protection still works.
+• Win/loss progression still works.
+• Timed Cash Out still works.
+• Existing game integrations remain functional.
+9. STRICT IMPLEMENTATION RULES
+Do not rebuild the app.
+Do not replace working systems.
+Do not remove safety checks to make the app appear faster.
+Do not change unrelated screens or settings.
+Do not create a second automation engine.
+Do not add fake success states, TODOs or placeholder implementations.
+Make the smallest set of changes that fixes the actual causes.
+Compile the project and run the relevant tests.
+10. FINAL REPORT
+Report:
+1. Exact causes of stake-edit-to-click failures.
+2. Exact causes of recovery errors.
+3. Whether strategy following was disconnected, blocked or incorrectly evaluated.
+4. Exact blockers removed.
+5. Exact files and methods changed.
+6. What was done to preserve ACO enforcement.
+7. Measured execution timing before and after, if tests provide it.
+8. Tests passed and failed.
+9. Final build result.
+Do not claim that a behaviour is fixed unless the implementation and tests support that claim.
