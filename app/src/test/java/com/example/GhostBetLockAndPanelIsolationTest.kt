@@ -942,13 +942,8 @@ class GhostBetLockAndPanelIsolationTest {
         platform.autoCashOutState = SwitchState.OFF
         platform.autoCashOutTarget = 1.50
         engine.handleScreenEvent(platform.buildMap(t0))
-        assertEquals("Betting must wait until ACO is READY", 0, platform.betClickCount.get())
-
-        platform.autoCashOutState = SwitchState.ON
-        platform.autoCashOutTarget = 2.00
-        engine.handleScreenEvent(platform.buildMap(t0 + 100L))
         assertEquals(
-            "Once ACO is READY, bet must be placed (status=${engine.state.value.statusLine}, acoStatus=${engine.state.value.gameAutoCashOutStatus})",
+            "Idle Bet button must execute immediately without waiting for ACO READY (status=${engine.state.value.statusLine})",
             1,
             platform.betClickCount.get()
         )

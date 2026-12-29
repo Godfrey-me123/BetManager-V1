@@ -278,3 +278,70 @@ object UiPresentationMapper {
         return if (trimmed.length <= 44) trimmed else trimmed.take(43).trimEnd() + "…"
     }
 }
+
+/**
+ * Shared stabilizer for [UiSystemState] used by both Home and the floating BM bubble.
+ * Suppresses brief non-hard ACO setup/detection flickers (NOT_DETECTED, TAB_NOT_ACTIVE,
+ * TREE_EMPTY, SCAN_LOW_CONFIDENCE, VERIFYING, etc.) when previously WATCHING or IN_ROUND,
+ * while applying hard failures (STOPPED, BLOCKED_SAFETY, FINDING_GAME, switch OFF,
+ * VERIFY_MISMATCH, VERIFICATION_FAILED, OVERLAY_OCCLUDED, NEEDS_CALIBRATION) immediately.
+ */
+class UiSystemStateStabilizer(
+    private val transientDropHoldMs: Long = DEFAULT_TRANSIENT_DROP_HOLD_MS,
+    private val transientDropConsecutiveFrames: Int = DEFAULT_TRANSIENT_DROP_CONSECUTIVE_FRAMES
+) {
+    private var currentState: UiSystemState? = null
+    private var pendingSetupSinceMs: Long = 0L
+    private var pendingSetupFrames: Int = 0
+
+    fun reset() {
+        currentState = null
+        pendingSetupSinceMs = 0L
+        pendingSetupFrames = 0
+    }
+
+    fun resolveState(
+        rawState: UiSystemState,
+        acoChipState: AcoChipState,
+        acoStatus: AutoCashOutConfigStatus,
+        acoSwitchState: SwitchState,
+        nowMs: Long
+    ): UiSystemState {
+        val isHardAcoFailure = acoSwitchState == SwitchState.OFF ||
+            acoChipState == AcoChipState.FIX_NEEDED ||
+            acoStatus == AutoCashOutConfigStatus.VERIFY_MISMATCH ||
+            acoStatus == AutoCashOutConfigStatus.VERIFICATION_FAILED ||
+            acoStatus == AutoCashOutConfigStatus.OVERLAY_OCCLUDED ||
+            acoStatus == AutoCashOutConfigStatus.NEEDS_CALIBRATION
+
+        val isTransientAcoMiss = currentState != null &&
+            (currentState == UiSystemState.WATCHING || currentState == UiSystemState.IN_ROUND) &&
+            rawState == UiSystemState.ACO_SETUP &&
+            !isHardAcoFailure
+
+        if (!isTransientAcoMiss) {
+            currentState = rawState
+            pendingSetupSinceMs = 0L
+            pendingSetupFrames = 0
+            return rawState
+        }
+
+        if (pendingSetupFrames == 0) {
+            pendingSetupSinceMs = nowMs
+        }
+        pendingSetupFrames++
+        val elapsed = (nowMs - pendingSetupSinceMs).coerceAtLeast(0L)
+        if (pendingSetupFrames >= transientDropConsecutiveFrames && elapsed >= transientDropHoldMs) {
+            currentState = rawState
+            pendingSetupSinceMs = 0L
+            pendingSetupFrames = 0
+        }
+        return currentState!!
+    }
+
+    companion object {
+        const val DEFAULT_TRANSIENT_DROP_HOLD_MS = 1_800L
+        const val DEFAULT_TRANSIENT_DROP_CONSECUTIVE_FRAMES = 3
+    }
+}
+

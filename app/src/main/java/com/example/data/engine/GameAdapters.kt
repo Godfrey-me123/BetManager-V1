@@ -73,6 +73,21 @@ class AviatorGameAdapter : GameAdapter {
     }
 
     companion object {
+        fun detectExplicitAviator(
+            url: String?,
+            pageHints: List<String> = emptyList(),
+            rawTexts: List<String> = emptyList()
+        ): Boolean {
+            val lowerUrl = url?.lowercase(Locale.US).orEmpty()
+            if (lowerUrl.contains("jetx") || lowerUrl.contains("spaceman")) return false
+            val combined = (pageHints + rawTexts).joinToString(" ").lowercase(Locale.US)
+            return lowerUrl.contains("aviator") ||
+                lowerUrl.contains("spribe") ||
+                combined.contains("aviator") ||
+                combined.contains("spribe") ||
+                combined.contains("flew away")
+        }
+
         /** True when the screen belongs to Betway. BetPawa rules are untouched; Betway only adds a profile id. */
         fun isBetway(packageName: String, url: String?, pageHints: List<String> = emptyList()): Boolean {
             val hay = (listOf(packageName, url.orEmpty()) + pageHints).joinToString(" ").lowercase(Locale.US)
@@ -163,14 +178,65 @@ object GameAdapterRegistry {
 
     fun allAdapters(): List<GameAdapter> = specificAdapters + GenericCrashGameAdapter()
 
-    fun resolveForScreenMap(map: ScreenMap): GameAdapter {
-        map.detectedGameId?.let { id ->
-            specificAdapters.firstOrNull { it.gameId.equals(id, ignoreCase = true) }?.let { return it }
+    fun isGenericGameIdentity(gameId: String?, gameTitle: String? = null): Boolean {
+        val idLower = gameId?.trim()?.lowercase(Locale.US).orEmpty()
+        val titleLower = gameTitle?.trim()?.lowercase(Locale.US).orEmpty()
+        val idGeneric = idLower.isBlank() || idLower == "unknown" || idLower == "crash_game"
+        val titleGeneric = titleLower.isBlank() || titleLower == "unknown" || titleLower == "crash game"
+        return idGeneric && (titleLower.isBlank() || titleGeneric)
+    }
+
+    fun resolveForScreenMap(map: ScreenMap): GameAdapter =
+        resolveForScreenMap(map, lockedGameId = null, lockedGameTitle = null)
+
+    fun resolveForScreenMap(
+        map: ScreenMap,
+        lockedGameId: String?,
+        lockedGameTitle: String? = null
+    ): GameAdapter {
+        val cleanLockedId = lockedGameId?.trim()?.takeIf { !isGenericGameIdentity(it, lockedGameTitle) }
+        val cleanLockedTitle = lockedGameTitle?.trim()?.takeIf {
+            it.isNotBlank() && !it.equals("Unknown", ignoreCase = true) && !it.equals("Crash Game", ignoreCase = true)
         }
+
+        val explicitId = map.detectedGameId?.trim()?.takeIf { !isGenericGameIdentity(it) }
+        if (explicitId != null) {
+            specificAdapters.firstOrNull { it.gameId.equals(explicitId, ignoreCase = true) }?.let { return it }
+            if (cleanLockedId == null || !explicitId.equals(cleanLockedId, ignoreCase = true)) {
+                val explicitTitle = map.gameName.trim().takeIf {
+                    it.isNotBlank() && !it.equals("Crash Game", ignoreCase = true) && !it.equals("Unknown", ignoreCase = true)
+                } ?: explicitId.replaceFirstChar { ch -> ch.uppercaseChar() }
+                return GenericCrashGameAdapter(dynamicGameId = explicitId, dynamicGameTitle = explicitTitle)
+            }
+        }
+
         val hints = listOfNotNull(map.gameName, map.siteUrl, map.fullUrl)
         val urlOrPrimary = map.fullUrl ?: map.siteUrl
+        val rawTexts = map.visibleTexts.ifEmpty { hints }
+
+        // If a non-generic game is already locked for this session, only switch when a DIFFERENT specific
+        // game clearly matches via game-specific tokens (never platform brand alone, never Generic fallback).
+        if (cleanLockedId != null) {
+            val specificSwitch = specificAdapters.firstOrNull { adapter ->
+                if (adapter.gameId.equals(cleanLockedId, ignoreCase = true)) return@firstOrNull false
+                if (adapter is AviatorGameAdapter) {
+                    AviatorGameAdapter.detectExplicitAviator(urlOrPrimary, hints, rawTexts)
+                } else {
+                    adapter.detectGame(map.packageName, urlOrPrimary, hints, rawTexts)
+                }
+            }
+            if (specificSwitch != null) {
+                return specificSwitch
+            }
+            specificAdapters.firstOrNull { it.gameId.equals(cleanLockedId, ignoreCase = true) }?.let { return it }
+            return GenericCrashGameAdapter(
+                dynamicGameId = cleanLockedId,
+                dynamicGameTitle = cleanLockedTitle ?: cleanLockedId.replaceFirstChar { ch -> ch.uppercaseChar() }
+            )
+        }
+
         specificAdapters.firstOrNull {
-            it.detectGame(map.packageName, urlOrPrimary, hints, map.visibleTexts.ifEmpty { hints })
+            it.detectGame(map.packageName, urlOrPrimary, hints, rawTexts)
         }?.let { return it }
 
         val slugId = map.gameName.trim()

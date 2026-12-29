@@ -782,7 +782,7 @@ class RecoveryProgressionTest {
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(1000L))
 
-        assertEquals("Auto bet must remain blocked until Game ACO is READY", 0, platform.betButtonClickedCount)
+        assertEquals("Auto bet must execute immediately without waiting for Game ACO READY", 1, platform.betButtonClickedCount)
         assertTrue(engine.state.value.gameAutoCashOutStatus != com.example.data.engine.AutoCashOutConfigStatus.READY)
     }
 

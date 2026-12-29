@@ -5,6 +5,7 @@ import com.example.data.engine.AutoCashOutConfigStatus
 import com.example.data.engine.BetLifecycleState
 import com.example.data.engine.UiPresentationMapper
 import com.example.data.engine.UiSystemState
+import com.example.data.engine.UiSystemStateStabilizer
 import com.example.data.model.CashOutMode
 import com.example.data.model.GameRecoveryState
 import com.example.data.model.StrategyConfig
@@ -394,6 +395,76 @@ class UiPresentationCoordinationTest {
         assertEquals(
             UiSystemState.BLOCKED_SAFETY.colorArgb,
             stabilizer.resolve(alarmInfo, UiSystemState.BLOCKED_SAFETY, readyChip, nowMs = 3850L)
+        )
+    }
+
+    @Test
+    fun uiSystemStateStabilizer_suppressesNonHardAcoFlickers_acrossHomeAndOverlay() {
+        val stabilizer = UiSystemStateStabilizer(
+            transientDropHoldMs = 1_800L,
+            transientDropConsecutiveFrames = 3
+        )
+        // Start in WATCHING
+        assertEquals(
+            UiSystemState.WATCHING,
+            stabilizer.resolveState(
+                rawState = UiSystemState.WATCHING,
+                acoChipState = AcoChipState.READY,
+                acoStatus = AutoCashOutConfigStatus.READY,
+                acoSwitchState = SwitchState.ON,
+                nowMs = 1_000L
+            )
+        )
+        // Consecutive non-hard misses (NOT_DETECTED, TAB_NOT_ACTIVE, TREE_EMPTY) within < 1.8s hold WATCHING
+        val transientStatuses = listOf(
+            AutoCashOutConfigStatus.NOT_DETECTED,
+            AutoCashOutConfigStatus.TAB_NOT_ACTIVE,
+            AutoCashOutConfigStatus.TREE_EMPTY
+        )
+        transientStatuses.forEachIndexed { idx, status ->
+            assertEquals(
+                "Transient $status must hold WATCHING during brief flicker",
+                UiSystemState.WATCHING,
+                stabilizer.resolveState(
+                    rawState = UiSystemState.ACO_SETUP,
+                    acoChipState = AcoChipState.SETUP,
+                    acoStatus = status,
+                    acoSwitchState = SwitchState.UNREADABLE,
+                    nowMs = 1_200L + idx * 400L
+                )
+            )
+        }
+        // Sustained >= 1.8s and >= 3 frames flips to ACO_SETUP
+        assertEquals(
+            UiSystemState.ACO_SETUP,
+            stabilizer.resolveState(
+                rawState = UiSystemState.ACO_SETUP,
+                acoChipState = AcoChipState.SETUP,
+                acoStatus = AutoCashOutConfigStatus.VERIFYING,
+                acoSwitchState = SwitchState.UNREADABLE,
+                nowMs = 3_100L
+            )
+        )
+        // Return to IN_ROUND, then switch OFF (hard failure) flips immediately
+        assertEquals(
+            UiSystemState.IN_ROUND,
+            stabilizer.resolveState(
+                rawState = UiSystemState.IN_ROUND,
+                acoChipState = AcoChipState.READY,
+                acoStatus = AutoCashOutConfigStatus.READY,
+                acoSwitchState = SwitchState.ON,
+                nowMs = 3_500L
+            )
+        )
+        assertEquals(
+            UiSystemState.ACO_SETUP,
+            stabilizer.resolveState(
+                rawState = UiSystemState.ACO_SETUP,
+                acoChipState = AcoChipState.FIX_NEEDED,
+                acoStatus = AutoCashOutConfigStatus.ENABLED,
+                acoSwitchState = SwitchState.OFF,
+                nowMs = 3_600L
+            )
         )
     }
 }

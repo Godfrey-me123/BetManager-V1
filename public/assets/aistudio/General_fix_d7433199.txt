@@ -1,0 +1,273 @@
+BETMANAGER — FULL SIMPLE FLOW REWIRE
+
+Inspect the existing project. Do not rebuild the app, redesign UI, or change strategy rule definitions. Fix wiring so betting always runs when a strategy is met and the Bet button is open. ACO, recovery-to-game, and stake recovery stay alive but never block the bet path.
+
+───
+
+PROBLEMS (what is wrong now)
+
+
+#
+Problem
+Why it breaks betting
+
+1
+ACO gates bets (isAcoPriorityBlockingBet, Invariant C6, hasHardBetBlock(checkAco), “ACO not READY”)
+ACO setup can stay non-READY → zero bets while ACO “works” in parallel
+
+2
+Too many soft locks (postCashOut*, lockedRoundKey, uncertain pending, lifecycle ≠ WAITING_FOR_SIGNAL)
+Strategy met + open Bet still skipped
+
+3
+Stake always fully re-edited before tap
+Open window dies → stage-out / no bet
+
+4
+Slow scans after crash
+First open missed; bet starts after stage-out
+
+5
+Signature consumed without accepted bet
+Rule looks met later but shouldBet is dead until streak reset
+
+6
+Recovery attempt limits / home-first nav
+Auto-return stops or lands on home, not game
+
+7
+Loss/win progression scattered
+Deficit/auth/UI disagree; loss waits on fragile OCR balance
+
+
+
+───
+
+FILES TO CHANGE
+
+
+File
+Role
+
+AutomationEngine.kt
+Bet gates, ACO parallel, locks, signature consume, scan burst, settle → progression
+
+BetSequence.kt
+Simple: open? stake OK? tap
+
+AutoTouchDriver.kt
+Stake sync only if value wrong
+
+ScanScheduler.kt
+Burst when signal / open
+
+StakeCalculator.kt
+Loss → double/recovery; win → back to base
+
+GameSessionRecoveryManager.kt
+Return to game until in-game; no max attempts
+
+StrategyEvaluator.kt
+Consume only after real bet (status text honest)
+
+
+
+Do not gut AutoCashOutEnforcer.kt formulas; only stop the engine from requiring READY to bet.
+
+───
+
+WHAT TO CHANGE → WHAT REPLACES IT → WHY
+
+1. ACO vs bet (AutomationEngine.kt)
+
+Remove / stop using as bet blockers:
+• isAcoPriorityBlockingBet used to pause bets
+• “Blocked: Auto Cash Out not READY…” before BetSequence
+• hasHardBetBlock(..., checkAco = true)
+• canAutoBet requiring acoReadyForCurrentSession
+
+Replace with:
+text
+isAcoPriorityBlockingBet() = false   // or delete call sites that return early
+hasHardBetBlock = only:
+  activeBet | cancel | cashout | liveMultiplier | IN_FLIGHT | confirmed pending
+ACO runs in SETUP/background only; bet path never waits on READY
+
+
+Why: ACO and bet are independent. Game can already have ACO on; forcing app READY blocks every strategy bet.
+
+───
+
+2. Auto-bet gate (AutomationEngine.ktcanAutoBet)
+
+Remove from the gate:
+• ACO ready
+• postCashOutFlightActive / postCashOutRoundEndedAwaitingOpen when Bet is already enabled and idle
+• Hard requirement on lifecycle if no real active bet (force WAITING_FOR_SIGNAL when idle open + shouldBet)
+
+Replace with one rule:
+text
+canAutoBet =
+  running && allowAutoBet && in game &&
+  decision.shouldBet &&
+  phase == BETTING_OPEN &&
+  Bet enabled &&
+  !hasHardBetBlock() &&
+  not already confirmed bet this round
+
+
+On shouldBet && BETTING_OPEN && idle Bet: clear soft post-cashout flags and ghost locks, then execute.
+
+Why: Soft transition flags were killing the first open after a favorable crash.
+
+───
+
+3. Fast path after crash (AutomationEngine.kt + ScanScheduler.kt)
+
+Remove: Waiting only on slow heartbeat; delayed-crash rescan loops eating the open window while shouldBet.
+
+Replace with:
+• New crash or shouldBet → burst scans (≈300–400 ms) until tap or window closed
+• Cancel delayed-crash / transient rescan jobs when shouldBet && BETTING_OPEN
+• First idle open → executeBetForMap immediately
+
+Why: Strategy is known at crash; delay is only “wait for Bet button,” not multi-second internal stage confirmation.
+
+───
+
+4. Stake before tap (BetSequence.kt + AutoTouchDriver.kt)
+
+Remove: Mandatory full focus/set-text/IME/read-back every time.
+
+Replace with:
+text
+read stake once
+if within tolerance of target → skip edit → tap Bet
+else → short sync → verify → tap
+
+
+Why: Re-edit burns the open window → stage-out → no bet.
+
+───
+
+5. Pattern signature (AutomationEngine.kt + StrategyEvaluator.kt)
+
+Remove: Consume on IN_FLIGHT, failed tap, uncertain-only, stage-out.
+
+Replace with:
+consumedPatternSignatures.addonly after bet accepted (confirmed deduction or confirmed in-round bet record).
+
+Why: Consuming early = “forget” the strategy until streak resets.
+
+───
+
+6. Round lock (AutomationEngine.kt)
+
+Remove: Treating uncertain / lockedRoundKey as permanent “bet already active.”
+
+Replace with:
+• Hard block only if confirmed active/pending
+• Idle open + enabled Bet → clear ghost lockedRoundKey / uncertain pending for that round
+
+Why: Ghost locks caused “never bets” with nothing on screen.
+
+───
+
+7. Stake recovery (StakeCalculator.kt + applyOutcome)
+
+Replace progression with one simple policy:
+
+
+Outcome
+Progression
+
+Loss
+losses++, next stake = double (or configured ADD); keep recovery active
+
+Win
+losses = 0, stake = base
+
+No-bet / void
+No change
+
+
+
+Single write: AuthoritativeProgression only; UI/session mirror it.
+
+Balance: use for “accepted” hint only; win/loss from crash vs target / cashout / banner, not OCR ±0.05 as the only loss key.
+
+Why: User model is simple martingale-style recovery, not a fragmented deficit ledger that never settles.
+
+───
+
+8. Auto-return (GameSessionRecoveryManager.kt)
+
+Remove: Max attempt stop (MAX_RECOVERY_* → give up).
+
+Replace with:
+• Loop until correct game UI (gameWindowFound, not wrong game)
+• Short cooldown only (≈1–2 s)
+• Order: game card by title → casino/crash/games (not home first) → Back → reopen package/URL → repeat
+• No link required if game card is visible
+
+Why: Limits left users stuck outside the game; home-first never entered the game.
+
+───
+
+NEW WORKING FLOW (end-to-end)
+
+text
+1. LIVE scans (fast). ACO may run in background; never blocks 1–6.
+
+2. Crash recorded → StrategyEvaluator
+   - Pattern met → shouldBet = true (if not consumed-after-real-bet)
+
+3. Burst scan until BETTING_OPEN + enabled Bet + no cancel/cashout/live mult
+
+4. Soft locks cleared if idle open
+
+5. BetSequence:
+   - Stake already correct? skip edit
+   - Tap Bet
+   - Accepted → consume signature, set activeBet
+
+6. Settle once:
+   - Win  → stake = base, losses = 0
+   - Loss → double (recovery), losses++
+   - Auth progression only source of truth
+
+7. If left game → recovery loop until game UI (no max attempts)
+   - Back in game → resume from step 1
+
+
+───
+
+WHY THIS WORKS
+
+1. Bet depends only on strategy + open Bet button, not ACO state → ACO can work and bets still fire.
+2. No soft post-crash locks on first open → no wait-until-stage-out.
+3. Skip stake edit when OK → tap fits inside the short window.
+4. Burst after signal → does not miss the open.
+5. Consume only after accept → strategy does not vanish without a bet.
+6. One progression record → loss doubles, win resets base, no conflicting counters.
+7. Recovery until in-game → session can always return to betting.
+
+───
+
+DO NOT BREAK
+
+• Confirmed double-bet protection (real cancel/cashout/activeBet)
+• Stake read-back when value is wrong
+• ACO background ensure when user enabled Game ACO
+• Strategy rule definitions and UI screens
+
+───
+
+DONE WHEN
+
+1. Strategy met + Bet open → tap without ACO READY.
+2. Favorable crash → bet on first real open, not after stage-out.
+3. Stake already correct → no edit delay.
+4. Loss → next stake doubled; win → base.
+5. Exit game → keeps trying until game UI; then bets again.
+6. Logs never show “Blocked: Auto Cash Out…” as a bet skip reason.

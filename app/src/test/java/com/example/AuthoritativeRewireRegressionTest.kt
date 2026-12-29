@@ -32,9 +32,8 @@ import org.robolectric.annotation.Config
 class AuthoritativeRewireRegressionTest {
 
     @Test
-    fun stakeCalculatorOnWin_paysDownDeficitBeforeResettingToBase() {
-        // Partial win via explicit actualProfit
-        val partial = StakeCalculator.onWin(
+    fun stakeCalculatorOnWin_resetsLossesAndDeficitBackToBase() {
+        val winWithReset = StakeCalculator.onWin(
             baseStake = 20.0,
             previousStake = 80.0,
             previousConsecutiveLosses = 2,
@@ -45,25 +44,24 @@ class AuthoritativeRewireRegressionTest {
             minStake = 1.0,
             maxStake = 10_000.0
         )
-        assertEquals(0, partial.consecutiveLosses)
-        assertEquals(35.0, partial.recoveryDeficit, 0.001)
-        assertEquals(80.0, partial.nextStake, 0.001)
+        assertEquals(0, winWithReset.consecutiveLosses)
+        assertEquals(0.0, winWithReset.recoveryDeficit, 0.001)
+        assertEquals(20.0, winWithReset.nextStake, 0.001)
 
-        // Full payoff via fallback targetMultiplier * (target - 1)
-        val full = StakeCalculator.onWin(
+        val winKeepStake = StakeCalculator.onWin(
             baseStake = 20.0,
             previousStake = 80.0,
-            previousConsecutiveLosses = 0,
-            currentDeficit = 35.0,
+            previousConsecutiveLosses = 2,
+            currentDeficit = 60.0,
             targetMultiplier = 2.0,
-            resetAfterWin = true,
+            resetAfterWin = false,
             actualProfit = null,
             minStake = 1.0,
             maxStake = 10_000.0
         )
-        assertEquals(0, full.consecutiveLosses)
-        assertEquals(0.0, full.recoveryDeficit, 0.001)
-        assertEquals(20.0, full.nextStake, 0.001)
+        assertEquals(0, winKeepStake.consecutiveLosses)
+        assertEquals(0.0, winKeepStake.recoveryDeficit, 0.001)
+        assertEquals(80.0, winKeepStake.nextStake, 0.001)
     }
 
     @Test

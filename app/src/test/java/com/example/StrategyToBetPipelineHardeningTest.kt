@@ -58,6 +58,9 @@ class StrategyToBetPipelineHardeningTest {
         @Volatile var betButtonClickedCount: Int = 0
         @Volatile var imeWindowOpen: Boolean = false
         @Volatile var ribbonMultipliers: List<Double> = listOf(1.50, 1.80, 2.30)
+        @Volatile var exposeStakeField: Boolean = true
+        @Volatile var exposeBetButton: Boolean = true
+        @Volatile var confirmOnClick: Boolean = true
 
         val setTextCount = AtomicInteger(0)
         var onBeforeSetText: ((String) -> Unit)? = null
@@ -66,15 +69,17 @@ class StrategyToBetPipelineHardeningTest {
         private val betBounds = RectBounds(100, 160, 300, 220)
 
         fun buildMap(timestampMs: Long = System.currentTimeMillis()): ScreenMap {
-            val stakeField = UiTarget(
-                nodeId = "stake_field_1",
-                bounds = stakeBounds,
-                text = currentFieldText,
-                isEditable = true,
-                isEnabled = true,
-                isVisible = true
-            )
-            val betBtn = if (!betAcceptedByGame) {
+            val stakeField = if (exposeStakeField) {
+                UiTarget(
+                    nodeId = "stake_field_1",
+                    bounds = stakeBounds,
+                    text = currentFieldText,
+                    isEditable = true,
+                    isEnabled = true,
+                    isVisible = true
+                )
+            } else null
+            val betBtn = if (!betAcceptedByGame && exposeBetButton) {
                 UiTarget(
                     nodeId = "bet_button_1",
                     bounds = betBounds,
@@ -131,9 +136,11 @@ class StrategyToBetPipelineHardeningTest {
         override fun performNodeClick(nodeId: String): Boolean {
             if (nodeId == "bet_button_1") {
                 betButtonClickedCount++
-                betAcceptedByGame = true
-                val staked = currentFieldText.toDoubleOrNull() ?: 0.0
-                balance = balance?.let { it - staked }
+                if (confirmOnClick) {
+                    betAcceptedByGame = true
+                    val staked = currentFieldText.toDoubleOrNull() ?: 0.0
+                    balance = balance?.let { it - staked }
+                }
             }
             return true
         }
@@ -147,7 +154,9 @@ class StrategyToBetPipelineHardeningTest {
 
         override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean {
             betButtonClickedCount++
-            betAcceptedByGame = true
+            if (confirmOnClick) {
+                betAcceptedByGame = true
+            }
             return true
         }
 
@@ -430,5 +439,147 @@ class StrategyToBetPipelineHardeningTest {
                     log.message.contains("Qualified signal blocked by gate(s)")
             }
         )
+    }
+
+    @Test
+    fun calibratedBetHand_withoutStakeField_clicksBetOnDetectedPattern() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                autoBalanceBaseStakeEnabled = false,
+                bettingMode = BettingMode.USE_STRATEGY_RULES,
+                lowThreshold = 2.0,
+                bigThreshold = 10.0,
+                gameAutoCashOutEnabled = false,
+                timedAutoCashOutEnabled = false
+            )
+        )
+        repository.saveCustomStrategy(
+            com.example.data.model.CustomPatternStrategy(
+                name = "One Blue Triggers",
+                isEnabled = true,
+                targetGameId = "ALL",
+                strategyMode = com.example.data.model.StrategyMode.CUSTOM_CONDITION
+            ).withConditions(
+                listOf(
+                    com.example.data.model.PatternCondition(
+                        comparator = com.example.data.model.PatternComparator.LESS_THAN,
+                        threshold = 2.0,
+                        consecutiveRounds = 1
+                    )
+                )
+            )
+        )
+        // Calibrate BET hand bounds on a Canvas/WebView game that exposes neither stakeField nor betButton nodes.
+        repository.saveCalibratedBetBounds(100, 160, 300, 220)
+        repository.saveCalibratedHandBounds(100, 160, 300, 220)
+        val calEngine = AutomationEngine(repository, scope = engineScope)
+        calEngine.attachAccessibility(driver, scheduler)
+
+        platform.exposeStakeField = false
+        platform.exposeBetButton = false
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.ribbonMultipliers = listOf(2.50, 3.10, 4.00)
+
+        calEngine.start()
+        calEngine.handleScreenEvent(platform.buildMap(1_000L))
+        scheduler.stopHeartbeat()
+
+        // New low crash (< 2.0x) matches "One Blue Triggers" and must click the calibrated BET hand target.
+        platform.ribbonMultipliers = listOf(1.25, 2.50, 3.10)
+        calEngine.handleScreenEvent(platform.buildMap(2_000L))
+
+        assertEquals(
+            "Calibrated BET hand must click the Bet button on detected pattern even without stakeField",
+            1,
+            platform.betButtonClickedCount
+        )
+        assertTrue(
+            "Calibrated bet should be confirmed once game shows Cancel button",
+            calEngine.state.value.statusLine.contains("Bet placed", ignoreCase = true)
+        )
+        calEngine.stop("test done")
+    }
+
+    @Test
+    fun handAutoBetEnabled_onAccessibilityAttach_armsMonitoringAndBetsOnPattern() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                autoBalanceBaseStakeEnabled = false,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                gameAutoCashOutEnabled = false,
+                timedAutoCashOutEnabled = false
+            )
+        )
+        repository.setHandAutoBetEnabled(true)
+        platform.currentFieldText = "20.00"
+        platform.exposeStakeField = true
+        platform.exposeBetButton = true
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.BETTING_OPEN
+
+        val autoEngine = AutomationEngine(repository, scope = engineScope)
+        autoEngine.attachAccessibility(driver, scheduler)
+
+        val deadlineMs = System.currentTimeMillis() + 2_000L
+        while (!autoEngine.state.value.isRunning && System.currentTimeMillis() < deadlineMs) {
+            delay(25)
+        }
+        assertTrue(
+            "Connecting accessibility while handAutoBetEnabled=true must arm live monitoring",
+            autoEngine.state.value.isRunning
+        )
+        scheduler.stopHeartbeat()
+
+        autoEngine.handleScreenEvent(platform.buildMap(2_000L))
+        assertEquals(
+            "Armed Auto Bet engine must click Bet button on live open round",
+            1,
+            platform.betButtonClickedCount
+        )
+        autoEngine.stop("test done")
+    }
+
+    @Test
+    fun calibratedBetHand_withoutStakeField_andUnconfirmedTap_remainsPendingNotConfirmed() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                autoBalanceBaseStakeEnabled = false,
+                bettingMode = BettingMode.BET_EVERY_ROUND,
+                gameAutoCashOutEnabled = false,
+                timedAutoCashOutEnabled = false
+            )
+        )
+        repository.saveCalibratedBetBounds(100, 160, 300, 220)
+        repository.saveCalibratedHandBounds(100, 160, 300, 220)
+
+        val seq = BetSequence(
+            driver = driver,
+            scheduler = scheduler,
+            onLog = { _, _, _ -> }
+        )
+        platform.exposeStakeField = false
+        platform.exposeBetButton = false
+        platform.confirmOnClick = false
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.BETTING_OPEN
+
+        val result = seq.execute(
+            config = repository.getConfig(),
+            stake = 20.0,
+            isRunning = true,
+            hasActiveBet = false,
+            handLockedForRound = false,
+            todayProfit = 0.0,
+            decision = StrategyDecision(true, "Canvas Pattern", "Matched"),
+            preferredBetBounds = RectBounds(100, 160, 300, 220)
+        )
+
+        assertEquals(1, platform.betButtonClickedCount)
+        assertTrue("Tap dispatch must be recorded", result.tapDispatched)
+        assertFalse("Unverified calibrated tap without Cancel/CashOut/balance deduction must NOT confirm", result.confirmed)
     }
 }

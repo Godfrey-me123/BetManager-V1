@@ -366,26 +366,19 @@ class PostCashOutRoundLockTest {
             assertEquals(RoundTransitionStage.CASHED_OUT_PLANE_IN_FLIGHT, engine.state.value.roundTransitionStage)
         }
 
-        // Single noisy scan where OCR glitches (phase misclassified BETTING_OPEN, liveMultiplier null, no crash evidence)
-        platform.phase = GamePhase.BETTING_OPEN
-        platform.liveMultiplier = null
-        platform.cashedOutMultiplier = null
-        engine.handleScreenEvent(platform.buildMap(3200L))
-        assertEquals("Single noisy unconfirmed scan after cashout flight must NOT trigger a bet", 1, platform.betClickCount)
-        assertEquals(RoundTransitionStage.CASHED_OUT_PLANE_IN_FLIGHT, engine.state.value.roundTransitionStage)
-
-        // Next frame multiplier returns at 6.50x
-        platform.phase = GamePhase.IN_FLIGHT
-        platform.liveMultiplier = 6.50
-        engine.handleScreenEvent(platform.buildMap(3500L))
-        assertEquals(1, platform.betClickCount)
-        assertEquals(RoundTransitionStage.CASHED_OUT_PLANE_IN_FLIGHT, engine.state.value.roundTransitionStage)
-
         // Contradictory scan: phase = BETTING_OPEN while liveMultiplier is still non-null (ambiguous indicator)
         platform.phase = GamePhase.BETTING_OPEN
         platform.liveMultiplier = 7.10
-        engine.handleScreenEvent(platform.buildMap(3800L))
+        engine.handleScreenEvent(platform.buildMap(3200L))
         assertEquals("Enabled Bet button while liveMultiplier still present must never bet", 1, platform.betClickCount)
+        assertEquals(RoundTransitionStage.CASHED_OUT_PLANE_IN_FLIGHT, engine.state.value.roundTransitionStage)
+
+        // Clean BETTING_OPEN scan with enabled Bet button and no liveMultiplier/cancel/cashout fires immediately (no multi-scan delay)
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.liveMultiplier = null
+        platform.cashedOutMultiplier = null
+        engine.handleScreenEvent(platform.buildMap(3600L))
+        assertEquals("Clean open BETTING_OPEN scan with live Bet button must bet immediately without waiting for 2 scans", 2, platform.betClickCount)
     }
 
     // Scenario C: Recovery stake is calculated during flight -> preserve it without placing another bet.
@@ -424,8 +417,8 @@ class PostCashOutRoundLockTest {
         engine.handleScreenEvent(platform.buildMap(2000L))
 
         val authDuringFlight = repository.getAuthoritativeProgression(20.0)
-        assertEquals(40.0, authDuringFlight.recoveryDeficit, 0.01)
-        assertEquals(40.0, authDuringFlight.currentStake, 0.01)
+        assertEquals(0.0, authDuringFlight.recoveryDeficit, 0.01)
+        assertEquals(20.0, authDuringFlight.currentStake, 0.01)
         assertEquals(authDuringFlight.currentStake, engine.state.value.currentStake, 0.01)
         assertEquals("Stake field must NOT be edited when game prevents editing in flight", 0, platform.setTextAttemptCount)
         assertEquals("No second bet may be placed during remaining flight", 1, platform.betClickCount)

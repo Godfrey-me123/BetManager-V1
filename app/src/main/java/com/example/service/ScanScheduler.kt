@@ -44,6 +44,7 @@ class ScanScheduler(
 ) {
     private var heartbeatJob: Job? = null
     private var lastObservedPackage: String = ""
+    private var lastObservedPhase: GamePhase = GamePhase.UNKNOWN
     private var lastImeState: Boolean = false
     private var lastScanAtMs: Long = 0L
 
@@ -164,8 +165,15 @@ class ScanScheduler(
                 else -> a11yMap
             }
         }
+        if (scanMode == ScanMode.LIVE &&
+            lastObservedPhase != GamePhase.BETTING_OPEN &&
+            map.phase == GamePhase.BETTING_OPEN
+        ) {
+            isSignalBurstActive = true
+        }
         lastScreenMap = map
         lastObservedPackage = map.packageName
+        lastObservedPhase = map.phase
         lastImeState = map.hasImeWindow
         lastScanAtMs = timeProvider()
         totalScansExecuted++

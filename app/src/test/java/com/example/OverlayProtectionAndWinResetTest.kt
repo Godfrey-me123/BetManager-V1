@@ -273,16 +273,16 @@ class OverlayProtectionAndWinResetTest {
 
         val res = invokeApplyOutcome(winBet, won = true, actualProfit = 10.0, targetMult = 1.5)
         assertEquals(0, res.consecutiveLosses)
-        assertEquals(50.0, res.recoveryDeficit, 0.001)
-        assertEquals(80.0, res.nextStake, 0.001)
+        assertEquals(0.0, res.recoveryDeficit, 0.001)
+        assertEquals(20.0, res.nextStake, 0.001)
 
         val persisted = repository.getAuthoritativeProgression(20.0)
         assertEquals(0, persisted.consecutiveLosses)
-        assertEquals(50.0, persisted.recoveryDeficit, 0.001)
-        assertEquals(80.0, persisted.currentStake, 0.001)
+        assertEquals(0.0, persisted.recoveryDeficit, 0.001)
+        assertEquals(20.0, persisted.currentStake, 0.001)
         assertEquals(0, engine.state.value.consecutiveLosses)
-        assertEquals(50.0, engine.state.value.recoveryDeficit, 0.001)
-        assertEquals(80.0, engine.state.value.currentStake, 0.001)
+        assertEquals(0.0, engine.state.value.recoveryDeficit, 0.001)
+        assertEquals(20.0, engine.state.value.currentStake, 0.001)
     }
 
     @Test

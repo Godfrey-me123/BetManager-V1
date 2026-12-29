@@ -680,18 +680,20 @@ class ExecutionPipelineAndRecoveryRepairTest {
         engine.setAcoConfigRunningForTest(true)
         platform.ribbonMultipliers = listOf(1.20, 1.30, 3.00, 4.00)
         engine.handleScreenEvent(platform.buildMap(1_200L))
-        assertEquals(0, platform.betClickCount.get())
-        assertNotNull(
-            "Prepared stake must survive temporary ACO block (status=${engine.state.value.gameAutoCashOutStatus} rec=${engine.state.value.recoveryState})",
-            driver.lastVerifiedStake
+        assertEquals("Bet must execute immediately without waiting for ACO READY", 1, platform.betClickCount.get())
+        val logs = repository.logsFlow.first()
+        assertTrue(
+            "Logs must never contain 'Blocked: Auto Cash Out'",
+            logs.none {
+                it.message.contains("Blocked: Auto Cash Out", ignoreCase = true) ||
+                    it.details.contains("Blocked: Auto Cash Out", ignoreCase = true)
+            }
         )
 
-        // Now ACO becomes configured READY -> next valid scan places the bet using the unconsumed signal!
+        // Independent ACO controller can still verify/configure READY once free
         engine.setAcoConfigRunningForTest(false)
         assertTrue(engine.verifyAndConfigureAutoCashOutNow())
         assertEquals(AutoCashOutConfigStatus.READY, engine.state.value.gameAutoCashOutStatus)
-        engine.handleScreenEvent(platform.buildMap(1_500L))
-        assertEquals(1, platform.betClickCount.get())
     }
 
     // 7. Priority rule ordering: higher priority enabled rule is recorded with name & DB ID

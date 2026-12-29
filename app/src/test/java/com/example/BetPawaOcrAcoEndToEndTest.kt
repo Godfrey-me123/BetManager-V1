@@ -268,6 +268,10 @@ class BetPawaOcrAcoEndToEndTest {
         val scheduler = ScanScheduler(platform)
         engine.attachAccessibility(driver, scheduler)
         engine.start()
+        val startDeadline = System.currentTimeMillis() + 2_000L
+        while (!scheduler.isHeartbeatActive && System.currentTimeMillis() < startDeadline) {
+            kotlinx.coroutines.delay(10L)
+        }
         scheduler.stopHeartbeat()
 
         // 1. Engine starts on IN_FLIGHT Bet tab with wrapper Accessibility chrome -> OcrMapEnricher promotes GAME_ACTIVE & aviator.
@@ -278,7 +282,11 @@ class BetPawaOcrAcoEndToEndTest {
 
         // 2. Proactive/manual ACO runs immediately on Auto tab: taps Auto -> toggles ACO ON -> clears 1.10 & types 2.00 via IME -> READY!
         val acoOk = engine.verifyAndConfigureAutoCashOutNow(initialMap = initialInFlight)
-        assertTrue("ACO must configure cleanly via OCR + IME", acoOk)
+        val acoLogs = database.betManagerDao().observeLogs().first().take(15).joinToString(" | ") { "${it.category}:${it.message}(${it.details})" }
+        assertTrue(
+            "ACO must configure cleanly via OCR + IME; status=${engine.state.value.gameAutoCashOutStatus} msg=${engine.state.value.gameAutoCashOutMessage} warn=${engine.state.value.gameAutoCashOutWarning} onAutoTab=$onAutoTab switchOn=$switchOn buf=$targetBuffer imeOpen=$imeOpen logs=[$acoLogs]",
+            acoOk
+        )
         assertEquals(AutoCashOutConfigStatus.READY, engine.state.value.gameAutoCashOutStatus)
         assertEquals(SwitchState.ON, engine.state.value.gameAutoCashOutState)
         assertEquals(2.00, engine.state.value.gameAutoCashOutVerifiedTarget ?: 0.0, 0.001)

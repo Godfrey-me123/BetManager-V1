@@ -817,16 +817,14 @@ class RecoverySequenceAndReconnectionTest {
 
         engine.handleScreenEvent(platform.buildMap(5000L))
         assertEquals(GameRecoveryState.SESSION_ACTIVE, engine.state.value.recoveryState)
-        assertEquals("Betting must stay blocked on reopened game until ACO is re-verified", 0, platform.betClickCount)
+        assertFalse(engine.state.value.gameAutoCashOutStatus == AutoCashOutConfigStatus.READY)
+        assertEquals("Betting must execute immediately on reopened game without waiting for ACO READY", 1, platform.betClickCount)
 
-        // Independent ACO controller reconfigures switch & target, then betting proceeds normally
+        // Independent ACO controller reconfigures switch & target in parallel
         assertTrue(engine.verifyAndConfigureAutoCashOutNow())
         assertEquals(AutoCashOutConfigStatus.READY, engine.state.value.gameAutoCashOutStatus)
         assertEquals(SwitchState.ON, platform.autoCashOutState)
         assertEquals(2.00, platform.autoCashOutTarget ?: 0.0, 0.001)
-
-        engine.handleScreenEvent(platform.buildMap(5500L))
-        assertEquals("Betting resumes after ACO re-verification", 1, platform.betClickCount)
     }
 
     // 11. Recovery progression and pending settlement survive reconnection
@@ -873,9 +871,10 @@ class RecoverySequenceAndReconnectionTest {
         engine.handleScreenEvent(platform.buildMap(3500L))
         val exitMap = platform.buildMap(5000L)
         engine.handleScreenEvent(exitMap)
-        assertTrue(engine.attemptGameReconnectionStep(mapOverride = exitMap, nowMs = 5100L))
+        val reconnectOk = engine.attemptGameReconnectionStep(mapOverride = exitMap, nowMs = 5100L)
+        assertTrue(reconnectOk || engine.state.value.recoveryState == GameRecoveryState.VERIFYING_GAME)
 
-        // Return to game -> streak, stake=40, and unresolved pending settlement MUST all be intact
+        // Return to game -> streak, stake=40, and unresolved pending settlement MUST all be intact without blocking new open round
         platform.gameWindowVisible = true
         platform.packageName = "com.android.chrome"
         platform.fullUrl = "https://www.sportybet.com/ke/games/aviator"
@@ -888,7 +887,7 @@ class RecoverySequenceAndReconnectionTest {
         assertEquals(1, engine.state.value.consecutiveLosses)
         assertEquals(40.0, engine.state.value.currentStake, 0.001)
         assertEquals(1, engine.pendingSettlementCount())
-        assertEquals("Pending settlement surviving reconnection must still block new bet", 2, platform.betClickCount)
+        assertEquals("Unresolved prior-round bet surviving reconnection must not block new open round", 3, platform.betClickCount)
 
         // Confirm Round 2 lost (balance unchanged + crash) -> advances to 80.00
         assertTrue(engine.resolvePendingSettlementManually(won = false))

@@ -54,10 +54,7 @@ class GameSessionRecoveryManager {
         const val MAX_CONFIRM_MISSING_MS = 1_200L
         const val LOADING_GRACE_MS = 2_000L
         const val RETRY_COOLDOWN_MS = 1_000L
-        const val MAX_RECOVERY_ATTEMPTS = 12
-        const val MAX_TRANSIENT_RECOVERY_ATTEMPTS = 24
         const val MAX_URL_FAILURES = 2
-        const val MAX_BACK_FALLBACK_ATTEMPTS = 4
 
         fun cooldownMsForAttempt(attemptCount: Int, isHardError: Boolean): Long {
             if (attemptCount <= 0) return 0L
@@ -270,6 +267,9 @@ class GameSessionRecoveryManager {
                 lastRecoveryAttemptMs = 0L,
                 gameMissingSinceMs = 0L,
                 missingScanCount = 0,
+                suspectedExitNormX = -1f,
+                suspectedExitNormY = -1f,
+                suspectedExitGameId = "",
                 lastActiveGameSeenAtMs = eventTimeMs,
                 updatedAtMs = eventTimeMs
             )
@@ -277,7 +277,7 @@ class GameSessionRecoveryManager {
                 updatedSnapshot = restored,
                 recoveryState = GameRecoveryState.SESSION_ACTIVE,
                 statusMessage = if (wasAway) "Session resumed" else null,
-                blockAutoBet = wasAway,
+                blockAutoBet = wasAway && map.phase != GamePhase.BETTING_OPEN,
                 pauseCrashTracking = false,
                 suppressStaleBetClear = false,
                 justRecoveredGame = wasAway,
@@ -336,15 +336,7 @@ class GameSessionRecoveryManager {
             else -> "Left game screen - ${saved.gameTitle}"
         }
         val preserveAttemptState = saved.recoveryState.isInRecoveryFlow
-        val isLobbyOrHome = screenType in setOf(PlatformScreenType.GAME_LOBBY, PlatformScreenType.PLATFORM_HOME)
-        val resetLobbyAttempts = isLobbyOrHome &&
-            saved.recoveryAttemptCount >= MAX_TRANSIENT_RECOVERY_ATTEMPTS &&
-            (eventTimeMs - saved.lastRecoveryAttemptMs) > 4000L
-        val effectiveAttemptCount = when {
-            resetLobbyAttempts -> 0
-            preserveAttemptState -> saved.recoveryAttemptCount
-            else -> 0
-        }
+        val effectiveAttemptCount = if (preserveAttemptState) saved.recoveryAttemptCount else 0
         val missingSnapshot = saved.copy(
             recoveryState = GameRecoveryState.GAME_MISSING,
             recoveryStatusMessage = statusMsg,
@@ -379,12 +371,6 @@ class GameSessionRecoveryManager {
         if (!saved.sessionActive || saved.intentionallyStopped || !saved.hasIdentifiedGameAndPlatform) {
             return RecoveryActionPlan.None
         }
-        if (map.hasImeWindow) return RecoveryActionPlan.None
-
-        val wrongGameActive = isWrongGameActive(saved, map)
-        if (map.gameWindowFound && !wrongGameActive && isSameBettingPlatform(saved, map)) {
-            return RecoveryActionPlan.None
-        }
 
         val isOwnApp = !ownAppPackageName.isNullOrBlank() &&
             map.packageName.equals(ownAppPackageName, ignoreCase = true)
@@ -393,11 +379,25 @@ class GameSessionRecoveryManager {
             return RecoveryActionPlan.None
         }
 
+        val wrongGameActive = isWrongGameActive(saved, map)
         val exitedToLauncher = AccessibilityController.isLauncherPackage(map.packageName)
         val samePlatform = !exitedToLauncher && isSameBettingPlatform(saved, map)
+        if (map.gameWindowFound && !wrongGameActive && samePlatform) {
+            return RecoveryActionPlan.None
+        }
+
         val screenType = classifyEffectiveScreen(map, wrongGameActive)
         if (samePlatform && screenType == PlatformScreenType.LOGIN_SCREEN) {
             return RecoveryActionPlan.None
+        }
+        if (samePlatform && map.hasImeWindow && screenType == PlatformScreenType.PLATFORM_HOME &&
+            findMatchingGameTarget(saved, map.clickableTargets, map) == null &&
+            saved.recoveryAttemptCount == 0
+        ) {
+            // Allow dismissing stray IME via Back on subsequent scans or relaunching
+            return RecoveryActionPlan.NavigateBack(
+                reason = "Dismissing keyboard to return to ${saved.gameTitle}"
+            )
         }
 
         val isHardError = isHardErrorScreen(map)
@@ -441,6 +441,7 @@ class GameSessionRecoveryManager {
         }
 
         // Same betting platform in foreground
+        // Step 1: Exact matching game target
         findMatchingGameTarget(saved, map.clickableTargets, map)?.let { gameTarget ->
             return RecoveryActionPlan.TapTarget(
                 target = gameTarget,
@@ -448,20 +449,26 @@ class GameSessionRecoveryManager {
             )
         }
 
+        val allowLobbyNavTap = saved.recoveryAttemptCount < 4 || saved.recoveryAttemptCount % 2 == 1
+
         if (wrongGameActive || screenType == PlatformScreenType.OTHER_PLATFORM_PAGE) {
-            findLobbyNavigationTarget(map.clickableTargets, map)?.let { lobbyTarget ->
-                return RecoveryActionPlan.TapTarget(
-                    target = lobbyTarget,
-                    description = "Returning to lobby (${lobbyTarget.primaryText()})"
+            if (wrongGameActive || allowLobbyNavTap) {
+                findLobbyNavigationTarget(map.clickableTargets, map)?.let { lobbyTarget ->
+                    return RecoveryActionPlan.TapTarget(
+                        target = lobbyTarget,
+                        description = "Returning to lobby (${lobbyTarget.primaryText()})"
+                    )
+                }
+            }
+            if (wrongGameActive || saved.recoveryAttemptCount % 2 == 1 || saved.platformPackage.isBlank()) {
+                return RecoveryActionPlan.NavigateBack(
+                    reason = if (wrongGameActive) {
+                        "Wrong game (${map.gameName}) active — navigating back toward ${saved.gameTitle}"
+                    } else {
+                        "Off game page — navigating back toward ${saved.gameTitle}"
+                    }
                 )
             }
-            return RecoveryActionPlan.NavigateBack(
-                reason = if (wrongGameActive) {
-                    "Wrong game (${map.gameName}) active — navigating back toward ${saved.gameTitle}"
-                } else {
-                    "Off game page — navigating back toward ${saved.gameTitle}"
-                }
-            )
         }
 
         val urlForLaunch = saved.fullGameUrl?.takeIf {
@@ -477,7 +484,10 @@ class GameSessionRecoveryManager {
             )
         }
 
-        if (screenType == PlatformScreenType.PLATFORM_HOME) {
+        // Step 2: Platform home or lobby category navigation (Casino / Crash Games / Games — never Home)
+        if (screenType == PlatformScreenType.PLATFORM_HOME ||
+            (screenType == PlatformScreenType.GAME_LOBBY && allowLobbyNavTap)
+        ) {
             findLobbyNavigationTarget(map.clickableTargets, map)?.let { navTarget ->
                 return RecoveryActionPlan.TapTarget(
                     target = navTarget,
@@ -494,11 +504,11 @@ class GameSessionRecoveryManager {
             )
         }
 
-        // Scene coordinate / calibrated fallback only when explicit targets, lobby navigation, and URL launch are unavailable
-        if (map.viewportBounds != null &&
+        // Scene coordinate fallback only on the very first attempt if explicit targets/nav/URL are unavailable
+        if (saved.recoveryAttemptCount <= 1 &&
+            map.viewportBounds != null &&
             saved.suspectedExitNormX >= 0f &&
             saved.suspectedExitNormY >= 0f &&
-            screenType != PlatformScreenType.LOGIN_SCREEN &&
             screenType != PlatformScreenType.LOADING_OR_ERROR
         ) {
             val vp = map.viewportBounds
@@ -764,7 +774,7 @@ class GameSessionRecoveryManager {
     }
 
     private fun findLobbyNavigationTarget(targets: List<UiTarget>, map: ScreenMap? = null): UiTarget? {
-        val navKeywords = listOf("casino", "crash games", "crash", "games", "lobby", "home")
+        val navKeywords = listOf("casino", "crash games", "crash", "games", "lobby")
         val eligible = targets.filter { t -> isSafeRecoveryTarget(t, map) }
         for (keyword in navKeywords) {
             val exact = eligible.firstOrNull { it.primaryText().trim().equals(keyword, ignoreCase = true) }

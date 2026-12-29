@@ -1,0 +1,186 @@
+**BETMANAGER — GAME ID / RETURN / PATTERNS / KEYBOARD (FOCUSED FIX)**
+
+Do not rebuild the app or redesign UI. Keep betting working. Fix four remaining failures with **one source of truth each**.
+
+---
+
+## 1) Live overlay alternates “Crash game” ↔ “Aviator”
+
+### Error
+Game identity is re-detected **every scan** from noisy text/URL.  
+`GameAdapterRegistry.resolveForScreenMap` + `map.gameName` fight each other:
+
+- `AviatorGameAdapter.detectGame` matches package/URL/`flew away`  
+- `GenericCrashGameAdapter` also matches `crash` / `flew away` / `multiplier` / browser  
+- When URL is empty or `map.gameName` flickers, overlay title becomes **Generic** (“Crash game” / slug) then **Aviator** again  
+
+Session `gameId` / strategy `targetGameId` also jitter → patterns look “confused.”
+
+### Files
+- `GameAdapters.kt` (`resolveForScreenMap`, `AviatorGameAdapter`, `GenericCrashGameAdapter`)  
+- `AutomationEngine.kt` (where `gameName` / `detectedGameId` are written to `_state` / session)  
+- Overlay only **displays** state — fix identity upstream  
+
+### Fix (replace)
+**One sticky session game identity:**
+
+```text
+On first confident detect in-session (specific adapter wins: JetX > Spaceman > Aviator):
+  sessionGameId + sessionGameTitle locked
+
+Each scan:
+  Do NOT replace with Generic “crash/unknown” while session is active
+  Only switch if another SPECIFIC adapter clearly matches (or user changes game)
+
+Overlay / strategies / recovery always read sessionGameId/Title
+  never raw map.gameName for labeling
+```
+
+Generic adapter = fallback only when **no session lock** and no specific match — never override Aviator mid-session because history text says “crash.”
+
+**Why:** Overlay and strategies stop oscillating; pattern `targetGameId` stays stable.
+
+---
+
+## 2) Auto-return works a few times, then fails forever
+
+### Error
+`GameSessionRecoveryManager` still **stops** after attempt caps / cooldown exhaustion / soft `None`. After many exit↔enter cycles, `recoveryAttemptCount` hits max or state sticks in `GAME_MISSING` without a plan. Home/lobby keywords still compete with the real game card.
+
+### Files
+- `GameSessionRecoveryManager.kt`  
+- `AutomationEngine.kt` (dispatch + `blockAutoBet` while recovering)  
+
+### Fix (replace)
+```text
+Remove give-up on MAX_RECOVERY / MAX_TRANSIENT / exhausted → None
+Keep only short cooldown (1–2s) between actions
+
+Success = sessionGameId window found + not wrong game
+Until then: loop forever while automation running
+
+Order every attempt:
+  1) findMatchingGameTarget(session title/id) → tap
+  2) casino / crash games / games (NOT "home" first)
+  3) Back
+  4) if left platform → LaunchAppOrUrl(package, url if any)
+  5) repeat
+
+On each successful in-game: recoveryAttemptCount = 0, SESSION_ACTIVE
+```
+
+**Why:** Caps caused “return dies after N exits.” Home-first never re-entered the game.
+
+---
+
+## 3) Misses obvious patterns / confuses strategies
+
+### Error
+Several truths at once:
+
+- Live multipliers vs Room rounds vs custom pattern events  
+- `consumedPatternSignatures` can still diverge from “what UI shows as met”  
+- Game id flicker makes `targetGameId` / `ALL` filters drop or double-fire  
+- UI progress can show matched while `shouldBet` is false (consumed / wrong game)  
+
+### Files
+- `AutomationEngine.kt` (evaluate + consume + `shouldBet`)  
+- `StrategyEvaluator.kt`  
+- Pattern/custom dispatch in engine  
+
+### Fix (replace) — **one source of truth for “should bet”**
+```text
+Authoritative signal pipeline (only this decides bets):
+
+1) Append crash to liveSequence (newest first) — single list
+2) StrategyEvaluator.evaluate(liveSequence, consumedSet, sessionGameId)
+3) shouldBet = matched && !consumed && gameFilter(sessionGameId)
+4) Consume signature ONLY after bet accepted
+5) Overlay pattern line = same evalResult.primaryProgress (no second calculator)
+```
+
+Rules:
+
+- No second “custom event” path that can set a different shouldBet without the same evaluator  
+- If game filter fails, status = “wrong game (session=Aviator)” — not silent skip  
+- Never consume on miss / stage-out / uncertain-only  
+
+**Why:** One sequence + one eval + consume-after-accept → no “obvious pattern ignored.”
+
+---
+
+## 4) Keyboard never closes → never bets again
+
+### Error
+Stake path opens IME; dismiss fails or is skipped; later scans see `hasImeWindow` / focus on stake field → sync loops or bet aborts until budget dies; next rounds still see IME → **permanent fail to bet**.
+
+### Files
+- `BetSequence.kt`  
+- `AutoTouchDriver.kt` (`synchronizeStakeField`, IME dismiss)  
+- `AutomationEngine.kt` (optional: refuse to start bet while IME up without force-close)  
+
+### Fix (replace)
+```text
+Before every Bet tap (and at start of BetSequence):
+  if hasImeWindow → force dismiss (back / platform dismiss), poll until closed (short timeout)
+  if still open → abort THIS attempt only, do NOT consume strategy, burst-retry next open
+
+Stake:
+  if value already matches target → do not focus field (never open IME)
+  if edit needed → write → dismiss IME → verify → only then tap Bet
+
+Never leave BetSequence with IME open
+On any stake failure path → dismiss IME in finally
+```
+
+**Why:** Sticky keyboard blocks clicks and stake/bet nodes; force-close + skip focus when stake OK stops the permanent lock.
+
+---
+
+## NEW WORKING FLOW
+
+```text
+Session start / first solid detect
+  → lock sessionGameId/Title (e.g. Aviator)     [truth #1 game]
+
+Crash
+  → append liveSequence                         [truth #2 crashes]
+  → evaluate(liveSequence, consumed, sessionGameId)  [truth #3 shouldBet]
+  → burst scan for BETTING_OPEN
+
+Open + shouldBet + no real active bet
+  → dismiss IME if any
+  → stake matches? skip edit : edit + dismiss IME
+  → tap Bet
+  → accepted → consume signature                [truth #3 updated]
+  → settle → AuthoritativeProgression only      [truth #4 stake/losses]
+
+Exit game
+  → recovery loop (no max) until session game UI
+  → SESSION_ACTIVE → resume crashes/bets
+
+ACO
+  → background only; never gates shouldBet or tap
+```
+
+---
+
+## WHY THIS WORKS
+
+| Truth | Owner | Stops |
+|-------|--------|--------|
+| Game name | Sticky session id/title | Overlay Aviator↔Crash flicker; wrong strategy filter |
+| Crashes | One liveSequence | Dual history disagreement |
+| shouldBet | One evaluator + consume-after-accept | Missed “obvious” patterns |
+| Stake/losses | AuthoritativeProgression | Recovery confusion |
+| In-game | Recovery until window found | Return dying after N exits |
+| Input | IME closed before tap; no focus if stake OK | Keyboard forever / no bet |
+
+---
+
+## DONE WHEN
+
+1. Overlay stays **Aviator** (or locked title) while still in that game — no Crash/Aviator flip.  
+2. Exit/re-enter many times → always tries until game UI again.  
+3. Obvious consecutive pattern → `shouldBet` and bet on first open.  
+4. Stake already correct → no keyboard; if keyboard appears → closed before tap; never stuck forever.

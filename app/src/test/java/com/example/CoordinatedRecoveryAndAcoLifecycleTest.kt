@@ -31,6 +31,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -315,8 +316,8 @@ class CoordinatedRecoveryAndAcoLifecycleTest {
         )
         val res = invokeApplyOutcome(winBet, won = true, actualProfit = 10.0, targetMult = 2.0)
         assertEquals(0, res.consecutiveLosses)
-        assertEquals(50.0, res.recoveryDeficit, 0.001)
-        assertEquals(80.0, res.nextStake, 0.001)
+        assertEquals(0.0, res.recoveryDeficit, 0.001)
+        assertEquals(20.0, res.nextStake, 0.001)
         assertTrue(repository.getLastConfirmedWinVersion() > betAuth.version)
     }
 
@@ -393,7 +394,7 @@ class CoordinatedRecoveryAndAcoLifecycleTest {
         val gen2 = engine.state.value.gameAutoCashOutSessionGeneration
         assertTrue("Re-entering game must advance session generation", gen2 > gen1)
         assertTrue(engine.state.value.gameAutoCashOutStatus != AutoCashOutConfigStatus.READY)
-        assertEquals("Betting must stay blocked after re-entry until ACO is re-verified READY", 0, platform.betClickCount.get())
+        assertEquals("Betting proceeds immediately after re-entry without waiting on ACO READY", 1, platform.betClickCount.get())
     }
 
     @Test
@@ -462,7 +463,11 @@ class CoordinatedRecoveryAndAcoLifecycleTest {
         engine.handleScreenEvent(platform.buildMap(1_050L))
         engine.handleScreenEvent(platform.buildMap(1_100L))
         assertEquals("Repeated scans in same game entry must keep the same session generation", gen, engine.state.value.gameAutoCashOutSessionGeneration)
-        assertEquals("Betting must stay blocked while ACO is not READY", 0, platform.betClickCount.get())
+        assertTrue("Betting executes on open Bet without waiting for ACO READY", platform.betClickCount.get() >= 1)
+
+        // End/settle round cleanly so background ACO loop finishes verifying controls in parallel
+        platform.phase = GamePhase.CRASHED
+        engine.handleScreenEvent(platform.buildMap(1_200L))
 
         val deadline = System.currentTimeMillis() + 6_000L
         while (System.currentTimeMillis() < deadline &&

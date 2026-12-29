@@ -1,0 +1,36 @@
+BETMANAGER — FAST BET ON STRATEGY (NO STAGE-OUT MISS)
+
+Do not rebuild the app. Do not touch ACO formulas, recovery-to-base math, or UI. Fix only the path from crash/strategy met → Bet tap so it is immediate on the first real open window.
+
+Error
+Strategy matches on crash, but bet is delayed by post-cashout locks, delayed-crash rescans, mandatory stake re-edit, and slow scans. Tap runs after the window closes → stage out / no bet.
+
+Required behavior
+Crash makes shouldBet → burst-scan until BETTING_OPEN + enabled Bet + no cancel/cashout/live multiplier → tap in that same window. If stake already matches target, do not edit. Never wait for multi-scan “stage confirm” when the Bet button is already live.
+
+Direct fixes
+
+1. AutomationEngine.kt — open window = go
+• On new crash or shouldBet == true: start LIVE burst scans (≤300–400 ms) until bet dispatched or phase leaves open.
+• As soon as BETTING_OPEN and Bet enabled and no cancel/cashout/live mult: clear postCashOutFlightActive, postCashOutRoundEndedAwaitingOpen, and pure uncertain ghost locks; set lifecycle WAITING_FOR_SIGNAL if needed; call execute immediately.
+• If shouldBet && BETTING_OPEN: canceldelayedCrashRescanJob / transient rescan loops — do not burn the open window on rescans.
+• canAutoBet / floating hand / pre-execute must use one helper: block only on real active bet, cancel/cashout, in-flight live mult, or ACO not READY (Game ACO only). Do not block on post-cashout flags when Bet is already enabled and idle.
+
+2. BetSequence.kt — stake edit only if wrong
+• Read stake field once. If value already within tolerance of target → skip set-text / keyboard / re-sync; go to Bet tap.
+• Only run full sync when mismatch or field missing.
+• Do not abort as stage-out after a long edit if the window was open at ownership; keep pre-tap work minimal so tap happens before close.
+• Stage-out / timeout must not consume the strategy signature.
+
+3. ScanScheduler.kt / scan call sites
+• Burst on strategy signal and on phase transition into BETTING_OPEN.
+• Heartbeat alone is not enough for the first open after a triggering crash.
+
+4. AutoTouchDriver.kt
+• synchronizeStakeField: if read-back already matches expected, return success immediately (no focus/IME cycle).
+
+5. Signature
+• Consume pattern only after bet accepted. Stage-out, budget expiry, or failed tap → leave signature available for the next open.
+
+Done when
+Favorable crash → next open Bet button → tap within a few hundred ms if stake already correct; no multi-second post-cashout wait; no full stake re-edit when number is already right; no strategy burn on stage-out.

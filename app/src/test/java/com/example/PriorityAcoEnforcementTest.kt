@@ -764,8 +764,13 @@ class PriorityAcoEnforcementTest {
         assertEquals("No extra target edits once READY", editsAfterReady, platform.targetSetTextCount.get())
 
         // Part B: Timed Cash Out exactly-once (with built-in game ACO disabled on the game panel)
+        // Settle Part A's round cleanly before switching to Part B Timed Cash Out test
+        platform.betAcceptedByGame = false
+        advanceClockAndFeed(100, GamePhase.CRASHED, 1.50)
+        platform.lastCrashMultiplier = 1.50
         engine.stop("switch to timed test")
         delay(50L)
+        platform.betClickCount.set(0)
         platform.autoCashOutState = SwitchState.OFF
         platform.autoCashOutTarget = null
         platform.autoCashOutTargetText = ""

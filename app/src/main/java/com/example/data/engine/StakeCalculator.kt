@@ -108,23 +108,12 @@ object StakeCalculator {
     ): StakeProgressionResult {
         val safeBase = clampStake(baseStake, minStake, maxStake)
         val safePrev = clampStake(previousStake.coerceAtLeast(safeBase), minStake, maxStake)
-        val netProfit = when {
-            actualProfit != null && actualProfit.isFinite() && actualProfit > 0.0 -> actualProfit
-            else -> safePrev * (targetMultiplier.coerceAtLeast(1.01) - 1.0)
-        }
-        val newDeficit = roundCurrency((currentDeficit - netProfit).coerceAtLeast(0.0))
-        val cleared = newDeficit <= 0.01
-        val nextStake = if (cleared) {
-            safeBase
-        } else {
-            // Keep recovery stake until deficit is fully cleared
-            clampStake(safePrev, minStake, maxStake)
-        }
+        val nextStake = if (resetAfterWin) safeBase else safePrev
         return StakeProgressionResult(
             nextStake = nextStake,
             consecutiveLosses = 0,
             shouldStop = false,
-            recoveryDeficit = if (cleared) 0.0 else newDeficit
+            recoveryDeficit = 0.0
         )
     }
 

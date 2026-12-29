@@ -70,6 +70,19 @@ class CrashMonitorTracker {
         initialBannerObserved = false
     }
 
+    /**
+     * Re-anchors ribbon and phase baseline upon returning to the game after an absence
+     * so stale crashes that occurred while away do not trigger an immediate false signal.
+     */
+    fun reAnchorBaselineOnResume() {
+        baselineRibbon = emptyList()
+        previousPhase = GamePhase.UNKNOWN
+        pendingCrashFromBanner = null
+        pendingBannerAwaitingRibbon = false
+        sawFlightSinceLastRecordedCrash = false
+        initialBannerObserved = false
+    }
+
     fun onScreenSnapshot(
         map: ScreenMap,
         nowMs: Long = map.timestampMs

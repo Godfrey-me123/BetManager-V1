@@ -55,6 +55,7 @@ import com.example.data.engine.PatternSignalStage
 import com.example.data.engine.StakeCalculator
 import com.example.data.engine.UiPresentationMapper
 import com.example.data.engine.UiSystemState
+import com.example.data.engine.UiSystemStateStabilizer
 import com.example.data.model.CashOutMode
 import com.example.data.model.RoundRecord
 import com.example.data.model.StrategyConfig
@@ -101,7 +102,8 @@ fun SimpleHomeScreen(
         verifiedTarget = engineState.gameAutoCashOutVerifiedTarget,
         warning = engineState.gameAutoCashOutWarning
     )
-    val uiSystemState = UiPresentationMapper.resolveSystemState(
+    val homeStateStabilizer = androidx.compose.runtime.remember { UiSystemStateStabilizer() }
+    val rawUiSystemState = UiPresentationMapper.resolveSystemState(
         serviceConnected = engineState.serviceConnected,
         isRunning = engineState.isRunning,
         isAlarmActive = engineState.isAlarmActive,
@@ -112,6 +114,21 @@ fun SimpleHomeScreen(
         inRound = UiPresentationMapper.isInRound(engineState.phase, engineState.betLifecycleState)
     )
     val nowMs = System.currentTimeMillis()
+    val uiSystemState = androidx.compose.runtime.remember(
+        rawUiSystemState,
+        acoPresentation.state,
+        engineState.gameAutoCashOutStatus,
+        engineState.gameAutoCashOutState,
+        engineState.lastScanAtMs
+    ) {
+        homeStateStabilizer.resolveState(
+            rawState = rawUiSystemState,
+            acoChipState = acoPresentation.state,
+            acoStatus = engineState.gameAutoCashOutStatus,
+            acoSwitchState = engineState.gameAutoCashOutState,
+            nowMs = nowMs
+        )
+    }
     val isScanStale = engineState.isRunning && engineState.lastScanAtMs > 0L && (nowMs - engineState.lastScanAtMs) >= 4_000L
     val scanAgeMs = if (engineState.lastScanAtMs > 0L) (nowMs - engineState.lastScanAtMs).coerceAtLeast(0L) else 0L
     val debtJustCleared = engineState.debtClearedAtMs > 0L && (nowMs - engineState.debtClearedAtMs) in 0L..12_000L &&

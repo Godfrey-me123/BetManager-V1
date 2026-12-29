@@ -431,6 +431,14 @@ class BetManagerRepository(
         prefs.edit().remove(KEY_CONSUMED_TRIGGERS).apply()
     }
 
+    fun replaceConsumedTriggerSignatures(signatures: Set<String>) {
+        if (signatures.isEmpty()) {
+            prefs.edit().remove(KEY_CONSUMED_TRIGGERS).apply()
+        } else {
+            prefs.edit().putStringSet(KEY_CONSUMED_TRIGGERS, signatures.toList().takeLast(200).toSet()).apply()
+        }
+    }
+
     fun getOverlayPosition(defaultX: Int, defaultY: Int): Pair<Int, Int> {
         val x = prefs.getInt(KEY_HAND_X, defaultX)
         val y = prefs.getInt(KEY_HAND_Y, defaultY)

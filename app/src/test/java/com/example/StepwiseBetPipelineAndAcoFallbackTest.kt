@@ -282,7 +282,7 @@ class StepwiseBetPipelineAndAcoFallbackTest {
         platform.phase = GamePhase.BETTING_OPEN
         engine.handleScreenEvent(platform.buildMap(2_000L))
 
-        assertEquals("Transient unreadable ACO must block auto-betting until re-verified READY", 0, platform.betClickCount)
+        assertEquals("Transient unreadable ACO must not block auto-betting when Bet is open", 1, platform.betClickCount)
         assertTrue(engine.state.value.gameAutoCashOutStatus != AutoCashOutConfigStatus.READY)
     }
 
@@ -334,7 +334,7 @@ class StepwiseBetPipelineAndAcoFallbackTest {
         engine.start()
         engine.handleScreenEvent(platform.buildMap(1_000L))
 
-        assertEquals("Bet must be blocked when Game ACO is OFF / not READY (Invariant C6)", 0, platform.betClickCount)
+        assertEquals("Bet must execute immediately even when Game ACO is OFF", 1, platform.betClickCount)
         assertTrue(engine.state.value.gameAutoCashOutStatus != AutoCashOutConfigStatus.READY)
     }
 

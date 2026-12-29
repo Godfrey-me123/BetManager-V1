@@ -22,6 +22,7 @@ import com.example.data.engine.FloatingHandState
 import com.example.data.engine.StakeCalculator
 import com.example.data.engine.UiPresentationMapper
 import com.example.data.engine.UiSystemState
+import com.example.data.engine.UiSystemStateStabilizer
 import com.example.data.local.BetManagerRepository
 import com.example.data.model.AfterLossMode
 import com.example.data.model.BettingMode
@@ -1352,8 +1353,7 @@ class FloatingHandsOverlayManager(
 
     private fun guardedBetTap(allowWhenReadyOrManual: Boolean = false) {
         val now = System.currentTimeMillis()
-        val canTap = lastInfo.handState == FloatingHandState.READY ||
-            (allowWhenReadyOrManual && lastInfo.handState != FloatingHandState.LOCKED)
+        val canTap = allowWhenReadyOrManual || lastInfo.handState == FloatingHandState.READY
         if (canTap && now - lastTapAtMs > 650L) {
             lastTapAtMs = now
             onBetHandTapped()
@@ -1425,7 +1425,7 @@ class FloatingHandsOverlayManager(
             verifiedTarget = info.gameAutoCashOutVerifiedTarget,
             warning = info.gameAutoCashOutWarning
         )
-        val uiSystemState = UiPresentationMapper.resolveSystemState(
+        val rawUiSystemState = UiPresentationMapper.resolveSystemState(
             serviceConnected = info.serviceConnected,
             isRunning = info.isRunning,
             isAlarmActive = info.isAlarmActive,
@@ -1436,6 +1436,7 @@ class FloatingHandsOverlayManager(
             inRound = UiPresentationMapper.isInRound(info.phase, info.betLifecycleState)
         )
         val nowMs = System.currentTimeMillis()
+        val uiSystemState = systemStateColorStabilizer.resolveState(info, rawUiSystemState, acoChip, nowMs)
         val debtJustCleared = info.debtClearedAtMs > 0L && (nowMs - info.debtClearedAtMs) in 0L..12_000L &&
             info.lossStreak == 0 && info.recoveryDeficitValue <= 0.01
         val shortSubtitle = UiPresentationMapper.resolveShortSubtitle(
@@ -1448,7 +1449,7 @@ class FloatingHandsOverlayManager(
             lastScanAgeMs = info.lastScanAgeMs,
             debtJustCleared = debtJustCleared
         )
-        val bubbleStrokeColor = systemStateColorStabilizer.resolve(info, uiSystemState, acoChip, nowMs)
+        val bubbleStrokeColor = uiSystemState.colorArgb
 
         if (betHandView != null || bubbleView != null || panelView != null) {
             syncCashOutHandVisibility(cashOutMode == CashOutMode.TIMED)
@@ -1708,8 +1709,8 @@ class FloatingHandsOverlayManager(
                 FloatingHandState.LOCKED -> if (stakeLabel != null) "Bet placed $stakeLabel" else "Bet placed"
                 FloatingHandState.WAITING -> if (stakeLabel != null) "BET $stakeLabel (Wait)" else "BET (Wait)"
             }
-            alpha = if (info.handState != FloatingHandState.LOCKED) 1f else 0.5f
-            isEnabled = info.handState != FloatingHandState.LOCKED
+            alpha = if (info.handState != FloatingHandState.LOCKED) 1f else 0.6f
+            isEnabled = true
         }
         autoBetButton?.apply {
             text = if (info.handAutoBetEnabled) "Auto: ON" else "Auto: OFF"
@@ -1962,53 +1963,40 @@ class FloatingHandsOverlayManager(
 
         /**
          * Stabilizer for the shared [UiSystemState] border color on the BM floating bubble.
-         * Suppresses brief transient OCR misses while letting real state changes apply immediately.
+         * Delegates to [UiSystemStateStabilizer] so Home and Overlay handle transient ACO misses identically.
          */
         class BubbleSystemColorStabilizer(
-            private val transientDropHoldMs: Long = 1_200L,
-            private val transientDropConsecutiveFrames: Int = 2
+            transientDropHoldMs: Long = UiSystemStateStabilizer.DEFAULT_TRANSIENT_DROP_HOLD_MS,
+            transientDropConsecutiveFrames: Int = UiSystemStateStabilizer.DEFAULT_TRANSIENT_DROP_CONSECUTIVE_FRAMES
         ) {
-            private var currentState: UiSystemState? = null
-            private var pendingSetupSinceMs: Long = 0L
-            private var pendingSetupFrames: Int = 0
+            private val delegate = UiSystemStateStabilizer(
+                transientDropHoldMs = transientDropHoldMs,
+                transientDropConsecutiveFrames = transientDropConsecutiveFrames
+            )
 
             fun reset() {
-                currentState = null
-                pendingSetupSinceMs = 0L
-                pendingSetupFrames = 0
+                delegate.reset()
             }
+
+            fun resolveState(
+                info: OverlayInfo,
+                rawState: UiSystemState,
+                acoChip: com.example.data.engine.AcoChipPresentation,
+                nowMs: Long
+            ): UiSystemState = delegate.resolveState(
+                rawState = rawState,
+                acoChipState = acoChip.state,
+                acoStatus = info.gameAutoCashOutStatus,
+                acoSwitchState = info.gameAutoCashOutState,
+                nowMs = nowMs
+            )
 
             fun resolve(
                 info: OverlayInfo,
                 rawState: UiSystemState,
                 acoChip: com.example.data.engine.AcoChipPresentation,
                 nowMs: Long
-            ): Int {
-                val isTransientAcoMiss = currentState != null &&
-                    (currentState == UiSystemState.WATCHING || currentState == UiSystemState.IN_ROUND) &&
-                    rawState == UiSystemState.ACO_SETUP &&
-                    acoChip.state == AcoChipState.SETUP &&
-                    info.gameAutoCashOutStatus == AutoCashOutConfigStatus.SCAN_LOW_CONFIDENCE
-
-                if (!isTransientAcoMiss) {
-                    currentState = rawState
-                    pendingSetupSinceMs = 0L
-                    pendingSetupFrames = 0
-                    return rawState.colorArgb
-                }
-
-                if (pendingSetupFrames == 0) {
-                    pendingSetupSinceMs = nowMs
-                }
-                pendingSetupFrames++
-                val elapsed = (nowMs - pendingSetupSinceMs).coerceAtLeast(0L)
-                if (pendingSetupFrames >= transientDropConsecutiveFrames && elapsed >= transientDropHoldMs) {
-                    currentState = rawState
-                    pendingSetupSinceMs = 0L
-                    pendingSetupFrames = 0
-                }
-                return currentState!!.colorArgb
-            }
+            ): Int = resolveState(info, rawState, acoChip, nowMs).colorArgb
         }
 
         /**

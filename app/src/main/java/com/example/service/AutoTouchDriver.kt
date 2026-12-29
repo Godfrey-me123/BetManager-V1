@@ -1715,8 +1715,11 @@ class AutoTouchDriver(
             val actualFieldText = fieldTarget.text.ifBlank { fieldTarget.contentDescription }
             val currentVal = AccessibilityController.parseNumericValue(actualFieldText)
             val valueMatches = currentVal != null && abs(currentVal - expectedValue) <= tolerance
-            if (valueMatches && (allowAlreadySyncedWithImeOpen || !hasImeWindow())) {
-                val liveRefreshed = if (fieldTarget.nodeId.isNotBlank() && !fieldTarget.nodeId.startsWith("ocr_")) {
+            if (valueMatches) {
+                val liveRefreshed = if ((allowAlreadySyncedWithImeOpen || !hasImeWindow()) &&
+                    fieldTarget.nodeId.isNotBlank() &&
+                    !fieldTarget.nodeId.startsWith("ocr_")
+                ) {
                     platform.refreshNode(fieldTarget.nodeId, fieldTarget.bounds, fieldTarget.viewId.takeIf { it.isNotBlank() })
                 } else null
                 val liveText = liveRefreshed?.primaryText()?.takeIf { it.isNotBlank() } ?: actualFieldText
@@ -3117,6 +3120,27 @@ class AutoTouchDriver(
         preKeyboardBetBounds = preKeyboardBetBounds
     ).scan
 
+    suspend fun ensureImeDismissed(
+        timeoutMs: Long = 500L,
+        maxAttempts: Int = 3
+    ): Boolean {
+        if (!platform.hasImeWindow()) return true
+        val deadline = platform.currentTimeMs() + timeoutMs.coerceAtLeast(100L)
+        var attempts = 0
+        while (attempts < maxAttempts && platform.hasImeWindow()) {
+            performGlobalBack("AutoTouchDriver.ensureImeDismissed")
+            attempts++
+            val stepDeadline = minOf(deadline, platform.currentTimeMs() + 140L)
+            while (platform.hasImeWindow() && platform.currentTimeMs() < stepDeadline) {
+                delay(20L)
+            }
+            if (!platform.hasImeWindow() || platform.currentTimeMs() >= deadline) {
+                break
+            }
+        }
+        return !platform.hasImeWindow()
+    }
+
     suspend fun closeKeyboardAndWaitLayoutSettleDetailed(
         settleIntervalMs: Long = 10L,
         timeoutMs: Long = 300L,
@@ -3128,9 +3152,11 @@ class AutoTouchDriver(
             return LayoutSettleResult(scan = null, failureReason = "Yielded to priority bet execution")
         }
         var imeDismissAttempts = 0
+        var lastBackAtMs = 0L
         if (platform.hasImeWindow()) {
             performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
             imeDismissAttempts++
+            lastBackAtMs = platform.currentTimeMs()
         }
         val effectivePollDelayMs = minOf(settleIntervalMs.coerceAtLeast(8L), 15L)
         val deadline = platform.currentTimeMs() + timeoutMs
@@ -3157,6 +3183,12 @@ class AutoTouchDriver(
 
             val imeStillOpen = scan.hasImeWindow || platform.hasImeWindow()
             if (imeStillOpen) {
+                val nowMs = platform.currentTimeMs()
+                if (imeDismissAttempts < 3 && (imeDismissAttempts == 0 || nowMs >= lastBackAtMs + 45L)) {
+                    performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
+                    imeDismissAttempts++
+                    lastBackAtMs = platform.currentTimeMs()
+                }
                 if (platform.currentTimeMs() >= deadline) {
                     return LayoutSettleResult(
                         scan = null,
