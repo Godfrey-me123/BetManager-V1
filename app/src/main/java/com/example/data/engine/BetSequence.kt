@@ -789,7 +789,7 @@ class BetSequence(
                     syncResult.errorReason ?: "stake could not be set (field shows ${syncResult.readBackText})",
                     LogCategory.ERROR,
                     stakeReadBack = syncResult.readBackText,
-                    dismissImeIfOpened = touchTapUsedForStake,
+                    dismissImeIfOpened = true,
                     timings = currentTimings()
                 )
             }
@@ -805,11 +805,13 @@ class BetSequence(
                     "Stake read-back verification failed (field shows '${syncResult.readBackText}', wanted $formattedStake)",
                     LogCategory.ERROR,
                     stakeReadBack = syncResult.readBackText,
-                    dismissImeIfOpened = touchTapUsedForStake,
+                    dismissImeIfOpened = true,
                     timings = currentTimings()
                 )
             }
             freshStakeReadBack = syncResult.readBackText
+            // Force close keyboard immediately after any stake write (not only touch-tap edits) before settle/Bet tap.
+            dismissImeAfterStakeWrite(acquiredAtMs)
 
             // STEP 4: PROGRESSION VERSION VALIDATION (NEVER skipped on the final permitted attempt)
             lastOperationOrder.add("PROGRESSION VERSION VALIDATION")
@@ -965,31 +967,11 @@ class BetSequence(
 
         // STEP 5: BET BUTTON CLICK (must never fire while IME is still open)
         if (driver.hasImeWindow() || verifiedScreenForTap.hasImeWindow) {
-            val remainingMs = (BUDGET_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(150L)
-            val imeSettle = driver.closeKeyboardAndWaitLayoutSettleDetailed(
-                settleIntervalMs = 20L,
-                timeoutMs = minOf(800L, remainingMs),
-                preferredBetPanelBounds = preferredBetBounds,
-                preKeyboardBetBounds = null
-            )
-            val postImeScan = imeSettle.scan
-            if (postImeScan == null || postImeScan.hasImeWindow || driver.hasImeWindow()) {
+            val (postImeScan, postImeErr) = closeImeBeforeBetTap(acquiredAtMs, preferredBetBounds)
+            if (postImeScan == null) {
                 return abort(
                     targetStake,
-                    imeSettle.failureReason ?: "Keyboard refused to close before Bet tap",
-                    LogCategory.SKIP,
-                    freshStakeReadBack,
-                    timings = currentTimings()
-                )
-            }
-            if (postImeScan.phase != GamePhase.BETTING_OPEN ||
-                postImeScan.liveMultiplier != null ||
-                postImeScan.cashOutButton != null ||
-                postImeScan.cancelButton != null
-            ) {
-                return abort(
-                    targetStake,
-                    "Betting window changed while closing keyboard (${postImeScan.phase.name})",
+                    postImeErr ?: "Keyboard refused to close before Bet tap",
                     LogCategory.SKIP,
                     freshStakeReadBack,
                     timings = currentTimings()
@@ -1790,6 +1772,38 @@ class BetSequence(
                 operationOrder = lastOperationOrder.toList()
             )
         }
+    }
+
+    private suspend fun dismissImeAfterStakeWrite(acquiredAtMs: Long) {
+        if (driver.hasImeWindow()) {
+            val imeRemainingMs = (BUDGET_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(150L)
+            driver.ensureImeDismissed(timeoutMs = minOf(600L, imeRemainingMs))
+        }
+    }
+
+    private suspend fun closeImeBeforeBetTap(
+        acquiredAtMs: Long,
+        preferredBetBounds: RectBounds?
+    ): Pair<com.example.service.ScreenMap?, String?> {
+        val remainingMs = (BUDGET_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(150L)
+        val imeSettle = driver.closeKeyboardAndWaitLayoutSettleDetailed(
+            settleIntervalMs = 20L,
+            timeoutMs = minOf(800L, remainingMs),
+            preferredBetPanelBounds = preferredBetBounds,
+            preKeyboardBetBounds = null
+        )
+        val postImeScan = imeSettle.scan
+        if (postImeScan == null || postImeScan.hasImeWindow || driver.hasImeWindow()) {
+            return null to (imeSettle.failureReason ?: "Keyboard refused to close before Bet tap")
+        }
+        if (postImeScan.phase != GamePhase.BETTING_OPEN ||
+            postImeScan.liveMultiplier != null ||
+            postImeScan.cashOutButton != null ||
+            postImeScan.cancelButton != null
+        ) {
+            return null to "Betting window changed while closing keyboard (${postImeScan.phase.name})"
+        }
+        return postImeScan to null
     }
 
     private suspend fun abort(

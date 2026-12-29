@@ -441,6 +441,23 @@ class GameSessionRecoveryManager {
         }
 
         // Same betting platform in foreground
+        val allowLobbyNavTap = saved.recoveryAttemptCount < 4 || saved.recoveryAttemptCount % 2 == 1
+
+        // Leave any wrong game first via Back/lobby before attempting to tap a game card
+        if (wrongGameActive) {
+            if (allowLobbyNavTap) {
+                findLobbyNavigationTarget(map.clickableTargets, map)?.let { lobbyTarget ->
+                    return RecoveryActionPlan.TapTarget(
+                        target = lobbyTarget,
+                        description = "Leaving wrong game (${map.gameName}) via lobby (${lobbyTarget.primaryText()})"
+                    )
+                }
+            }
+            return RecoveryActionPlan.NavigateBack(
+                reason = "Wrong game (${map.gameName}) active — navigating back toward ${saved.gameTitle}"
+            )
+        }
+
         // Step 1: Exact matching game target
         findMatchingGameTarget(saved, map.clickableTargets, map)?.let { gameTarget ->
             return RecoveryActionPlan.TapTarget(
@@ -449,10 +466,8 @@ class GameSessionRecoveryManager {
             )
         }
 
-        val allowLobbyNavTap = saved.recoveryAttemptCount < 4 || saved.recoveryAttemptCount % 2 == 1
-
-        if (wrongGameActive || screenType == PlatformScreenType.OTHER_PLATFORM_PAGE) {
-            if (wrongGameActive || allowLobbyNavTap) {
+        if (screenType == PlatformScreenType.OTHER_PLATFORM_PAGE) {
+            if (allowLobbyNavTap) {
                 findLobbyNavigationTarget(map.clickableTargets, map)?.let { lobbyTarget ->
                     return RecoveryActionPlan.TapTarget(
                         target = lobbyTarget,
@@ -460,13 +475,9 @@ class GameSessionRecoveryManager {
                     )
                 }
             }
-            if (wrongGameActive || saved.recoveryAttemptCount % 2 == 1 || saved.platformPackage.isBlank()) {
+            if (saved.recoveryAttemptCount % 2 == 1 || saved.platformPackage.isBlank()) {
                 return RecoveryActionPlan.NavigateBack(
-                    reason = if (wrongGameActive) {
-                        "Wrong game (${map.gameName}) active — navigating back toward ${saved.gameTitle}"
-                    } else {
-                        "Off game page — navigating back toward ${saved.gameTitle}"
-                    }
+                    reason = "Off game page — navigating back toward ${saved.gameTitle}"
                 )
             }
         }
@@ -761,15 +772,10 @@ class GameSessionRecoveryManager {
         if (exactMatch != null) return exactMatch
 
         // Priority 2: Exact word-boundary match (e.g. "Play Aviator" / viewId "game_aviator")
-        eligible.firstOrNull { t ->
+        // Do not fall back to loose substring matching so similarly named games are never clicked.
+        return eligible.firstOrNull { t ->
             val combined = "${t.text} ${t.contentDescription} ${t.viewId}"
             wordRegex.containsMatchIn(combined)
-        }?.let { return it }
-
-        // Priority 3: Substring match on label or viewId (e.g. "AviatorCrash", "card_aviator_spribe")
-        return eligible.firstOrNull { t ->
-            val combined = "${t.primaryText()} ${t.viewId}".lowercase(Locale.US)
-            combined.contains(targetTitle) || (targetId.isNotBlank() && combined.contains(targetId))
         }
     }
 

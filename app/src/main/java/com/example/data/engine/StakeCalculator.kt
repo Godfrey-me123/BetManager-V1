@@ -143,11 +143,8 @@ object StakeCalculator {
             )
         }
 
-        val formulaMultiplier = Math.pow(2.0, newLossStreak.toDouble())
-        val formulaDoubleStake = safeBase * formulaMultiplier
-
         val computed = when (mode) {
-            AfterLossMode.DOUBLE -> maxOf(safePrev * 2.0, formulaDoubleStake)
+            AfterLossMode.DOUBLE -> safePrev * 2.0
             AfterLossMode.ADD -> maxOf(safePrev + addAmount.coerceAtLeast(0.0), safeBase + (newLossStreak * addAmount.coerceAtLeast(0.0)))
             AfterLossMode.KEEP -> safeBase
         }

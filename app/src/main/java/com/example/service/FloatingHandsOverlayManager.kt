@@ -171,6 +171,8 @@ class FloatingHandsOverlayManager(
     var isKeyboardVisibleProvider: () -> Boolean = { false }
     @Volatile
     private var tempHiddenActive = false
+    @Volatile
+    private var tempHiddenSinceMs: Long = 0L
     private var tempHiddenMenu = false
     private var tempHiddenMenuWasExpanded = false
     private var tempHiddenBetHand = false
@@ -303,7 +305,62 @@ class FloatingHandsOverlayManager(
 
     fun show() {
         runOnMain {
-            if (tempHiddenActive) return@runOnMain
+            if (tempHiddenActive) {
+                val hiddenDurationMs = if (tempHiddenSinceMs > 0L) {
+                    System.currentTimeMillis() - tempHiddenSinceMs
+                } else {
+                    0L
+                }
+                if (hiddenDurationMs >= 3_000L && !isKeyboardVisibleProvider()) {
+                    // Watchdog: recover overlays if a temp hide outlived its interaction.
+                    val restoreMenu = tempHiddenMenu
+                    val restoreExpanded = tempHiddenMenuWasExpanded
+                    val restoreBet = tempHiddenBetHand
+                    val restoreCash = tempHiddenCashOutHand
+                    tempHiddenActive = false
+                    tempHiddenSinceMs = 0L
+                    tempHiddenMenu = false
+                    tempHiddenBetHand = false
+                    tempHiddenCashOutHand = false
+                    val dm = context.resources.displayMetrics
+                    if (restoreMenu) {
+                        tempSavedMenuPos?.let { (sx, sy) ->
+                            val maxMx = (dm.widthPixels - dp(56)).coerceAtLeast(0)
+                            val maxMy = (dm.heightPixels - dp(56)).coerceAtLeast(0)
+                            layoutParams.x = sx.coerceIn(0, maxMx)
+                            layoutParams.y = sy.coerceIn(0, maxMy)
+                        }
+                        expanded = restoreExpanded
+                        if (bubbleView == null && panelView == null) {
+                            if (expanded) addPanel() else addBubble()
+                        }
+                    }
+                    if (restoreBet) {
+                        val maxX = (dm.widthPixels - betHandSizePx).coerceAtLeast(0)
+                        val maxY = (dm.heightPixels - betHandSizePx).coerceAtLeast(0)
+                        tempSavedBetHandPos?.let { (sx, sy) ->
+                            betHandLayoutParams.x = sx.coerceIn(0, maxX)
+                            betHandLayoutParams.y = sy.coerceIn(0, maxY)
+                        }
+                        if (betHandView == null) addBetHand()
+                    }
+                    if (restoreCash && lastInfo.resolvedCashOutMode() == CashOutMode.TIMED) {
+                        val maxX = (dm.widthPixels - betHandSizePx).coerceAtLeast(0)
+                        val maxY = (dm.heightPixels - betHandSizePx).coerceAtLeast(0)
+                        tempSavedCashOutHandPos?.let { (sx, sy) ->
+                            cashOutHandLayoutParams.x = sx.coerceIn(0, maxX)
+                            cashOutHandLayoutParams.y = sy.coerceIn(0, maxY)
+                        }
+                        if (cashOutHandView == null) addCashOutHand()
+                    }
+                    tempSavedMenuPos = null
+                    tempSavedBetHandPos = null
+                    tempSavedCashOutHandPos = null
+                    applyInfo(lastInfo)
+                } else {
+                    return@runOnMain
+                }
+            }
             if (!isVisible) {
                 if (expanded) addPanel() else addBubble()
                 addBetHand()
@@ -341,6 +398,7 @@ class FloatingHandsOverlayManager(
     fun hide() {
         runOnMain {
             tempHiddenActive = false
+            tempHiddenSinceMs = 0L
             tempHiddenMenu = false
             tempHiddenBetHand = false
             tempHiddenCashOutHand = false
@@ -416,6 +474,9 @@ class FloatingHandsOverlayManager(
                     removeCashOutHand()
                 }
                 if (tempHiddenMenu || tempHiddenBetHand || tempHiddenCashOutHand) {
+                    if (!tempHiddenActive) {
+                        tempHiddenSinceMs = System.currentTimeMillis()
+                    }
                     tempHiddenActive = true
                 }
                 // Confirm unobstructed after removal
@@ -455,6 +516,7 @@ class FloatingHandsOverlayManager(
                 val restoreBet = tempHiddenBetHand
                 val restoreCash = tempHiddenCashOutHand
                 tempHiddenActive = false
+                tempHiddenSinceMs = 0L
                 tempHiddenMenu = false
                 tempHiddenBetHand = false
                 tempHiddenCashOutHand = false

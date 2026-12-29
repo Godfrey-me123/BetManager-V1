@@ -8145,11 +8145,23 @@ class AutomationEngine(
                     bet.progressionVersionAtBet == 0L && bet.roundEpochId == 0L &&
                     bet.placedAtMs > 0L && authBefore.updatedAtMs > 0L && bet.placedAtMs < authBefore.updatedAtMs)
             )
+        val staleAuthVersionForLoss = !won && bet.progressionVersionAtBet > 0L && authBefore.version > bet.progressionVersionAtBet &&
+            (bet.roundEpochId > 0L && (latestSettledBetEpoch > bet.roundEpochId || latestConfirmedBetEpoch > bet.roundEpochId))
         val staleVersionOrEpoch = hasNewerSettledRound ||
             supersededByConfirmedWinForLoss ||
-            (!won && bet.progressionVersionAtBet > 0L && authBefore.version > bet.progressionVersionAtBet &&
-                (bet.roundEpochId > 0L && (latestSettledBetEpoch > bet.roundEpochId || latestConfirmedBetEpoch > bet.roundEpochId)))
+            staleAuthVersionForLoss
         if (alreadyApplied || staleVersionOrEpoch) {
+            val reasons = buildList {
+                if (alreadyApplied) add("alreadyApplied")
+                if (hasNewerSettledRound) add("newerSettledEpoch($latestSettledBetEpoch>${bet.roundEpochId})")
+                if (supersededByConfirmedWinForLoss) add("supersededByConfirmedWin(winEpoch=$persistedWinEpoch,winVer=$persistedWinVer,betEpoch=${bet.roundEpochId},betVer=${bet.progressionVersionAtBet})")
+                if (staleAuthVersionForLoss) add("staleAuthVersion(authVer=${authBefore.version}>betVer=${bet.progressionVersionAtBet})")
+            }
+            repository.log(
+                LogCategory.SKIP,
+                "Outcome ${if (won) "WIN" else "LOSS"} skipped — progression unchanged",
+                "round=${bet.roundSignature} stake=${StakeCalculator.formatStake(bet.stake)} prevStake=${StakeCalculator.formatStake(prevStake)} prevLosses=$prevLosses reasons=${reasons.joinToString(",")}"
+            )
             return@withLock StakeProgressionResult(
                 nextStake = StakeCalculator.clampStake(prevStake, liveCfg.minStake, liveCfg.maxStake),
                 consecutiveLosses = prevLosses,

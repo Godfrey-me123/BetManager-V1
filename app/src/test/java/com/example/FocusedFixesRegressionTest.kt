@@ -697,4 +697,64 @@ class FocusedFixesRegressionTest {
             "6_low_old_stale_1.20" in repository.getConsumedTriggerSignatures()
         )
     }
+
+    @Test
+    fun pureDoubleOnLoss_andWrongGameExitsBeforeMatching_noLooseSubstring() {
+        // Pure DOUBLE: always previous * 2 (never jumps via base * 2^newLossStreak when streak and previous differ)
+        val res = com.example.data.engine.StakeCalculator.onLoss(
+            previousStake = 40.0,
+            baseStake = 20.0,
+            mode = com.example.data.model.AfterLossMode.DOUBLE,
+            previousConsecutiveLosses = 3,
+            stopAfterLosses = 0
+        )
+        assertEquals(80.0, res.nextStake, 0.001)
+        assertEquals(4, res.consecutiveLosses)
+
+        // Wrong game must leave via lobby/Back BEFORE tapping any game card
+        val manager = GameSessionRecoveryManager()
+        val saved = GameSessionSnapshot(
+            sessionActive = true,
+            platformPackage = "com.betpawa.app",
+            platformHost = "betpawa.co.tz",
+            siteName = "betPawa",
+            isBrowserPlatform = false,
+            gameId = "aviator",
+            gameTitle = "Aviator",
+            recoveryState = GameRecoveryState.GAME_MISSING,
+            recoveryAttemptCount = 0,
+            gameMissingSinceMs = 1_000L
+        )
+        val wrongGameMap = ScreenMap(
+            timestampMs = 5_000L,
+            packageName = "com.betpawa.app",
+            platformHost = "betpawa.co.tz",
+            siteUrl = "betPawa",
+            detectedGameId = "jetx",
+            gameName = "JetX",
+            platformScreenType = PlatformScreenType.GAME_ACTIVE,
+            clickableTargets = listOf(
+                UiTarget(
+                    nodeId = "card_aviator",
+                    text = "Aviator",
+                    bounds = RectBounds(100, 200, 300, 350),
+                    isClickable = true,
+                    isVisible = true
+                )
+            )
+        )
+        val wrongGamePlan = manager.planReconnectionAction(saved, wrongGameMap, "com.example.betmanager", 5_000L)
+        assertTrue("Wrong game must navigate Back/lobby before tapping game card, got $wrongGamePlan", wrongGamePlan is RecoveryActionPlan.NavigateBack)
+
+        // Loose substring match ("AviatorCrash") must NOT be selected on lobby
+        val looseCard = UiTarget(
+            nodeId = "card_loose",
+            text = "AviatorCrash",
+            bounds = RectBounds(100, 200, 300, 350),
+            isClickable = true,
+            isVisible = true
+        )
+        val found = manager.findMatchingGameTarget(saved, listOf(looseCard))
+        assertTrue("Loose substring card must not match saved game", found == null)
+    }
 }
