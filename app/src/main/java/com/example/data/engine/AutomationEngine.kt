@@ -3028,6 +3028,7 @@ class AutomationEngine(
                         transitionedToNewBetting ||
                             forceRecoveredCheck ||
                             sawFlightOrCrashAfterBet ||
+                            sawCancelOrFlightAfterBet ||
                             (openBetButtonProvesIdle && elapsedMs >= 2_500L)
                         )
                     upsertPendingBet(
@@ -3954,7 +3955,7 @@ class AutomationEngine(
                 val hasEndedRoundBalanceLoss = pending.observedCrashMultiplier == null &&
                     pending.balanceBeforeBet != null &&
                     pending.latestObservedBalance != null &&
-                    kotlin.math.abs((pending.balanceBeforeBet - pending.stake) - pending.latestObservedBalance) <= 0.05 &&
+                    kotlin.math.abs((pending.balanceBeforeBet - pending.stake) - pending.latestObservedBalance) <= stakeDeductionTolerance(pending.stake) &&
                     (!pending.isTapUncertain || pending.roundEpochId < roundEpochCounter) &&
                     map.phase != GamePhase.IN_FLIGHT &&
                     (!pending.awaitingDelayedCrashRead || pendingAgeMs >= 2_000L) &&
@@ -7082,7 +7083,7 @@ class AutomationEngine(
                             }
                             val confirmDeducted = balanceBefore != null &&
                                 confirmBal != null &&
-                                kotlin.math.abs((balanceBefore - verifiedStake) - confirmBal) <= 0.05
+                                kotlin.math.abs((balanceBefore - verifiedStake) - confirmBal) <= stakeDeductionTolerance(verifiedStake)
                             activeBet = ActiveBetRecord(
                                 roundSignature = roundKey,
                                 stake = verifiedStake,
@@ -7390,6 +7391,8 @@ class AutomationEngine(
         repository.updateRule(matched.copy(lastTriggeredAtMs = nowMs))
     }
 
+    private fun stakeDeductionTolerance(stake: Double): Double = if (stake >= 1.0) 0.5 else 0.05
+
     private fun enrichBetWithScreenEvidence(
         bet: ActiveBetRecord?,
         map: ScreenMap,
@@ -7409,7 +7412,7 @@ class AutomationEngine(
             allowBalance &&
                 bet.balanceBeforeBet != null &&
                 updatedBal != null &&
-                kotlin.math.abs((bet.balanceBeforeBet - bet.stake) - updatedBal) <= 0.05
+                kotlin.math.abs((bet.balanceBeforeBet - bet.stake) - updatedBal) <= stakeDeductionTolerance(bet.stake)
             )
         return bet.copy(
             observedCashOutMultiplier = updatedCashMult,
@@ -7509,12 +7512,12 @@ class AutomationEngine(
         val balNow = enriched.latestObservedBalance
         val liveBalNow = if (allowBalanceOnEval) latestMap.balance else null
         val postBal = liveBalNow ?: balNow
-        val dedTol = if (bet.stake >= 1.0) 0.5 else 0.05
+        val dedTol = stakeDeductionTolerance(bet.stake)
         val stakeDeductedInBal = balBefore != null && balNow != null &&
             kotlin.math.abs((balBefore - bet.stake) - balNow) <= dedTol
         val stakeDeductionMissingPayout = postBal != null && (
             (balBefore != null &&
-                kotlin.math.abs((balBefore - bet.stake) - postBal) <= 0.05) ||
+                kotlin.math.abs((balBefore - bet.stake) - postBal) <= dedTol) ||
                 (balAfterConfirm != null &&
                     (balBefore == null || balAfterConfirm <= balBefore - bet.stake + 0.05) &&
                     postBal <= balAfterConfirm + 0.05)
@@ -7815,7 +7818,14 @@ class AutomationEngine(
         } else {
             activeMatching ?: pendingSettlementBets.lastOrNull {
                 betMatchesScreenGame(it, currentScreenGameId) &&
-                    (it.awaitingDelayedCrashRead || it.roundEpochId == roundEpochCounter)
+                    (it.awaitingDelayedCrashRead ||
+                        it.roundEpochId == roundEpochCounter ||
+                        (it.roundEpochId == roundEpochCounter - 1L &&
+                            it.observedCrashMultiplier == null &&
+                            it.observedCashOutMultiplier == null &&
+                            it.observedWinAmount == null &&
+                            !isSignatureCashedOut(it.roundSignature) &&
+                            (!it.isTapUncertain || it.balanceDeductedConfirmed || it.balanceAfterConfirm != null)))
             }
         }
         val targetMult = bet?.targetMultiplier?.coerceAtLeast(1.01) ?: config.cashOutTarget.coerceAtLeast(1.01)
@@ -7922,7 +7932,7 @@ class AutomationEngine(
             bet.balanceDeductedConfirmed ||
             bet.balanceAfterConfirm != null ||
             (bet.balanceBeforeBet != null && bet.latestObservedBalance != null &&
-                kotlin.math.abs((bet.balanceBeforeBet - bet.stake) - bet.latestObservedBalance) <= 0.05))
+                kotlin.math.abs((bet.balanceBeforeBet - bet.stake) - bet.latestObservedBalance) <= stakeDeductionTolerance(bet.stake)))
         val actualWon = outcome?.won
 
         if (bet != null && actualWon == null) {
@@ -7937,7 +7947,7 @@ class AutomationEngine(
             val deductedConfirmed = bet.balanceDeductedConfirmed || (
                 bet.balanceBeforeBet != null &&
                     updatedBal != null &&
-                    kotlin.math.abs((bet.balanceBeforeBet - bet.stake) - updatedBal) <= 0.05
+                    kotlin.math.abs((bet.balanceBeforeBet - bet.stake) - updatedBal) <= stakeDeductionTolerance(bet.stake)
                 )
             upsertPendingBet(
                 bet.copy(

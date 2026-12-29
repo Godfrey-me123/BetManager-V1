@@ -385,7 +385,10 @@ fun SimpleSettingsScreen(
                         options.forEachIndexed { index, (mode, label) ->
                             SegmentedButton(
                                 selected = selectedAfterLossMode == mode,
-                                onClick = { selectedAfterLossMode = mode },
+                                onClick = {
+                                    selectedAfterLossMode = mode
+                                    onAfterLossModeChange(mode)
+                                },
                                 shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
                                 modifier = Modifier.testTag("after_loss_${mode.name.lowercase()}")
                             ) {

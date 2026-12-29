@@ -32,6 +32,7 @@ import com.example.service.PlatformScreenType
 import com.example.service.RectBounds
 import com.example.service.ScanScheduler
 import com.example.service.ScreenMap
+import com.example.service.SwitchState
 import com.example.service.UiTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +77,7 @@ class FocusedFixesRegressionTest {
         @Volatile var exposeStakeField: Boolean = true
         @Volatile var imeWindowOpen: Boolean = false
         @Volatile var dismissImeOnGlobalBack: Boolean = true
+        @Volatile var autoCashOutState: SwitchState = SwitchState.UNREADABLE
         @Volatile var nowMs: Long = 10_000L
 
         val stakeBounds = RectBounds(100, 100, 300, 150)
@@ -153,6 +155,7 @@ class FocusedFixesRegressionTest {
                 stakeField = stakeField,
                 betButton = betBtn,
                 cancelButton = cancelBtn,
+                autoCashOutState = autoCashOutState,
                 hasImeWindow = imeWindowOpen,
                 usingHandIndex = 1,
                 viewportBounds = RectBounds(0, 0, 1080, 1920)
@@ -757,4 +760,118 @@ class FocusedFixesRegressionTest {
         val found = manager.findMatchingGameTarget(saved, listOf(looseCard))
         assertTrue("Loose substring card must not match saved game", found == null)
     }
+
+    @Test
+    fun delayedCrashChipAfterCancelAndEarlyOpen_stillSettlesLossAndDoublesStake() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = com.example.data.model.AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                gameAutoCashOutEnabled = false,
+                timedAutoCashOutEnabled = false,
+                autoBalanceBaseStakeEnabled = false,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        platform.autoCashOutState = SwitchState.OFF
+        platform.balance = 1000.0
+        platform.currentFieldText = "20.00"
+        platform.ribbonMultipliers = listOf(1.50, 2.10, 1.30)
+        engine.attachAccessibility(driver, scheduler)
+        engine.start()
+        val startDeadline = System.currentTimeMillis() + 2_000L
+        while (!scheduler.isHeartbeatActive && System.currentTimeMillis() < startDeadline) {
+            kotlinx.coroutines.delay(10L)
+        }
+        scheduler.stopHeartbeat()
+
+        // Round 1: open -> bet placed (20.00 deducted -> 980.00, Cancel visible -> sawCancelOrFlightAfterBet=true)
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.betAcceptedByGame = false
+        engine.handleScreenEvent(platform.buildMap(1_000L))
+        assertEquals(20.0, engine.state.value.currentStake, 0.001)
+        assertTrue("Round 1 bet must be placed", platform.betClickCount.get() >= 1)
+
+        // Confirm Cancel state visible during betting window
+        platform.betAcceptedByGame = true
+        platform.balance = 980.0
+        engine.handleScreenEvent(platform.buildMap(1_500L))
+
+        // Early return to BETTING_OPEN at +1800ms (inside old 1500..2499ms gap) WITHOUT flight frame or crash chip
+        platform.betAcceptedByGame = false
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.ribbonMultipliers = listOf(1.50, 2.10, 1.30)
+        engine.handleScreenEvent(platform.buildMap(2_800L))
+
+        // Next scan: delayed loss crash chip 1.20x arrives in the ribbon after epoch advanced
+        platform.lastCrashMultiplier = 1.20
+        platform.ribbonMultipliers = listOf(1.20, 1.50, 2.10)
+        engine.handleScreenEvent(platform.buildMap(3_200L))
+
+        assertEquals(
+            "Delayed loss crash chip after early BETTING_OPEN must settle and double stake",
+            40.0,
+            engine.state.value.currentStake,
+            0.001
+        )
+        assertEquals(1, engine.state.value.consecutiveLosses)
+    }
+
+    @Test
+    fun roundedBalanceDeductionWithinHalfUnit_stillSettlesDoubleOnLoss() = runBlocking {
+        repository.saveConfig(
+            StrategyConfig(
+                baseStake = 20.0,
+                afterLoss = com.example.data.model.AfterLossMode.DOUBLE,
+                stopAfterLosses = 5,
+                cashOutTarget = 2.0,
+                gameAutoCashOutEnabled = false,
+                timedAutoCashOutEnabled = false,
+                autoBalanceBaseStakeEnabled = false,
+                bettingMode = BettingMode.BET_EVERY_ROUND
+            )
+        )
+        platform.autoCashOutState = SwitchState.OFF
+        platform.balance = 1000.0
+        platform.currentFieldText = "20.00"
+        platform.ribbonMultipliers = listOf(1.50, 2.10, 1.30)
+        engine.attachAccessibility(driver, scheduler)
+        engine.start()
+        val startDeadline = System.currentTimeMillis() + 2_000L
+        while (!scheduler.isHeartbeatActive && System.currentTimeMillis() < startDeadline) {
+            kotlinx.coroutines.delay(10L)
+        }
+        scheduler.stopHeartbeat()
+
+        // Round 1 bet placed at 20.00
+        platform.phase = GamePhase.BETTING_OPEN
+        platform.betAcceptedByGame = false
+        engine.handleScreenEvent(platform.buildMap(1_000L))
+        assertTrue("Round 1 bet must be placed", platform.betClickCount.get() >= 1)
+
+        // Flight with slightly rounded balance (980.25 vs exact 980.00, drift = 0.25 <= 0.50)
+        platform.phase = GamePhase.IN_FLIGHT
+        platform.betAcceptedByGame = true
+        platform.balance = 980.25
+        engine.handleScreenEvent(platform.buildMap(2_000L))
+
+        // Crash at 1.25x (loss) with same rounded balance
+        platform.phase = GamePhase.CRASHED
+        platform.betAcceptedByGame = false
+        platform.lastCrashMultiplier = 1.25
+        platform.ribbonMultipliers = listOf(1.25, 1.50, 2.10)
+        platform.balance = 980.25
+        engine.handleScreenEvent(platform.buildMap(3_000L))
+
+        assertEquals(
+            "Loss with rounded balance deduction within 0.50 tolerance must double stake",
+            40.0,
+            engine.state.value.currentStake,
+            0.001
+        )
+        assertEquals(1, engine.state.value.consecutiveLosses)
+    }
 }
+
