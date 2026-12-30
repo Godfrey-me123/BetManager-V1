@@ -4,7 +4,6 @@ import com.example.data.local.AuthoritativeProgression
 import com.example.data.model.AfterLossMode
 import com.example.data.model.BettingMode
 import com.example.data.model.StrategyConfig
-import kotlin.math.pow
 import kotlin.math.roundToLong
 
 enum class RecoveryStageState {
@@ -123,7 +122,7 @@ object StakeCalculator {
         mode: AfterLossMode = AfterLossMode.DOUBLE,
         addAmount: Double = 10.0,
         previousConsecutiveLosses: Int = 0,
-        stopAfterLosses: Int = 3,
+        stopAfterLosses: Int = 0,
         currentDeficit: Double = 0.0,
         minStake: Double = 0.0,
         maxStake: Double = 0.0

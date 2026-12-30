@@ -184,6 +184,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     private var stateObserverJob: Job? = null
     private var trailingContentScanJob: Job? = null
     private var lastNotifiedRecoveryKey: String? = null
+    private var lastConfigShowFloatingHand: Boolean? = null
 
     private lateinit var repository: BetManagerRepository
     private lateinit var engine: AutomationEngine
@@ -521,10 +522,23 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 )
             }
 
+            lastConfigShowFloatingHand = null
             combine(coreFlow, prefsFlow) { core, prefs -> core to prefs }
                 .collectLatest { (d, p) ->
                     val ui = d.ui
-                    if (d.config.showFloatingHand && !exited) overlayManager?.show() else overlayManager?.hide()
+                    val showPref = d.config.showFloatingHand
+                    val prevShowPref = lastConfigShowFloatingHand
+                    lastConfigShowFloatingHand = showPref
+                    when {
+                        exited -> overlayManager?.hideByUser()
+                        prevShowPref == null -> {
+                            if (showPref) overlayManager?.showByUser() else overlayManager?.hideByUser()
+                        }
+                        showPref != prevShowPref -> {
+                            if (showPref) overlayManager?.showByUser() else overlayManager?.hideByUser()
+                        }
+                        showPref -> overlayManager?.show()
+                    }
                     val stake = ui.currentStake
                     overlayManager?.update(
                         OverlayInfo(
@@ -771,6 +785,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
             "AccessibilityService.onConfigurationChanged",
             "orientation=${newConfig.orientation} widthDp=${newConfig.screenWidthDp} heightDp=${newConfig.screenHeightDp}"
         )
+        overlayManager?.onConfigurationChanged()
         if (!::scheduler.isInitialized) return
         serviceScope.launch {
             try {
@@ -788,23 +803,30 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     }
 
     fun showFloatingHand() {
-        if (!exited) overlayManager?.show()
+        if (!exited) {
+            lastConfigShowFloatingHand = true
+            overlayManager?.showByUser()
+        }
     }
 
     fun restoreOverlayAfterLaunch() {
         if (!::repository.isInitialized) return
         serviceScope.launch {
-            if (repository.getConfig().showFloatingHand && !exited) overlayManager?.show()
+            val showPref = repository.getConfig().showFloatingHand
+            lastConfigShowFloatingHand = showPref
+            if (showPref && !exited) overlayManager?.showByUser()
         }
     }
 
     fun showAndExpandOverlay() {
-        overlayManager?.show()
+        lastConfigShowFloatingHand = true
+        overlayManager?.showByUser()
         overlayManager?.setExpanded(true)
     }
 
     fun hideFloatingHand() {
-        overlayManager?.hide()
+        lastConfigShowFloatingHand = false
+        overlayManager?.hideByUser()
     }
 
     override fun onInterrupt() {
@@ -830,7 +852,9 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
     private fun cleanup() {
         stateObserverJob?.cancel()
         trailingContentScanJob?.cancel()
-        overlayManager?.hide()
+        // Detach windows for service unbind/destroy WITHOUT flipping userHidden, so
+        // overlays restore automatically when the AccessibilityService reconnects.
+        overlayManager?.destroyForServiceTeardown()
         if (::engine.isInitialized) {
             engine.detachAccessibility()
         }

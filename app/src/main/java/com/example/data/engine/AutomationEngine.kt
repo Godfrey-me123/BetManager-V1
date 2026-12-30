@@ -292,7 +292,7 @@ class AutomationEngine(
     private var betExecutionQueuedSinceMs: Long = 0L
     @Volatile
     private var lastRecoveryExhaustedLogKey: String? = null
-    private val BET_ACTION_LOCK_TIMEOUT_MS = 10_000L
+    private val BET_ACTION_LOCK_TIMEOUT_MS = 4_000L
 
     private fun elapsedSinceTimestamp(sinceMs: Long, nowMs: Long): Long {
         if (sinceMs <= 0L) return Long.MAX_VALUE
@@ -3978,7 +3978,7 @@ class AutomationEngine(
                     hasBalanceLossWithCrash ||
                     hasEndedRoundBalanceLoss ||
                     hasDisprovedUncertainBalance
-                val timedOut = pending.createdAtMs > 0L && elapsedSinceTimestamp(pending.createdAtMs, eventTimeMs) > 12_000L
+                val timedOut = pending.createdAtMs > 0L && elapsedSinceTimestamp(pending.createdAtMs, eventTimeMs) > 4_000L
                 val idleTargetReady = map.betButton?.isEnabled == true ||
                     (map.betButton == null && activeTargetBounds() != null)
                 val unconfirmedIdleOpenTimedOut = map.phase == GamePhase.BETTING_OPEN &&
@@ -3988,15 +3988,15 @@ class AutomationEngine(
                         elapsedSinceTimestamp(pending.createdAtMs, eventTimeMs),
                         if (pending.placedAtMs > 0L) elapsedSinceTimestamp(pending.placedAtMs, System.currentTimeMillis()) else 0L
                     ) >= 800L
-                val staleUnconfirmedNoBet = pending.isTapUncertain &&
-                    !pending.balanceDeductedConfirmed &&
+                val noProofOfAcceptance = !pending.balanceDeductedConfirmed &&
                     pending.balanceAfterConfirm == null &&
                     pending.observedCashOutMultiplier == null &&
                     pending.observedWinAmount == null &&
                     map.cancelButton == null &&
                     map.cashOutButton == null &&
-                    map.phase != GamePhase.IN_FLIGHT &&
-                    (pending.roundEpochId < roundEpochCounter || timedOut || unconfirmedIdleOpenTimedOut)
+                    map.phase != GamePhase.IN_FLIGHT
+                val staleUnconfirmedNoBet = noProofOfAcceptance &&
+                    (pending.roundEpochId < roundEpochCounter || timedOut || (pending.isTapUncertain && unconfirmedIdleOpenTimedOut) || (map.phase == GamePhase.BETTING_OPEN && idleTargetReady && timedOut))
                 if (hasDirectEvidence) {
                     val settled = settleWithoutCrashRead(
                         bet = pending,
@@ -4024,7 +4024,16 @@ class AutomationEngine(
                         lastBetTapAtEventMs = 0L
                     }
                     roundBetAcceptedSignatures.remove(pending.roundSignature)
+                    settledBetSignatures.add(pending.roundSignature)
                     removePendingBet(pending.roundSignature)
+                    recordNoBetAttempt(
+                        roundKey = pending.roundSignature,
+                        reason = "Unconfirmed attempt timed out without acceptance proof — resolved as NO_BET",
+                        crashMult = pending.observedCrashMultiplier,
+                        targetMult = pending.targetMultiplier.coerceAtLeast(1.01),
+                        siteUrl = map.siteUrl,
+                        timestampMs = eventTimeMs
+                    )
                     if (activeBet == null && pendingSettlementBets.isEmpty() && !isBetActionPending &&
                         _state.value.betLifecycleState != BetLifecycleState.WAITING_FOR_SIGNAL
                     ) {
@@ -4033,7 +4042,7 @@ class AutomationEngine(
                     repository.log(
                         LogCategory.SKIP,
                         "Cleared stale unconfirmed bet lock",
-                        "No cancel button or deduction observed for ${pending.roundSignature}; confirmed recovery progression unchanged"
+                        "No cancel button or deduction observed for ${pending.roundSignature}; resolved deterministically as NO_BET"
                     )
                     anySettled = true
                 }
@@ -8181,11 +8190,11 @@ class AutomationEngine(
         }
         outcomeAppliedSignatures.add(bet.roundSignature)
 
-        val effectivePrevStake = maxOf(bet.stake, prevStake)
+        val actualPlacedStake = if (bet.stake.isFinite() && bet.stake > 0.0) bet.stake else prevStake
         val result = if (won) {
             StakeCalculator.onWin(
                 baseStake = betBaseStake,
-                previousStake = effectivePrevStake,
+                previousStake = actualPlacedStake,
                 previousConsecutiveLosses = prevLosses,
                 currentDeficit = prevDeficit,
                 targetMultiplier = targetMult,
@@ -8196,7 +8205,7 @@ class AutomationEngine(
             )
         } else {
             StakeCalculator.onLoss(
-                previousStake = effectivePrevStake,
+                previousStake = actualPlacedStake,
                 baseStake = betBaseStake,
                 mode = betAfterLoss,
                 addAmount = betAddAmount,

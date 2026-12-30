@@ -1,0 +1,118 @@
+Inspect and repair the existing BetManager v26 project in place. Preserve the current working fast betting engine, strategy detection, stake progression, Safety Zone and recovery logic. Do not rebuild the app.
+The objective is to make ACO persistent and truthful, eliminate repeated Back/close actions, and dismiss the keyboard immediately after stake editing even when no pattern is detected.
+1. Make ACO persistent instead of allowing it to sleep
+Inspect:
+• AutomationEngine.ensureAcoMonitorRunning()
+• AutomationEngine.stopAcoMonitor()
+• AutomationEngine.runAcoMonitorIteration()
+• AutomationEngine.maybeScheduleProactiveAutoCashOutConfig()
+• AutomationEngine.onAccessibilityConnectedAcoCheck()
+• All session, game-return and service-reconnection lifecycle callbacks.
+Correct the lifecycle:
+• When Game Auto Cash Out is enabled in settings, maintain a persistent lightweight monitoring owner.
+• Do not permanently terminate ACO monitoring just because two scans temporarily fail to detect the game UI.
+• When the game is temporarily absent, suspend active configuration attempts but retain a mechanism to detect its return and resume setup automatically.
+• Restart monitoring when the game becomes visible, the accessibility service reconnects, the game session returns, or the app resumes.
+• Do not require an app restart, manual Start, or another hand drag to wake ACO.
+• Stop monitoring only when ACO is disabled, the user explicitly exits/stops the session, or the service is genuinely unavailable.
+• Avoid duplicate monitor jobs. There must be exactly one authoritative monitor per active engine session.
+• Remove any permanent retry-count or attempt-count ceiling that can leave ACO asleep.
+• Use controlled retry intervals when evidence is missing. Do not repeatedly tap the game controls without fresh evidence.
+• Ensure session-generation changes do not permanently orphan the monitor or its configuration job.
+2. Correct ACO enabled and verified status
+Inspect EngineUiState, runAcoMonitorIteration(), evaluateLiveScan() and every UI mapping for Game Auto Cash Out.
+Separate these states:
+1. User requested Game ACO enabled.
+2. Game switch detected ON or OFF.
+3. Requested target multiplier.
+4. Actual target read from the game.
+5. Verified READY status.
+Important corrections:
+• Do not report ACO as successfully active merely because config.gameAutoCashOutEnabled == true.
+• gameAutoCashOutEnabled must not be used as proof that the game's switch is ON.
+• Only report verified active/READY when fresh evidence confirms the switch is ON and the numeric target matches the requested target.
+• If switch state is OFF, target is wrong, controls are unreadable or verification is incomplete, show the actual condition.
+• Do not mark a configuration successful using a cached state when the current game, package, session, panel or target has changed.
+• Do not repeatedly toggle a switch that is already ON.
+• Do not rewrite a target that has already been verified correctly.
+• If the game externally turns ACO OFF or changes the target, detect the drift and configure it again safely.
+3. Centralize all keyboard dismissal
+Inspect every call to:
+• performGlobalBack()
+• performRecoveryBack()
+• ensureImeDismissed()
+• closeKeyboardAndWaitLayoutSettleDetailed()
+• Direct platform.performGlobalBack() calls.
+Create one authoritative, idempotent keyboard-dismissal operation.
+Requirements:
+• Only dispatch GLOBAL_ACTION_BACK when an actual IME keyboard window is visible.
+• Dispatch Back once for a given keyboard-opening/editing event.
+• After dispatch, wait briefly and verify that the IME has closed.
+• Do not let multiple callers dispatch Back simultaneously.
+• Do not allow nested cleanup functions to repeat the same Back action.
+• Do not use repeated Back actions as a general retry strategy.
+• If the first action does not close the keyboard, wait for fresh IME evidence and apply a controlled recovery policy.
+• Never dispatch keyboard Back when the keyboard is absent, because Android may navigate out of the game.
+• Preserve a separate, explicitly authorized recovery-navigation action. It must not be confused with keyboard dismissal.
+4. Dismiss the keyboard after every successful stake edit
+Inspect AutomationEngine.maybePreEditStake() and AutoTouchDriver.synchronizeStakeField().
+Currently, the pre-edit cleanup is conditional on syncResult.usedTouchTap. Correct this.
+After any successful stake edit:
+• Commit the edited value.
+• Dismiss the keyboard promptly, whether the edit used accessibility, touch or another supported input method.
+• Verify that the IME is closed.
+• Preserve the numeric stake read-back and prepared-stake validation.
+• Restore the normal game layout and overlay visibility.
+• Do this even when no strategy pattern has qualified.
+• Do not wait for pattern detection, a betting signal or a future bet request to close the keyboard.
+• Avoid unnecessary repeated full-screen scans while confirming keyboard dismissal.
+Do not dismiss the keyboard while text entry is still in progress.
+Apply the same single-dismissal mechanism to ACO target editing.
+5. Eliminate repeated close and navigation actions
+Inspect game reconnection, exit detection, overlay interactions and all automated click paths.
+• Never click a close, X, exit or leave control as a substitute for keyboard dismissal.
+• Never dispatch multiple global Back actions from overlapping recovery jobs.
+• Give every recovery-navigation action a unique attempt ID and screen/session identity.
+• After one Back action, obtain fresh screen evidence before deciding whether another recovery action is necessary.
+• Do not repeat Back simply because the previous scan was delayed.
+• Keep the existing exit-control safety guards.
+• Do not allow keyboard cleanup to trigger game-return navigation.
+• Do not allow game-return navigation to run while a normal keyboard dismissal is in progress.
+6. Preserve the fast betting path
+Do not introduce new delays into:
+Pattern detected → qualify → resolve stake → verify stake → BET
+ACO monitoring must remain independent when no ACO interaction is needed.
+When actual ACO configuration requires interaction, coordinate with the existing single screen-interaction owner. Do not create competing touch controllers or interrupt an already dispatched bet.
+Keep the under-4-second normal betting target. Do not restore the removed 12-second budget.
+7. Add focused diagnostics
+Log these events with one session and operation ID:
+• ACO monitor started, suspended, resumed and stopped.
+• Why monitoring was suspended or stopped.
+• ACO setup attempt number and actual result.
+• Whether the game switch was detected ON or OFF.
+• Requested target versus actual target.
+• Whether READY was established through fresh verification.
+• Every keyboard dismissal request.
+• Whether Back was dispatched or blocked because the IME was absent.
+• Whether another caller was already dismissing the same keyboard.
+• Keyboard close confirmation and elapsed time.
+• Recovery Back action and fresh screen evidence after it.
+• Any attempted close/exit action and the safety decision.
+Diagnostics must identify the caller so repeated Back actions can be traced to their originating methods.
+8. Regression tests
+Test all of the following:
+1. ACO fails to detect the game for two or more scans, then resumes automatically when the game returns.
+2. ACO remains monitored without requiring app restart.
+3. ACO switch OFF causes setup and verification.
+4. ACO switch ON with the correct target does not cause unnecessary setup or repeated tapping.
+5. ACO ON with the wrong target updates and verifies the target.
+6. ACO unreadable or unverified never displays READY.
+7. Successful stake editing closes the keyboard even when no pattern is detected.
+8. Accessibility-based and touch-based stake edits both dismiss the keyboard.
+9. Several simultaneous keyboard-dismissal requests dispatch only one Back action for the same IME event.
+10. No Back action is dispatched after the keyboard is already closed.
+11. Keyboard dismissal never navigates out of the game.
+12. Recovery navigation does not repeatedly tap Back without fresh evidence.
+13. Existing betting, settlement and progression tests remain passing.
+Compile the Android project and run the relevant regression tests.
+Deliverables: Exact root causes, exact files and methods changed, explanation of the corrected ACO lifecycle, confirmation that keyboard dismissal is centralized, test results and build result. Do not claim completion without actual test evidence.

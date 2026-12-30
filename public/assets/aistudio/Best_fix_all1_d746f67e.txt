@@ -1,0 +1,149 @@
+DIRECT IMPLEMENTATION COMMAND — RESTORE AND REBUILD THE BETTING ENGINE
+You are authorized to EDIT THE SOURCE CODE. Do not perform an audit-only task, do not just explain problems, and do not return recommendations without implementing them.
+PROJECTS
+• Target project: The latest BetManager project ZIP supplied in this conversation.
+• Working reference:betmanager (3).zip.
+• Use ZIP 3 as the reference for the original working betting and stake-progression logic.
+• Compare the actual source implementations. Restore the working logic from ZIP 3 where appropriate, then adapt it to the current project's architecture.
+PRIMARY OBJECTIVE
+Rebuild the betting execution and result-progression area so that qualified bets execute consistently, the next stake doubles after a confirmed loss, and the stake resets to base after a confirmed win.
+Remove the unnecessary blocking architecture introduced by later changes. The betting engine must not become permanently stuck because of unresolved attempts, unknown states, stale locks, missing optional evidence, or recovery flags.
+Do not disable strategy qualification. A selected strategy must still qualify before a bet is placed. But once it qualifies, unrelated state-management mechanisms must not silently prevent the bet.
+1. RESTORE THE ORIGINAL BETTING DECISION
+Use ZIP 3 to restore the original working decision flow.
+The essential sequence must be:
+1. Continuously monitor the game.
+2. Detect the selected strategy's qualifying pattern.
+3. Confirm that the current game round is available for betting.
+4. Calculate the correct stake.
+5. Edit the game's real stake field.
+6. Read back and verify the actual displayed stake.
+7. Execute the BET action immediately.
+8. Detect the outcome.
+9. Update progression.
+10. Continue monitoring for the next qualifying opportunity.
+Do not add unnecessary processing between strategy qualification and bet execution.
+Do not require a manual hand drag, app restart, or user intervention to restart normal betting.
+2. REBUILD STAKE PROGRESSION
+Implement this exact progression:
+After a confirmed loss:
+• Read the actual stake placed on the lost bet.
+• Calculate the next stake as exactly twice that stake.
+• Formula: nextStake = actualPlacedStake * 2.0.
+• Apply the existing configured stake limits and valid balance constraints.
+• Do not double an outdated stake value or a value from an earlier attempt.
+After a confirmed win:
+• Immediately reset progression to the calculated base stake.
+• Reset consecutive losses to zero.
+• Reset recovery deficit to zero.
+• Do not carry the previous doubled stake into the next bet.
+After a confirmed NO BET:
+• Do not treat it as a loss.
+• Do not double the stake.
+• Do not leave a permanent attempt lock.
+• Continue normal strategy monitoring.
+Preserve the existing percentage-based base-stake calculation and growth recalculation behaviour from the working implementation.
+3. REMOVE PERMANENT BET BLOCKERS
+Rebuild the state management so these conditions cannot indefinitely stop betting:
+• UNRESOLVED
+• UNKNOWN
+• PENDING
+• Stale attempt IDs
+• Stale round signatures
+• Ghost bet locks
+• Expired attempt records
+• Old recovery flags
+• A confirmation callback that never arrives
+• A stale isBetInFlight state
+• A failed optional OCR or accessibility-tree lookup
+Do not allow an obsolete attempt to block all future rounds.
+Do not wait indefinitely for a settlement event that may never arrive.
+Do not require two separate systems to approve the same bet.
+Do not let an old attempt overwrite the result or stake progression of a newer attempt.
+Replace indefinite waiting with a bounded, deterministic result-resolution process.
+4. USE ACCESSIBILITY NODES AND OCR TO DETECT RESULTS
+Implement a reliable hybrid result detector.
+Use accessibility nodes when available. Use OCR and screen recognition when nodes are missing, incomplete, or unreliable.
+Read the actual game interface to identify:
+• Current displayed stake.
+• Whether the bet was accepted.
+• Whether the round has ended.
+• The displayed crash multiplier or result.
+• Whether the player won or lost.
+• Whether the game has entered a new betting round.
+Do not treat an empty accessibility tree as proof that the game is absent.
+Do not rely on a single OCR frame.
+Use repeated observations and the strongest available evidence to resolve the result.
+Every attempt must eventually become an explicit terminal outcome: WON, LOST, or NO_BET. An UNKNOWN or UNRESOLVED state must never become a permanent betting lock.
+If the available evidence cannot establish that a bet was accepted, classify it as NO_BET rather than inventing a loss or win. Do not change progression for a NO_BET.
+5. REBUILD THE BET EXECUTION CONTROLLER
+There must be one authoritative betting controller.
+Remove competing controllers, duplicate attempt managers, and conflicting state transitions.
+The controller must:
+• Respond promptly when a strategy qualifies.
+• Edit the real game stake field.
+• Verify the displayed stake using nodes or OCR.
+• Execute the BET action without unnecessary delays.
+• Track the actual stake associated with that attempt.
+• Resolve the outcome.
+• Update progression exactly once.
+• Return immediately to monitoring.
+A temporary UI lookup failure must trigger another appropriate detection method, not silently disable the betting engine.
+A failed click must be handled as a failed attempt, not as a permanently active bet.
+Keep duplicate taps from the same attempt out of the execution path, but do not let duplicate-prevention logic block subsequent legitimate rounds.
+6. REMOVE STALE SETTLEMENT AND RECOVERY CONFLICTS
+Review and rebuild the interaction between:
+• AutomationEngine
+• BetSequence
+• BetManagerViewModel
+• StakeCalculator
+• BetManagerRepository
+• BetManagerDao
+• GameSessionRecoveryManager
+• AutoTouchDriver
+• PatternDetectionEngine
+• StrategyEvaluator
+Restore the simpler working progression and decision flow from ZIP 3.
+Do not let settlement persistence, attempt bookkeeping, recovery infrastructure, or monitoring callbacks independently control whether the next qualified bet can execute.
+Save progression consistently. Do not mark a result as processed before its corresponding progression update has been committed.
+Do not allow duplicate result processing to double the stake twice or reset progression twice.
+7. PERFORMANCE
+Remove unnecessary waits, repeated full-screen scans, excessive OCR passes, and redundant database operations from the critical betting path.
+Target execution after strategy qualification:
+QUALIFIED → CALCULATE → EDIT → VERIFY → BET
+Aim for less than four seconds under normal operating conditions.
+Result detection and background bookkeeping must not unnecessarily delay the next eligible betting opportunity.
+8. STRICT PRESERVATION RULES
+• Do not rebuild the entire application.
+• Preserve the existing package name, database schema where possible, UI, settings, strategies, and unrelated features.
+• Do not remove existing strategy recognition.
+• Do not change ACO or cash-out behaviour as part of this task unless a direct dependency makes a change necessary.
+• Do not introduce Take More or other unrelated features.
+• Do not introduce fake implementations, placeholders, TODOs, or disconnected code.
+• Do not replace working code with simplified mock logic.
+9. IMPLEMENTATION AND TESTING — REQUIRED
+Make the changes directly in the target project.
+Test these exact scenarios:
+1. A qualifying strategy triggers a bet, with the correct stake edited before BET is clicked.
+2. A confirmed loss doubles the actual stake placed.
+3. A second confirmed loss doubles the latest actual stake again.
+4. A confirmed win resets the stake to base immediately.
+5. A NO_BET result does not double the stake or permanently block betting.
+6. Missing accessibility nodes trigger OCR fallback.
+7. Temporary OCR failure does not permanently stop monitoring.
+8. A new round can receive a new qualified bet after the previous result is resolved.
+9. An old attempt cannot block a new round.
+10. A result callback processed twice cannot double or reset progression twice.
+11. The engine continues monitoring when no strategy currently qualifies.
+12. Closing and returning to the game does not require a manual restart to resume monitoring.
+Compile the project and fix all compilation errors caused by your changes. Run relevant tests and add regression tests for the progression and execution flow.
+FINAL EXECUTION REQUIREMENT
+Do not stop after inspecting the code. Do not return an audit report as the deliverable.
+EDIT THE BETTING LOGIC, REBUILD THE NECESSARY COMPONENTS, RESTORE THE WORKING ZIP 3 PROGRESSION, AND VERIFY THE IMPLEMENTATION.
+At completion, report:
+• Files actually changed.
+• Old blocking logic removed or replaced.
+• How loss doubling and win reset now work.
+• Test results.
+• Build result.
+• Any remaining issue that genuinely prevents successful execution.

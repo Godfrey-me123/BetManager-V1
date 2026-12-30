@@ -1,0 +1,115 @@
+STRICT CODE CHANGE — FIX INCONSISTENT DOUBLE-AFTER-LOSS ONLY
+You are authorized to directly modify the existing BetManager source code.
+SCOPE LOCK — ABSOLUTELY STRICT
+Fix ONLY the stake progression logic responsible for doubling the stake after a loss and resetting it after a win.
+The current betting engine is working very well and fast. Do not disturb it.
+DO NOT rebuild or modify:
+• AutomationEngine betting execution flow, except a minimal call-site correction if absolutely necessary to apply the progression result.
+• Strategy detection or qualification.
+• Bet placement, tap timing, stake-field editing, or verification.
+• ACO, cash-out, or game reconnection.
+• Accessibility service lifecycle.
+• Overlays, UI, or monitoring.
+• Database structure or unrelated settings.
+Do not perform a general audit or redesign. Inspect only the progression-related code and its direct call sites, then implement the correction.
+1. ESTABLISH ONE AUTHORITATIVE PROGRESSION STATE
+There must be one authoritative source for:
+• Current progression stake.
+• Actual stake placed on the most recent confirmed bet.
+• Consecutive confirmed losses.
+• Last processed bet/result identifier.
+• Base stake.
+Remove conflicting or duplicated progression values if they cause different parts of the application to calculate different next stakes.
+Do not let an old cached stake overwrite a newer progression stake.
+2. LOSS — ALWAYS DOUBLE THE ACTUAL PLACED STAKE
+When a bet is confirmed LOST:
+1. Retrieve the actual stake that was successfully entered and placed for that specific bet.
+2. Calculate:
+3. nextStake = actualPlacedStake * 2.0
+4. Commit the new progression stake immediately.
+5. Ensure the next qualified bet reads this newly committed value.
+6. Preserve the increased value across subsequent rounds and temporary app lifecycle changes.
+Example:
+
+Confirmed result
+Actual stake
+Next stake
+
+First loss
+100
+200
+
+Second loss
+200
+400
+
+Third loss
+400
+800
+
+Fourth loss
+800
+1600
+
+Win
+1600
+Base stake
+
+
+Never double the previous base stake when the actual placed stake was already higher.
+Never calculate from a stale ViewModel value, old database snapshot, or previously cached stake.
+3. WIN — IMMEDIATE RESET
+When a bet is confirmed WON:
+• Reset progression stake to the current calculated base stake.
+• Reset consecutive losses to zero.
+• Reset recovery deficit to zero.
+• Persist the reset.
+• Ensure the next qualified bet uses the base stake.
+A win must not leave a doubled stake active.
+4. PREVENT MISSED OR DUPLICATED PROGRESSION UPDATES
+Investigate and correct these specific failure possibilities:
+• Loss detected but doubling function never called.
+• Loss detected but stake update not committed.
+• Database update succeeds but in-memory state remains stale.
+• In-memory state changes but repository persistence fails.
+• Next bet reads an older stake before the update propagates.
+• Two result handlers process the same outcome.
+• An old result callback overwrites a newer progression value.
+• Bet result is processed before the actual placed stake has been recorded.
+• A later synchronization operation resets the stake unexpectedly.
+Make progression updates atomic and idempotent.
+Each confirmed result must update progression exactly once.
+Use the actual bet/attempt identifier to prevent duplicate processing. Do not use a broad global lock that delays betting or affects the execution controller.
+5. CHECK THE ACTUAL STAKE DATA FLOW
+Trace only this path:
+StakeCalculator → actual stake entered → recorded placed stake → result detection → loss/win progression → repository persistence → next stake calculation
+Verify that the exact same placed-stake value is used throughout the path.
+If the game displays a stake different from the calculated stake, record the verified actual amount only when the bet was successfully accepted.
+Do not silently substitute a stale calculated amount.
+6. PRESERVE EXISTING STAKE RULES
+Keep the current working base percentage calculation, growth recalculation, and existing stake-limit settings.
+Do not change the configured base percentage or introduce a new progression system.
+Do not change strategy qualification or Safety Zone behaviour. Preserve their existing intended interaction with progression.
+7. REQUIRED REGRESSION TESTS
+Add or correct focused tests proving:
+1. Base stake 100 → confirmed loss → next stake 200.
+2. Stake 200 → confirmed loss → next stake 400.
+3. Stake 400 → confirmed loss → next stake 800.
+4. Stake 800 → confirmed win → next stake returns to base.
+5. Two consecutive losses cannot accidentally reuse the original base stake.
+6. A result processed twice cannot double twice.
+7. An older result cannot overwrite a newer progression update.
+8. Repository persistence and in-memory state agree after every update.
+9. The next bet reads the newly committed doubled stake.
+10. A NO_BET result does not double or reset progression.
+8. BUILD AND DELIVERY
+Make the actual source-code changes.
+Compile the project and run the focused progression tests.
+Do not claim the issue is fixed unless the relevant tests pass.
+At completion, report only:
+• Exact files changed.
+• Exact cause found.
+• Exact correction implemented.
+• Test results.
+• Build result.
+FINAL WARNING: THIS IS NOT A BETTING ENGINE REBUILD. IT IS A TARGETED REPAIR OF LOSS DOUBLING AND WIN RESET ONLY. PRESERVE THE CURRENT FAST, WORKING BETTING AND ACO BEHAVIOUR EXACTLY AS IT IS.

@@ -215,9 +215,9 @@ class BetSequence(
     private val onRecoveryStageChanged: ((RecoveryStageState) -> Unit)? = null
 ) {
     companion object {
-        const val BUDGET_MS = 12_000L
-        const val TARGET_SIGNAL_TO_TAP_MS = 4_000L
-        const val MAX_SYNC_ATTEMPTS = 3
+        const val BUDGET_MS = 4_000L
+        const val TARGET_SIGNAL_TO_TAP_MS = 3_000L
+        const val MAX_SYNC_ATTEMPTS = 2
     }
 
     val lastOperationOrder = mutableListOf<String>()

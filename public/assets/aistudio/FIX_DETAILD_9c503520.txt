@@ -1,0 +1,74 @@
+Modify the existing BetManager project in place. Do not rebuild or replace the architecture.
+Main objective
+Restore a fast, continuous and reliable betting engine with only four core responsibilities:
+1. Pattern detection.
+2. Bet execution.
+3. Win/loss tracking.
+4. Stake progression and recovery.
+The normal path from a qualified pattern to BET tap must target under 4 seconds.
+1. Remove the 12-second execution budget
+• Remove BetSequence.BUDGET_MS = 12_000 and every dependent 12-second execution timeout or waiting rule.
+• Replace the normal execution budget with a strict target below 4 seconds.
+• Do not allow unnecessary retries, scans, handovers or background work to extend normal execution.
+• If a required safety verification cannot complete within the available window, safely skip that betting opportunity and record the reason. Never force an unverified tap.
+2. Simplify the critical execution path
+Use this sequence:
+Pattern detected → Strategy qualifies → Verify game and round → Resolve stake → Verify stake → Tap BET → Confirm outcome
+Remove or disconnect unnecessary operations from this path, including:
+• Repeated full-screen scans when recent valid information is available.
+• Full historical pattern processing on every screen scan.
+• Database writes and notifications before the bet.
+• Unnecessary OCR when reliable accessibility information is already available.
+• Repeated calibration when an existing target is valid.
+• ACO maintenance and overlay management waiting inside the betting execution path.
+• Redundant strategy evaluations and repeated pre-edit handovers.
+• Any unrelated background task that blocks the betting controller.
+Keep only the checks required to ensure the correct game, correct round, correct stake and safe bet execution.
+3. Keep one betting controller
+• One authoritative pattern evaluator.
+• One execution controller.
+• One stake calculator.
+• One outcome and recovery manager.
+• No competing automation loops.
+• No duplicate bet requests.
+• Do not discard a qualified signal because an unrelated background process is busy.
+• Retry temporary lock contention only while the same betting opportunity remains valid.
+4. Keep the overlay and calibration systems independent
+• Fix the temporary overlay disappearance and restoration bug.
+• Overlay visibility must never control whether the betting engine runs.
+• ACO must not block normal BET execution or require overlay recreation.
+• Preserve valid hand calibration between rounds.
+• Recalibrate only when the existing target is demonstrably invalid.
+• Do not require manual hand dragging after ordinary rounds or temporary overlay changes.
+5. Keep only necessary stake progression and recovery
+• Confirmed loss: double the actual previous stake.
+• Further confirmed losses: continue doubling.
+• Confirmed win: reset to the configured base stake and clear consecutive losses and recovery deficit.
+• Do not reset progression because of elapsed time, screen changes, OCR failures, overlay changes or recalibration.
+• Remove the conflicting three-loss automatic reset.
+• Preserve the intended five-loss Safety Zone as a separate recovery state.
+• Safety Zone uses the user's selected recovery strategies and preserves the outstanding recovery state.
+• Never count an uncertain bet as a confirmed loss.
+• Never place another bet while the previous bet is unresolved.
+• Respect configured stake limits and stop safely when a limit is reached.
+6. Remove unnecessary code safely
+Audit the complete call chain and identify unused, redundant or disconnected processes.
+Remove or disconnect processes that do not contribute to:
+• Pattern detection.
+• Bet execution.
+• Bet outcome confirmation.
+• Stake progression.
+• Safety and recovery.
+Do not delete an existing feature simply because it is not part of the immediate bet path. Keep optional systems independent so they cannot delay or interfere with betting.
+Do not remove the minimum checks needed to prevent duplicate bets, wrong stakes, wrong-game taps or bets outside valid rounds.
+7. Verify the result
+Test:
+• Qualified pattern to BET tap under 4 seconds where the device and game permit.
+• Continuous betting across multiple rounds without manual hand recalibration.
+• Consecutive losses correctly doubling the previous stake.
+• Win resetting progression.
+• Five-loss Safety Zone entering and recovering correctly.
+• No duplicate bets during uncertain taps.
+• Overlay hiding and restoration without stopping betting.
+Compile and run regression tests. Report exact files changed, removed or disconnected processes, actual measured execution times and test results.
+Do not claim success without measured evidence.

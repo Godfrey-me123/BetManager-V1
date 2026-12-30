@@ -61,7 +61,7 @@ class BetManagerRepository(
     private val _gameExitAlarmFlow = MutableStateFlow(prefs.getBoolean(KEY_GAME_EXIT_ALARM, true))
     val gameExitAlarmFlow: StateFlow<Boolean> = _gameExitAlarmFlow.asStateFlow()
 
-    val configFlow: Flow<StrategyConfig> = dao.observeConfig().map { (it ?: StrategyConfig()).copy(resetAfterWin = true) }
+    val configFlow: Flow<StrategyConfig> = dao.observeConfig().map { it ?: StrategyConfig() }
     val rulesFlow: Flow<List<StrategyRule>> = dao.observeRules()
     val recentRoundsFlow: Flow<List<RoundRecord>> = dao.observeRecentRounds()
     val lastFiveBetResultsFlow: Flow<List<RoundRecord>> = dao.observeLastFiveBetResults()

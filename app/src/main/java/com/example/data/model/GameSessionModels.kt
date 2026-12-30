@@ -153,7 +153,7 @@ data class GameSessionSnapshot(
     val recoveryDeficit: Double = 0.0,
     val afterLossMode: AfterLossMode = AfterLossMode.DOUBLE,
     val addAmount: Double = 10.0,
-    val stopAfterLosses: Int = 3,
+    val stopAfterLosses: Int = 0,
     val targetMultiplier: Double = 2.0,
     val autoCashOutEnabled: Boolean = false,
     val autoCashOutTarget: Double = 2.0,
@@ -265,7 +265,7 @@ data class GameSessionSnapshot(
                         AfterLossMode.valueOf(obj.optString("afterLossMode", AfterLossMode.DOUBLE.name))
                     }.getOrDefault(AfterLossMode.DOUBLE),
                     addAmount = obj.optDouble("addAmount", 10.0),
-                    stopAfterLosses = obj.optInt("stopAfterLosses", 3),
+                    stopAfterLosses = obj.optInt("stopAfterLosses", 0),
                     targetMultiplier = obj.optDouble("targetMultiplier", 2.0),
                     autoCashOutEnabled = obj.optBoolean("autoCashOutEnabled", false),
                     autoCashOutTarget = obj.optDouble("autoCashOutTarget", 2.0),

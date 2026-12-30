@@ -1,0 +1,204 @@
+**Analysis only — no build.** Here’s what’s going on in the new zip, mapped to the flow you described and the remaining misbehavior.
+
+---
+
+### Test Reset Requirement (MANDATORY)
+
+- **Remove and delete all existing/old tests.**
+- **Start fresh with brand-new tests for each item/fix.**
+- Do **not** keep, reuse, patch, or modify the old test files—delete them completely and write new tests from scratch covering each requirement below.
+
+---
+
+### Intended flow (what you want)
+
+1. Strategies define patterns  
+2. Pattern matches → **bet immediately** at current stake  
+3. **Loss** → next stake = **double previous**  
+4. **Win** → next stake = **base**  
+5. Any leave of the game (user, wrong tap, system Back, wrong game) → **always force return** to the tracked game; if wrong game is open → Back/lobby → open the correct one  
+
+Below is how the code behaves vs that.
+
+---
+
+### 1. Double after loss sometimes fails + DOUBLE vs “martingale”
+
+**Source of truth for progression**
+
+| Piece | Path |
+|--------|------|
+| Modes | `AfterLossMode.DOUBLE / ADD / KEEP` in config |
+| Apply outcome | `AutomationEngine` outcome path → `StakeCalculator.onLoss` / `onWin` |
+| Next stake for bet | `StakeCalculator.resolveAuthoritativeRecovery` + `AuthoritativeProgression` in repository |
+
+**Current `onLoss` (DOUBLE):**
+
+```text
+formulaDoubleStake = base * 2^newLossStreak
+computed = maxOf(previous * 2, formulaDoubleStake)
+```
+
+That mixes two ideas:
+
+- **Pure double** = `previous * 2` (what you want)  
+- **Classic martingale from base** = `base * 2^losses`
+
+`maxOf` means the stake can jump higher than a simple double when `consecutiveLosses` and `previous` disagree (e.g. after recovery, restore, or a skipped outcome). That is the “DOUBLE vs martingale” confusion in code, not only in UI wording.
+
+**Why double sometimes does not apply**
+
+Outcome application has strong **stale / already-applied** guards:
+
+- `bet.roundSignature in outcomeAppliedSignatures`
+- newer settled epoch than this bet  
+- “superseded by confirmed win” for a loss  
+- auth version newer than the version at place-bet  
+
+If any of those fire, **loss is not applied** → next stake stays at old/base → looks like “double failed.”
+
+Also:
+
+- `stopAfterLosses` resets to base and can stop  
+- win path always resets losses + deficit when `resetAfterWin`  
+- continuous-recovery / owner logic can still change which stake `resolveAuthoritativeRecovery` returns  
+
+**How it should be (match your flow)**
+
+- On loss: `nextStake = clamp(previous * 2)` only (no `base * 2^n` in the DOUBLE branch).  
+- On win: `nextStake = base`, losses = 0.  
+- Apply **exactly once** per confirmed round outcome; log when a loss is skipped and why.  
+- Treat “DOUBLE” and “martingale” as the same pure double-after-loss; drop the formula branch or rename so UI and code agree.
+
+---
+
+### 2. Recovery / game exit / user exit ignored / wrong game click
+
+**Gates that kill auto-return**
+
+`GameSessionRecoveryManager.evaluate`:
+
+```text
+if (saved == null || !sessionActive || intentionallyStopped || !isRunning)
+  → IDLE (no recovery)
+```
+
+And **`AutomationEngine.stop()`** always sets:
+
+- `sessionIntentionallyStopped = true`  
+- snapshot `intentionallyStopped = true`, `sessionActive = false`  
+- cancels `gameReconnectionJob`  
+
+So **any Stop / safety stop / many pause paths permanently disable auto-return** until Start again. Leaving the game while the engine is still “running” *should* recover; if something called `stop()`, recovery is ignored by design.
+
+**User exit vs game exit**
+
+- `stopForExit()` / `setAppExited(true)` = full exit of BetManager (correct to not auto-return).  
+- Leaving **only the betting app** while BM is still Start should keep `isRunning` and **not** set `intentionallyStopped`. If recovery is “ignored,” either:
+  - engine was stopped, or  
+  - exit is still in the “confirm missing” window (needs ≥2 scans / short elapsed before `GAME_MISSING`), or  
+  - cooldown after last recovery attempt blocks the plan (`RecoveryActionPlan.None`).
+
+**Wrong game after exit**
+
+Flow when on same platform but not the saved game:
+
+1. Prefer `findMatchingGameTarget` (title / word boundary / viewId)  
+2. If wrong game or “other page”: lobby keywords (`casino`, `crash`, `games`, `lobby`) **or** `NavigateBack`  
+3. From lobby: launch URL / tap game card again  
+
+Why it can **click the wrong game**:
+
+- Fuzzy match on labels (similar names) before a hard Back-to-lobby  
+- `allowLobbyNavTap` alternates by attempt count — some attempts skip lobby and go straight to a card  
+- `isWrongGameActive` needs clear `gameId` / `gameTitle`; weak IDs miss “wrong game” and recovery thinks you’re still in session  
+- Conflicting names are only filtered via `CONFLICTING_GAME_NAMES` + suffix regex — not exhaustive  
+
+**How it should be**
+
+- While **Start is on**: any leave of the tracked game (launcher, other app, lobby, **wrong game window**) must drive recovery every cycle (after a short confirm), independent of “user navigated away.”  
+- **Never** call full `stop()` just because the game left the foreground.  
+- Wrong game: **always** Back/lobby first, then only exact match on saved title/id (no soft match until lobby).  
+- Keep recovery alive across accessibility blips; only `stopForExit` / explicit Stop should set `intentionallyStopped`.
+
+---
+
+### 3. Keyboard after stake edit
+
+**Intended:** edit stake → dismiss IME **immediately** → settle → Bet click (never with keyboard open).
+
+**Current**
+
+- BetSequence tracks `keyboardDismissedAtMs` and has settle before click.  
+- Dismiss is often gated by `dismissImeIfOpened = touchTapUsedForStake` (only if a touch path opened the field).  
+- `AutoTouchDriver.performGlobalBack()` **only** runs Back if `hasImeWindow()` (good — avoids exiting the game).  
+- If stake was already correct, or SET_TEXT didn’t open IME, or IME appears **after** read-back, dismiss may not run or runs late.  
+- Abort paths pass `dismissImeIfOpened` but restore timing can leave keyboard up while overlays return.
+
+**How it should be**
+
+- After **any** successful stake write: poll `hasImeWindow()` and dismiss until closed (short timeout), **before** layout settle and **before** Bet tap.  
+- Don’t rely only on “we used touch to edit.”  
+- On abort after edit: same forced dismiss so the game isn’t left with IME open.
+
+---
+
+### 4. Overlays disappearing while still betting
+
+**Mechanism**
+
+- `hideTemporarilyForBounds` removes BM / hands overlapping the target and sets `tempHiddenActive`.  
+- `show()` **returns early** while `tempHiddenActive`.  
+- Restore is `restoreAfterInteraction`.  
+- Main use for full hide is **ACO config** (`overlayController`); bets mostly use **pass-through** (`onPassThroughRequested`).
+
+**Why they stay gone**
+
+- Hide without matching restore (cancel, exception, session generation change, ACO aborted mid-way).  
+- `tempHiddenActive` stuck → later `show()` no-ops.  
+- Less often: service/window recreation, or pass-through flags left on so views look “gone” / untouchable.
+
+**How it should be**
+
+- Every `hideTemporarily` in a `try/finally` that always `restoreAfterInteraction`.  
+- Watchdog: if `tempHiddenActive` longer than ~2–3 s while engine is running and not in an active interaction, force restore.  
+- Don’t leave `tempHiddenActive` true across bet attempts; bet path should prefer pass-through over full remove when possible.
+
+---
+
+### 5. Betting flow vs strategies (status)
+
+Pattern → immediate bet path is largely working now (you said it can bet). Remaining skips are more often:
+
+- recovery / locks / phase / window expiry (previous analysis)  
+- progression not updated after loss (above)  
+- not “strategy didn’t match”
+
+Keep **one** decision path: `StrategyEvaluator.evaluateUnified` → AutomationEngine gates → `BetSequence` once per round.
+
+---
+
+### 6. One source of truth (keep these)
+
+| Concern | Source |
+|--------|--------|
+| Pattern / shouldBet | `StrategyEvaluator.evaluateUnified` |
+| Stake after win/loss | `StakeCalculator.onWin` / `onLoss` + repository `AuthoritativeProgression` |
+| Stake used at bet time | `resolveAuthoritativeRecovery` only |
+| Game session + recovery state | `GameSessionSnapshot` + `GameSessionRecoveryManager` |
+| UI system color | `UiPresentationMapper.resolveSystemState` |
+| Overlay visibility | `FloatingHandsOverlayManager` show/hide/temp hide + restore in finally |
+
+---
+
+### Priority fix list (behavior only)
+
+1. **DOUBLE** = pure `previous * 2`; remove or isolate `base * 2^n` so it doesn’t fight pure double.  
+2. **Loss application**: ensure every confirmed loss updates progression once; log skips.  
+3. **Recovery while Start is on**: never treat game leave as `intentionallyStopped`; only explicit Stop / Exit app.  
+4. **Wrong game**: Back/lobby first; then exact game match only.  
+5. **Keyboard**: force IME close right after stake write, every time, before Bet.  
+6. **Overlays**: guarantee restore after temp hide; unblock `show()` if temp-hide is stale.  
+7. **Fresh tests only**: remove and delete all existing/old tests and start fresh with new tests for each item above (never reuse or patch old tests).
+
+I can go file-by-file on any one of these next (e.g. exact `onLoss` change + outcome skip conditions, or recovery gate + wrong-game order) without building.

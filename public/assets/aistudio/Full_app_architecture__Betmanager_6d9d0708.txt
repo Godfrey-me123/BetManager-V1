@@ -1,0 +1,223 @@
+BetManager full system understanding (no build)
+
+This is an Android Accessibility-based crash-game automation assistant (Kotlin + Compose + Room). It does not play the game itself; it reads the game UI via Accessibility + OCR, decides when/how much to bet according to rules + martingale-style progression, drives taps/text via AutoTouchDriver, keeps the game’s own Auto Cash Out (ACO) aligned, and tries to keep the session alive across interruptions.
+
+───
+
+High-level architecture
+
+
+Layer
+Role
+Main files
+
+UI
+5-tab Compose app
+BetManagerRoot, SimpleHomeScreen, StrategyScreen, PatternRecognitionScreen, SimpleSettingsScreen, Logs
+
+ViewModel
+UI ↔ engine bridge
+BetManagerViewModel
+
+Engine (brain)
+Lifecycle, decisions, locks, recovery
+AutomationEngine (~490 KB), BetSequence, StakeCalculator, StrategyEvaluator, PatternDetectionEngine, AutoCashOutEnforcer, GameSessionRecoveryManager, CrashMonitorTracker
+
+Input/control
+Scan + act
+ScanScheduler, AccessibilityController, AutoTouchDriver, ScreenMap, OCR stack, FloatingHandsOverlayManager
+
+Persistence
+Source of truth
+Room (BetManagerDatabase / Dao / Repository) + SharedPreferences for some flags
+
+Services
+Long-running
+ScreenEarnerAccessibilityService, notifications, alarm receivers
+
+
+
+Intended continuous cycle (what you described):
+
+1. Detect pattern / strategy signal (or “bet every round”).
+2. Place one verified bet per round (BetSequence).
+3. On loss → progress stake (DOUBLE / ADD / KEEP).
+4. On win → reset to base (forced in several places).
+5. Always keep game ACO target aligned when ACO mode is on.
+6. If user/system leaves the game → recover / relaunch / navigate back; do not treat that as “stop”.
+7. Only stop when user intentionally stops or configured limits (daily loss, consecutive losses, etc.) are hit.
+8. Otherwise run forever (bets + cashout monitoring).
+
+───
+
+Core behavioural pieces (detail)
+
+1. Stake progression (martingale-style)
+• Modes: AfterLossMode.DOUBLE, ADD, KEEP (+ flat / disabled).
+• StakeCalculator computes next stake, clamps min/max, tracks consecutive losses + recovery deficit.
+• Win path: multiple places force or prefer resetAfterWin = true (including configFlow mapping in Repository that always copies resetAfterWin = true).
+• Authoritative progression is versioned (AuthoritativeProgression with currentStake, consecutiveLosses, recoveryDeficit, version) and locked with a mutex.
+
+2. Betting sequence (BetSequence)
+ Strict single-bet-per-round pipeline with timings/budget:
+ phase check → strategy eval → stake calc/prepare → fresh scan → stake write + read-back verify → keyboard dismiss → layout settle → calibrated Bet button tap → acceptance confirm → lock floating BET hand until round settles.
+ Heavy emphasis on “never double-bet the same round” and ownership/priority locks.
+
+3. ACO (Auto Cash Out) – “always set up target”
+• Separate from bet placement: AutoCashOutEnforcer / AutoCashOutVerificationManager.
+• Modes: GAME_ACO (preferred), Timed, Manual.
+• Continuously verifies switch ON + target multiplier match; retries, uses OCR fallback, overlay occlusion checks.
+• Engine starts/stops ACO monitor on accessibility connect and session state; invalidates on layout/session changes.
+• Design goal: game’s own ACO is the cashout mechanism; app does not try to cash out with its own hand in the current design (README explicitly says no app-controlled cashout hands).
+
+4. Game exit / auto-return
+• GameSessionRecoveryManager + AutomationEngine reconnection job.
+• Tracks session snapshot (game id, package, URL, recovery state, attempt counts).
+• Actions: launch package/URL, tap targets, navigate back.
+• Flags: sessionIntentionallyStopped, repository.isAppExited(), exit alarm.
+• Design intent: only intentional stop or hard limits should stop the cycle. Leaving the game (launcher, another app, crash of game, etc.) should trigger recovery, not permanent stop.
+• Recovery is not marked exhausted in the current code (isRecoveryExhausted returns false), so it can keep trying.
+
+5. Pattern / strategy
+• Built-in rules (After N lows, multiplier-range wait windows, quick recovery).
+• Custom pattern strategies + occurrence tracking + statistical engine.
+• Betting modes: BET_EVERY_ROUND vs USE_STRATEGY_RULES.
+• Pattern screen + alerts.
+
+6. Scanning & interaction
+• Controlled scans only (start, pre-bet, acceptance, 5 s heartbeat, package/orientation/keyboard changes). Ignores SystemUI / launchers / keyboards.
+• All clicks/text go through AutoTouchDriver (gesture fallback when node not clickable).
+• Floating BET hand + status chip; overlay can be temporarily hidden for ACO.
+
+7. Persistence & source of truth
+• Room is primary: StrategyConfig (id=1 singleton), rules, rounds, logs, crash records, custom strategies, pattern occurrences, target observation cycles, session snapshots.
+• SharedPreferences (via Repository): hand auto-bet, keep screen awake, alarms, game-exit alarm, some flags, and authoritative progression (with its own lock).
+• configFlow always forces resetAfterWin = true on read.
+• Daily profit from round records; used for daily loss limit stop.
+
+8. UI sections
+• Home: start/stop, live metrics, last results, profit, engine state, floating-hand controls.
+• Strategy: built-in toggles, custom pattern builder, rules priority.
+• Patterns: recognition, stats, observation cycles.
+• Settings: stakes, progression, ACO target/mode, limits, alarms, accessibility enable, screen awake, etc.
+• Logs: diagnostic feed.
+
+───
+
+Detected problems, inconsistencies, risks (relative to your stated requirements)
+
+A. “Run forever until user limits / intentional stop” vs reality
+• Many early-return guards: sessionIntentionallyStopped || repository.isAppExited().
+• Start/stop paths set sessionIntentionallyStopped = true in several places (including some cleanup / fail-closed paths).
+• App-exit flag is persisted; if it is set (or remains set after a crash/kill), recovery and ACO monitors refuse to run.
+• Daily-limit / consecutive-loss stops are intentional and correct; accidental or sticky “exited/stopped” flags break the “never stop the OS cycle” requirement.
+
+B. Auto-return to game
+• Recovery manager exists and plans launch/tap/back, but success depends on correct package/URL, safe targets, and the engine not treating the departure as intentional stop.
+• Exit alarm can fire; own alarm is stopped in some paths.
+• Risk of oscillation (recover → leave → recover) if the game or system keeps pulling focus, or if recovery targets are wrong.
+
+C. App should never try to exit the game
+• Engine itself does not call “finish game”, but it does drive navigation (back, launch other activities) during recovery. Mis-classified screens or wrong targets can navigate away from the game.
+• Accessibility service + overlay can interact with system surfaces if classification fails.
+
+D. ACO always set up
+• Verification is thorough and retries, but: 
+◦ Depends on accessibility tree quality / OCR.
+◦ Overlay occlusion handling can hide the floating hand and must restore correctly.
+◦ Session generation bumps and invalidation can leave ACO “not ready” longer than desired.
+◦ gameAutoCashOutEnabled is gated by the same stopped/exited flags.
+
+E. Progression / source of truth / consistency
+• Duplication / dual sources: Room config vs SharedPreferences progression vs in-memory AutomationEngine state vs versioned AuthoritativeProgression. Race windows exist despite mutexes.
+• configFlowforcesresetAfterWin = true even if DB has false → UI and engine can disagree with stored preference.
+• Win/loss application happens in multiple places (settlement, recovery restore, idle reset). Risk of double-reset or applying progression to a superseded bet (there is “stale superseded bet” logic, but it is complex).
+• stopAfterLosses default 3 in model; interaction with “run forever” needs clear priority (limits should win).
+
+F. Single-bet / cycle integrity
+• Strong locking (isBetActionPending, queued execution, round keys, pending settlement list).
+• Still possible failure modes: layout change mid-sequence, keyboard not dismissed, bet button re-found on wrong bounds, acceptance confirm false-positive/negative → stuck locks or skipped rounds.
+• Prepared-stake fast path vs full path increases surface for inconsistency.
+
+G. Misinterpretations / design drift
+• README vs code: “4-tab” vs actual 5 tabs (Patterns added).
+• “No app-controlled cashout hands” is intentional; cashout is game ACO only.
+• Large generated / AI-studio artifacts in the zip (many .txt/.md under public/assets/aistudio and .aistudio) sit beside real source — noise for “source of truth”.
+• Package is still com.example (placeholder).
+• Very large single files (AutomationEngine, AutoTouchDriver, StrategyScreen) concentrate risk; behaviour is hard to keep consistent.
+
+H. Data sharing paths
+• Engine holds live state (_state / EngineUiState).
+• Repository exposes Flows (config, rules, rounds, logs, patterns…).
+• ViewModel collects and exposes to UI.
+• Accessibility service holds singleton-like access; overlay manager and scan scheduler talk to engine.
+• Any path that updates progression without going through the authoritative versioned write can desync UI, next-bet stake, and recovery restore.
+
+───
+
+Pattern → bet → loss double → win reset → ACO → recover → never stop (desired)
+
+
+Requirement
+Current support
+Main friction
+
+Detect pattern / signal
+Strong (rules + custom + stats)
+Complexity; false triggers possible
+
+Bet once per round
+Strong (BetSequence + locks)
+Timing / layout / acceptance edge cases
+
+Loss → double (or add)
+Implemented
+Dual progression storage + version races
+
+Win → reset base
+Implemented + forced in configFlow
+Forced true may hide user preference bugs
+
+ACO always target set
+Dedicated enforcer + monitor
+Tree/OCR quality, overlay, session invalidation
+
+Auto return if exited
+Recovery manager + reconnect job
+Sticky isAppExited / intentional-stop flags; wrong navigation
+
+App never exits game
+Mostly passive
+Recovery navigation can leave game if misclassified
+
+Cycle runs forever until limits
+Intended
+Many stop gates; fail-closed safety stops; exit flags
+
+
+
+───
+
+Source-of-truth map (practical)
+
+1. User strategy & limits → Room strategy_configs (id=1) + strategy_rules (but resetAfterWin is overridden on read).
+2. Live stake / loss streak → SharedPreferences authoritative progression (versioned) + engine memory.
+3. Session / recovery → Room (or prefs-backed) session snapshot + engine activeSessionSnapshot.
+4. Round results / P&L → Room round_records.
+5. Running / stopped / exited → engine flags + repository.isAppExited() (persisted).
+6. Screen truth → latest ScreenMap from accessibility/OCR (ephemeral).
+
+Inconsistencies almost always come from these five drifting relative to each other after process death, accessibility disconnect, or concurrent settlement + recovery.
+
+───
+
+Summary
+
+The app is a session-oriented automation loop around crash games: pattern/strategy → one verified bet → martingale-style progression → game ACO enforcement → settlement → repeat, with recovery when the game UI disappears. Persistence is present but split; stop/exit flags are sticky; ACO and bet paths are deliberately separated and heavily guarded. The main mismatches with “run forever, always ACO, always come back, never let the app kill the game cycle” are:
+
+• sticky / overly broad stop and “app exited” gates,
+• dual progression sources and forced resetAfterWin,
+• recovery that can navigate incorrectly,
+• and the sheer size/complexity of the engine making every edge case a potential silent desync.
+
+No code was changed or built; this is analysis only.

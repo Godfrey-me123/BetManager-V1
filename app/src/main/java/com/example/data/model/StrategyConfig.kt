@@ -137,7 +137,7 @@ data class StrategyConfig(
     val baseStake: Double = 20.0,
     val afterLoss: AfterLossMode = AfterLossMode.DOUBLE,
     val addAmount: Double = 10.0,
-    val stopAfterLosses: Int = 3,
+    val stopAfterLosses: Int = 0,
     val cashOutTarget: Double = 2.0,
     val resetAfterWin: Boolean = true,
     val bettingMode: BettingMode = BettingMode.USE_STRATEGY_RULES,
