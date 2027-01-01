@@ -398,10 +398,22 @@ class BetManagerRepository(
         runCatching {
             android.util.Log.i(
                 "BetManagerRepo",
-                "recordRound id=${sanitizedRound.roundId} status=${result.status} rowId=${result.rowId} prevWon=${result.previousWon} newWon=${result.newWon} stake=${sanitizedRound.stakePlaced} profit=${sanitizedRound.profitDelta}"
+                "recordRound id=${sanitizedRound.roundId} status=${result.status} (${describeWriteStatus(result)}) " +
+                    "rowId=${result.rowId} prevWon=${result.previousWon}/${result.previousStake} " +
+                    "newWon=${result.newWon}/${result.newStake} timestamp=${sanitizedRound.timestampMs} " +
+                    "profit=${sanitizedRound.profitDelta}"
             )
         }
         return result
+    }
+
+    private fun describeWriteStatus(result: RoundWriteResult): String = when (result.status) {
+        RoundWriteStatus.INSERTED -> "new row persisted"
+        RoundWriteStatus.PROMOTED_TO_CONFIRMED -> "pending row promoted to confirmed ${result.newWon}"
+        RoundWriteStatus.PROMOTED_TO_NO_BET -> "pending row resolved to NO BET"
+        RoundWriteStatus.PROMOTED_UNVERIFIED_DETAILS -> "observation row upgraded with placed stake"
+        RoundWriteStatus.DUPLICATE_CONFIRMED_SKIPPED -> "duplicate rejected: outcome already confirmed"
+        RoundWriteStatus.DUPLICATE_UNVERIFIED_SKIPPED -> "duplicate rejected: nothing newer to persist"
     }
 
     suspend fun recordRound(round: RoundRecord): Long = recordRoundWithStatus(round).rowId
@@ -505,18 +517,19 @@ class BetManagerRepository(
     }
 
     /**
-     * Clears historical crash records, multiplier records, pattern occurrences, and observation/pre-today rounds,
-     * while strictly preserving today's settled and pending placed betting records and daily limits across stop/start.
+     * Clears crash/multiplier/pattern observation telemetry and observation-only rounds, while
+     * preserving every settled win/loss record (any date) plus today's placed-but-unsettled bets.
+     * Settled results feed the daily report, so stop/start must never delete them.
      */
     suspend fun clearRecordedGameData() = runDbWrite("clearRecordedGameData") {
-        dao.clearUnsettledAndHistoricalRounds(startOfTodayMs())
+        dao.clearObservationsPreservingSettledRounds(startOfTodayMs())
         dao.clearCrashRecords()
         dao.clearMultiplierRecords()
         dao.clearPatternOccurrences()
     }
 
     suspend fun clearHistoryData() = runDbWrite("clearHistoryData") {
-        dao.clearUnsettledAndHistoricalRounds(startOfTodayMs())
+        dao.clearObservationsPreservingSettledRounds(startOfTodayMs())
         dao.clearCrashRecords()
         dao.clearMultiplierRecords()
         dao.clearPatternOccurrences()
@@ -915,6 +928,11 @@ class BetManagerRepository(
         prefs.getLong(KEY_LAST_VERIFIED_GAME_BALANCE_TS, 0L).coerceAtLeast(0L)
     }
 
+    /**
+     * Records an actually observed gameplay balance. Observations without a timestamp are treated as
+     * "now" so they can never bypass the monotonic guard and roll the recorded balance backwards.
+     * Invalid, missing and stale observations are rejected instead of being stored as zero.
+     */
     fun saveLastVerifiedGameBalance(balance: Double, observedAtMs: Long = 0L): Boolean = synchronized(balancePrefsLock) {
         val prevBal = prefs.getString(KEY_LAST_VERIFIED_GAME_BALANCE, null)
             ?.toDoubleOrNull()
@@ -929,20 +947,28 @@ class BetManagerRepository(
             }
             return@synchronized false
         }
-        if (observedAtMs > 0L && prevTs > 0L && observedAtMs < prevTs) {
+        val effectiveObservedAtMs = if (observedAtMs > 0L) observedAtMs else System.currentTimeMillis()
+        if (prevTs > 0L && effectiveObservedAtMs < prevTs) {
             runCatching {
                 android.util.Log.w(
                     "BetManagerRepo",
-                    "Rejected stale balance observation=$balance at ts=$observedAtMs < prevTs=$prevTs (keeping prev=$prevBal)"
+                    "Rejected stale balance observation=$balance at ts=$effectiveObservedAtMs < prevTs=$prevTs (keeping prev=$prevBal)"
                 )
             }
             return@synchronized false
         }
-        val editor = prefs.edit().putString(KEY_LAST_VERIFIED_GAME_BALANCE, balance.toString())
-        if (observedAtMs > 0L) {
-            editor.putLong(KEY_LAST_VERIFIED_GAME_BALANCE_TS, observedAtMs)
+        prefs.edit()
+            .putString(KEY_LAST_VERIFIED_GAME_BALANCE, balance.toString())
+            .putLong(KEY_LAST_VERIFIED_GAME_BALANCE_TS, effectiveObservedAtMs)
+            .commit()
+        if (prevBal == null || kotlin.math.abs(prevBal - balance) > 0.001) {
+            runCatching {
+                android.util.Log.i(
+                    "BetManagerRepo",
+                    "Balance observation accepted: before=$prevBal after=$balance ts=$effectiveObservedAtMs prevTs=$prevTs"
+                )
+            }
         }
-        editor.commit()
         true
     }
 
@@ -978,6 +1004,36 @@ class BetManagerRepository(
         true
     }
 
+    /**
+     * Keeps the auto-balance "calculated base stake" copy in sync with an explicit user edit of the
+     * configured base stake. Without this the engine keeps resolving an older calculated value while
+     * the settings screen shows the newly configured base, so the displayed base differs from the
+     * configured base until the next balance-driven recalculation.
+     */
+    suspend fun alignCalculatedBaseStakeWithConfig(config: StrategyConfig): Double {
+        val clamped = com.example.data.engine.StakeCalculator.clampStake(
+            config.baseStake,
+            config.minStake,
+            config.maxStake
+        )
+        val effective = if (config.autoBalanceBaseStakeEnabled) {
+            val minPermitted = config.minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+            maxOf(clamped, minPermitted)
+        } else {
+            clamped
+        }
+        saveCurrentCalculatedBaseStake(effective)
+        val reference = getLastVerifiedGameBalance()?.takeIf { it > 0.0 } ?: config.startingBalance
+        resetBalanceRecalculationReferences(reference)
+        runCatching {
+            android.util.Log.i(
+                "BetManagerRepo",
+                "Aligned calculated base stake: configured=${config.baseStake} persisted=$effective reference=$reference autoBalance=${config.autoBalanceBaseStakeEnabled}"
+            )
+        }
+        return effective
+    }
+
     fun isPendingGrowthRecalc(): Boolean = prefs.getBoolean(KEY_PENDING_GROWTH_RECALC, false)
 
     fun setPendingGrowthRecalc(pending: Boolean) {
@@ -1004,22 +1060,34 @@ class BetManagerRepository(
         editor.commit()
     }
 
+    /**
+     * Resets session balance tracking. The configured starting balance is only used as the
+     * recalculation *reference*; it is never written into the verified-observation slot, because a
+     * configured value is not a balance the screen actually showed. Until the next successful
+     * observation the app keeps reporting "no balance recorded" rather than an invented one.
+     */
     fun resetTrackedSessionBalanceToStarting(startingBalance: Double) = synchronized(balancePrefsLock) {
+        val previousVerified = prefs.getString(KEY_LAST_VERIFIED_GAME_BALANCE, null)
         val editor = prefs.edit()
             .putBoolean(KEY_PENDING_GROWTH_RECALC, false)
             .putBoolean(KEY_PENDING_DROP_RECALC, false)
             .putBoolean(KEY_BALANCE_VERIFIED_CURRENT_SESSION, false)
+            .remove(KEY_LAST_VERIFIED_GAME_BALANCE)
             .putLong(KEY_LAST_VERIFIED_GAME_BALANCE_TS, 0L)
         if (startingBalance.isFinite() && startingBalance > 0.0) {
-            editor
-                .putString(KEY_LAST_VERIFIED_GAME_BALANCE, startingBalance.toString())
-                .putString(KEY_LAST_ACCEPTED_BALANCE_REFERENCE, startingBalance.toString())
+            editor.putString(KEY_LAST_ACCEPTED_BALANCE_REFERENCE, startingBalance.toString())
         } else {
             runCatching {
                 android.util.Log.w("BetManagerRepo", "Ignored invalid startingBalance=$startingBalance in resetTrackedSessionBalanceToStarting")
             }
         }
         editor.commit()
+        runCatching {
+            android.util.Log.i(
+                "BetManagerRepo",
+                "Session balance tracking reset: cleared observed balance=$previousVerified, reference=$startingBalance"
+            )
+        }
     }
 
     fun isBalanceVerifiedForCurrentSession(): Boolean =

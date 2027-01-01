@@ -8251,6 +8251,92 @@ class AutomationEngine(
         )
     }
 
+    /**
+     * Repairs the confirmed database row for a bet whose outcome was already applied to progression
+     * (its signature is persisted) but whose round record is still missing or unconfirmed. Returns
+     * true only when a confirmed row is known to exist, so callers never drop a pending settlement
+     * before the win/loss has actually reached the daily record.
+     */
+    private suspend fun reconcileAppliedOutcomeRowIfMissing(
+        bet: ActiveBetRecord,
+        crashMult: Double,
+        crashKnown: Boolean,
+        latestMap: ScreenMap,
+        config: StrategyConfig,
+        siteUrl: String,
+        timestampMs: Long
+    ): Boolean {
+        val roundId = resolveOrAssignRoundId(bet.roundSignature)
+        val stored = try {
+            repository.findRoundByRoundId(roundId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            repository.log(
+                LogCategory.ERROR,
+                "Round lookup failed while reconciling ${bet.roundSignature}",
+                err.message ?: err.javaClass.simpleName
+            )
+            return false
+        }
+        if (stored?.won != null) return true
+        val targetMult = bet.targetMultiplier.coerceAtLeast(1.01)
+        val outcome = resolveVerifiedOutcome(
+            bet = bet,
+            crashMult = crashMult,
+            latestMap = latestMap,
+            crashKnown = crashKnown,
+            timedAutoCashOutEnabled = bet.timedAutoCashOutEnabledAtBet ?: config.timedAutoCashOutEnabled,
+            gameAutoCashOutEnabled = config.gameAutoCashOutEnabled,
+            executedTimedOrManualCashOut = isSignatureCashedOut(bet.roundSignature)
+        )
+        val won = outcome.won
+        if (won == null) {
+            repository.log(
+                LogCategory.RESULT,
+                "Confirmed outcome row missing — awaiting re-verification",
+                "round=$roundId sig=${bet.roundSignature} stake=${StakeCalculator.formatStake(bet.stake)} reason=${outcome.reason}"
+            )
+            return false
+        }
+        val profit = if (won) {
+            if (outcome.profitDelta > 0.0) outcome.profitDelta else bet.stake * (targetMult - 1.0)
+        } else {
+            -bet.stake
+        }
+        val writeRes = try {
+            repository.recordRoundWithStatus(
+                RoundRecord(
+                    roundId = roundId,
+                    timestampMs = timestampMs,
+                    crashMultiplier = if (crashKnown) crashMult else (stored?.crashMultiplier ?: 0.0),
+                    stakePlaced = bet.stake,
+                    targetMultiplier = targetMult,
+                    won = won,
+                    profitDelta = profit,
+                    strategyName = (bet.strategyName ?: "Bet") + " (Reconciled)",
+                    siteName = siteUrl
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            repository.log(
+                LogCategory.ERROR,
+                "Reconcile DB write failed for ${bet.roundSignature}",
+                err.message ?: err.javaClass.simpleName
+            )
+            return false
+        }
+        repository.log(
+            LogCategory.RESULT,
+            "Reconciled missing ${if (won) "WIN" else "LOSS"} record (${writeRes.status})",
+            "round=$roundId sig=${bet.roundSignature} prevWon=${writeRes.previousWon} newWon=$won " +
+                "profit=${StakeCalculator.formatStake(profit)} reason=${outcome.reason}"
+        )
+        return writeRes.status != com.example.data.local.RoundWriteStatus.DUPLICATE_UNVERIFIED_SKIPPED
+    }
+
     private suspend fun recordCurrentCrashAndSettle(
         crashMult: Double,
         siteUrl: String,
@@ -8318,14 +8404,34 @@ class AutomationEngine(
                 return
             }
             if (roundSig in settledBetSignatures || roundSig in outcomeAppliedSignatures) {
+                // The outcome was already applied to progression, but its confirmed database row can
+                // still be missing (write failed / process died between progression and persistence).
+                // Reconcile before the pending bet is dropped so a detected win/loss cannot vanish.
+                val rowConfirmed = if (roundSig in outcomeAppliedSignatures) {
+                    reconcileAppliedOutcomeRowIfMissing(
+                        bet = bet,
+                        crashMult = crashMult,
+                        crashKnown = true,
+                        latestMap = latestMap,
+                        config = config,
+                        siteUrl = siteUrl,
+                        timestampMs = recordTimestampMs
+                    )
+                } else {
+                    true
+                }
+                if (!rowConfirmed) {
+                    persistSnapshotAfterChange(config, latestMap, recordTimestampMs)
+                    return
+                }
                 if (isSettlingActiveBet || lockedRoundKey == roundSig) {
                     releaseBetLock()
                 }
                 removePendingBet(roundSig)
+                settledBetSignatures.add(roundSig)
                 persistSnapshotAfterChange(config, latestMap, recordTimestampMs)
                 return
             }
-            settledBetSignatures.add(roundSig)
         }
 
         val executedTimedOrManualCashOut = bet != null && isSignatureCashedOut(bet.roundSignature)
@@ -8353,6 +8459,7 @@ class AutomationEngine(
                 timestampMs = recordTimestampMs,
                 explicitRoundId = resolveOrAssignRoundId(roundSig, roundId)
             )
+            settledBetSignatures.add(roundSig)
             if (bet.roundEpochId > 0L) {
                 lastCompletedRoundEpochId = maxOf(lastCompletedRoundEpochId, bet.roundEpochId)
             }
@@ -8562,6 +8669,9 @@ class AutomationEngine(
                 "Confirmed ${if (resolvedWon) "WIN" else "LOSS"} persisted (${writeRes.status})",
                 "round=$betRoundId sig=$roundSig prevWon=${writeRes.previousWon} newWon=$actualWon balBefore=${bet.balanceBeforeBet} balNow=${bet.latestObservedBalance} profit=${StakeCalculator.formatStake(profitDelta)}"
             )
+            // Only mark settled once the confirmed row is actually persisted, so a failed write can be
+            // retried instead of silently dropping the result from the daily record.
+            settledBetSignatures.add(roundSig)
 
             val resultLine = if (resolvedWon) {
                 val roundStillInFlight = hasFlightOrCashOutIndicators(latestMap)
@@ -8949,7 +9059,22 @@ class AutomationEngine(
             )
             return true
         }
-        if (bet.roundSignature in settledBetSignatures || bet.roundSignature in outcomeAppliedSignatures) return true
+        if (bet.roundSignature in settledBetSignatures || bet.roundSignature in outcomeAppliedSignatures) {
+            if (bet.roundSignature in outcomeAppliedSignatures) {
+                val knownCrashForReconcile = bet.observedCrashMultiplier
+                val confirmed = reconcileAppliedOutcomeRowIfMissing(
+                    bet = bet,
+                    crashMult = knownCrashForReconcile ?: 0.0,
+                    crashKnown = knownCrashForReconcile != null,
+                    latestMap = latestMap,
+                    config = config,
+                    siteUrl = latestMap.siteUrl,
+                    timestampMs = System.currentTimeMillis()
+                )
+                if (!confirmed) return false
+            }
+            return true
+        }
         val knownCrash = bet.observedCrashMultiplier
         val executedTimedOrManualCashOut = isSignatureCashedOut(bet.roundSignature)
         val outcome = resolveVerifiedOutcome(
