@@ -797,7 +797,23 @@ class AutoTouchDriver(
     private val lastTapByGroup = mutableMapOf<String, TapStamp>()
     private val gestureMutex = kotlinx.coroutines.sync.Mutex()
     private val fieldSyncMutex = kotlinx.coroutines.sync.Mutex()
+    private val keyboardDismissMutex = kotlinx.coroutines.sync.Mutex()
     private val recentAuditEvents = ArrayDeque<TouchAuditEvent>()
+
+    /** Caller currently owning the single keyboard-dismissal operation, or null when idle. */
+    @Volatile
+    private var keyboardDismissOwner: String? = null
+
+    private val keyboardDismissSequence = java.util.concurrent.atomic.AtomicLong(0L)
+
+    @Volatile
+    private var lastRecoveryBackAttemptId: String = ""
+
+    @Volatile
+    private var lastRecoveryBackAtMs: Long = Long.MIN_VALUE / 2
+
+    @Volatile
+    private var lastRecoveryBackEvidenceMs: Long = -1L
 
     @Volatile
     var lastScreenContext: ScreenMap? = null
@@ -1269,25 +1285,74 @@ class AutoTouchDriver(
         }
     }
 
-    /** Audited global back navigation used solely by GameSessionRecoveryManager reconnection. */
-    fun performRecoveryBack(sourceFunction: String = "AutoTouchDriver.performRecoveryBack"): ClickResult {
+    /**
+     * Audited global back navigation used solely by GameSessionRecoveryManager reconnection.
+     * This is an explicitly authorized navigation action, never keyboard cleanup: it refuses to run
+     * while a keyboard dismissal is in progress or while an IME window is visible (closing the keyboard
+     * is not navigation), and it refuses duplicates/stale-evidence repeats.
+     */
+    fun performRecoveryBack(
+        sourceFunction: String = "AutoTouchDriver.performRecoveryBack",
+        attemptId: String = "",
+        screenIdentity: String = "",
+        freshEvidenceAtMs: Long = 0L
+    ): ClickResult {
         val screen = resolveCurrentScreen(allowFallbackScan = false)
+        val identity = screenIdentity.ifBlank {
+            "${screen?.packageName.orEmpty()}:${screen?.gameName.orEmpty()}"
+        }
+        fun reject(reason: String): ClickResult {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.RECOVERY_NAV_TAP,
+                decision = TouchAuditDecision.REJECTED_EXIT_GUARD,
+                reason = "blocked attemptId=${attemptId.ifBlank { "-" }} screen=$identity: $reason",
+                target = null,
+                tapX = null,
+                tapY = null,
+                screen = screen
+            )
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, reason)
+        }
+        if (isKeyboardDismissalInProgress()) {
+            return reject("keyboard dismissal in progress (owner=${keyboardDismissOwner ?: "unknown"})")
+        }
+        if (platform.hasImeWindow()) {
+            return reject("IME window visible — keyboard cleanup must handle this, not recovery navigation")
+        }
+        if (attemptId.isNotBlank() && attemptId == lastRecoveryBackAttemptId) {
+            return reject("duplicate recovery Back attempt")
+        }
+        val nowMs = platform.currentTimeMs()
+        if (freshEvidenceAtMs > 0L && lastRecoveryBackEvidenceMs > 0L &&
+            freshEvidenceAtMs <= lastRecoveryBackEvidenceMs
+        ) {
+            return reject(
+                "no fresh screen evidence after previous recovery Back (evidenceAt=$freshEvidenceAtMs lastEvidenceAt=$lastRecoveryBackEvidenceMs)"
+            )
+        }
         recordAuditEvent(
             sourceFunction = sourceFunction,
             actionType = TouchActionType.RECOVERY_NAV_TAP,
             decision = TouchAuditDecision.ACCEPTED,
-            reason = "Navigate back during automatic game reconnection",
+            reason = "Navigate back during automatic game reconnection attemptId=${attemptId.ifBlank { "-" }} screen=$identity evidenceAt=$freshEvidenceAtMs",
             target = null,
             tapX = null,
             tapY = null,
             screen = screen
         )
         val ok = platform.performGlobalBack()
+        if (ok) {
+            lastRecoveryBackAttemptId = attemptId
+            lastRecoveryBackAtMs = nowMs
+            lastRecoveryBackEvidenceMs = freshEvidenceAtMs
+        }
         recordAuditEvent(
             sourceFunction = sourceFunction,
             actionType = TouchActionType.RECOVERY_NAV_TAP,
             decision = if (ok) TouchAuditDecision.DISPATCHED else TouchAuditDecision.FAILED,
-            reason = if (ok) "Recovery GLOBAL_ACTION_BACK dispatched" else "Recovery GLOBAL_ACTION_BACK failed",
+            reason = (if (ok) "Recovery GLOBAL_ACTION_BACK dispatched" else "Recovery GLOBAL_ACTION_BACK failed") +
+                " attemptId=${attemptId.ifBlank { "-" }} screen=$identity — fresh screen evidence required before another Back",
             target = null,
             tapX = null,
             tapY = null,
@@ -2704,12 +2769,13 @@ class AutoTouchDriver(
                 }
             }
 
-            // Dismiss keyboard AT MOST ONCE per edit if it stayed open after committing.
+            // Dismiss keyboard AT MOST ONCE per edit if it stayed open after committing (shared
+            // authoritative dismissal used for ACO target edits as well as stake edits).
             if (!backDispatchedThisEdit && isImeVisibleAndTrack() && (attemptWriteOk || focusUnavailableForOcr)) {
                 delay(60L)
                 if (isImeVisibleAndTrack()) {
                     backDispatchedThisEdit = true
-                    performGlobalBack("AutoTouchDriver.editOcrFieldViaKeyboard")
+                    dismissKeyboardOnce("AutoTouchDriver.editOcrFieldViaKeyboard")
                 }
             }
 
@@ -3136,6 +3202,18 @@ class AutoTouchDriver(
         val failureReason: String? = null
     )
 
+    /** Outcome of the single authoritative keyboard-dismissal operation. */
+    data class KeyboardDismissResult(
+        val imeWasVisible: Boolean,
+        val backDispatched: Boolean,
+        val closed: Boolean,
+        val elapsedMs: Long,
+        val coalescedWith: String? = null,
+        val blockedReason: String? = null
+    ) {
+        val ok: Boolean get() = closed
+    }
+
     /**
      * Section 2.3 (f):
      * Close keyboard (GLOBAL_ACTION_BACK only if an input-method window exists),
@@ -3154,21 +3232,165 @@ class AutoTouchDriver(
         preKeyboardBetBounds = preKeyboardBetBounds
     ).scan
 
+    /**
+     * The ONE authoritative, idempotent keyboard-dismissal operation. Every keyboard cleanup in the
+     * app routes through here.
+     *
+     * Guarantees:
+     *  - dispatches GLOBAL_ACTION_BACK only when an actual IME window is visible, so keyboard cleanup
+     *    can never navigate out of the game;
+     *  - at most one Back per keyboard-open/editing event (the guarded Back cooldown is authoritative);
+     *  - no two callers dispatch Back simultaneously: concurrent requests coalesce onto the in-flight
+     *    owner and then re-observe live IME state;
+     *  - verifies the IME actually closed and reports elapsed time; a dismissal that does not close the
+     *    keyboard is reported as such instead of bursting repeated Back actions.
+     */
+    suspend fun dismissKeyboardOnce(
+        sourceFunction: String,
+        timeoutMs: Long = 500L,
+        isEditInProgress: () -> Boolean = { false }
+    ): KeyboardDismissResult {
+        val startedMs = platform.currentTimeMs()
+        if (!isImeVisibleAndTrack()) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                decision = TouchAuditDecision.SKIPPED_DEBOUNCE,
+                reason = "Back NOT dispatched: no IME window visible (caller=$sourceFunction)",
+                target = null,
+                tapX = null,
+                tapY = null,
+                screen = resolveCurrentScreen(allowFallbackScan = false)
+            )
+            return KeyboardDismissResult(
+                imeWasVisible = false,
+                backDispatched = false,
+                closed = true,
+                elapsedMs = 0L,
+                blockedReason = "IME absent"
+            )
+        }
+        val activeOwner = keyboardDismissOwner
+        if (!keyboardDismissMutex.tryLock()) {
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                decision = TouchAuditDecision.SKIPPED_DEBOUNCE,
+                reason = "Back NOT dispatched: keyboard dismissal already in progress by ${activeOwner ?: "unknown"} (caller=$sourceFunction)",
+                target = null,
+                tapX = null,
+                tapY = null,
+                screen = resolveCurrentScreen(allowFallbackScan = false)
+            )
+            val waitMs = timeoutMs.coerceAtLeast(100L) + 300L
+            withTimeoutOrNull(waitMs) {
+                keyboardDismissMutex.lock()
+                keyboardDismissMutex.unlock()
+            }
+            val closed = !isImeVisibleAndTrack()
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                decision = if (closed) TouchAuditDecision.ACCEPTED else TouchAuditDecision.FAILED,
+                reason = "Coalesced onto owner=${activeOwner ?: "unknown"} closed=$closed elapsedMs=${platform.currentTimeMs() - startedMs}",
+                target = null,
+                tapX = null,
+                tapY = null,
+                screen = resolveCurrentScreen(allowFallbackScan = false)
+            )
+            return KeyboardDismissResult(
+                imeWasVisible = true,
+                backDispatched = false,
+                closed = closed,
+                elapsedMs = platform.currentTimeMs() - startedMs,
+                coalescedWith = activeOwner,
+                blockedReason = if (closed) null else "coalesced"
+            )
+        }
+        keyboardDismissOwner = sourceFunction
+        val operationId = "kbd-${keyboardDismissSequence.incrementAndGet()}"
+        try {
+            // Another dismissal may have finished while this caller waited for ownership.
+            if (!isImeVisibleAndTrack()) {
+                recordAuditEvent(
+                    sourceFunction = sourceFunction,
+                    actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                    decision = TouchAuditDecision.SKIPPED_DEBOUNCE,
+                    reason = "op=$operationId Back NOT dispatched: IME already closed (caller=$sourceFunction)",
+                    target = null,
+                    tapX = null,
+                    tapY = null,
+                    screen = resolveCurrentScreen(allowFallbackScan = false)
+                )
+                return KeyboardDismissResult(true, false, true, platform.currentTimeMs() - startedMs, null, "IME absent")
+            }
+            if (isEditInProgress()) {
+                recordAuditEvent(
+                    sourceFunction = sourceFunction,
+                    actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                    decision = TouchAuditDecision.SKIPPED_DEBOUNCE,
+                    reason = "op=$operationId Back NOT dispatched: text entry still in progress (caller=$sourceFunction)",
+                    target = null,
+                    tapX = null,
+                    tapY = null,
+                    screen = resolveCurrentScreen(allowFallbackScan = false)
+                )
+                return KeyboardDismissResult(
+                    imeWasVisible = true,
+                    backDispatched = false,
+                    closed = false,
+                    elapsedMs = platform.currentTimeMs() - startedMs,
+                    blockedReason = "text entry in progress"
+                )
+            }
+            val back = performGlobalBack("$sourceFunction[$operationId]")
+            val backDispatched = back.outcome == ClickOutcome.CLICKED_NODE
+            val effectiveTimeoutMs = timeoutMs.coerceAtLeast(120L)
+            val deadline = platform.currentTimeMs() + effectiveTimeoutMs
+            var pollsLeft = (effectiveTimeoutMs / 20L).toInt() + 4
+            while (pollsLeft > 0 && isImeVisibleAndTrack() && platform.currentTimeMs() < deadline) {
+                pollsLeft--
+                delay(20L)
+            }
+            val closed = !isImeVisibleAndTrack()
+            val elapsedMs = platform.currentTimeMs() - startedMs
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                decision = if (closed) TouchAuditDecision.ACCEPTED else TouchAuditDecision.FAILED,
+                reason = "op=$operationId caller=$sourceFunction backDispatched=$backDispatched closed=$closed elapsedMs=$elapsedMs detail=${back.reason}",
+                target = null,
+                tapX = null,
+                tapY = null,
+                screen = resolveCurrentScreen(allowFallbackScan = false)
+            )
+            return KeyboardDismissResult(
+                imeWasVisible = true,
+                backDispatched = backDispatched,
+                closed = closed,
+                elapsedMs = elapsedMs,
+                blockedReason = if (backDispatched) null else back.reason
+            )
+        } finally {
+            keyboardDismissOwner = null
+            keyboardDismissMutex.unlock()
+        }
+    }
+
+    /** True while a keyboard dismissal is mid-flight; recovery navigation must never overlap it. */
+    fun isKeyboardDismissalInProgress(): Boolean =
+        keyboardDismissOwner != null || keyboardDismissMutex.isLocked
+
     suspend fun ensureImeDismissed(
         timeoutMs: Long = 500L,
         maxAttempts: Int = 1
     ): Boolean {
-        if (!isImeVisibleAndTrack()) return true
-        val deadline = platform.currentTimeMs() + timeoutMs.coerceAtLeast(100L)
-        if (maxAttempts > 0) {
-            // Dispatch at most ONE guarded Back per keyboard-close cycle to avoid racing the close animation
-            // and accidentally sending a second Back to the game/browser after the IME closes.
-            performGlobalBack("AutoTouchDriver.ensureImeDismissed")
-        }
-        while (isImeVisibleAndTrack() && platform.currentTimeMs() < deadline) {
-            delay(20L)
-        }
-        return !isImeVisibleAndTrack()
+        // maxAttempts is retained for source compatibility: the guarded Back policy itself allows at
+        // most one Back per keyboard-open event, so repeated attempts can never burst.
+        return dismissKeyboardOnce(
+            sourceFunction = "AutoTouchDriver.ensureImeDismissed",
+            timeoutMs = timeoutMs
+        ).closed
     }
 
     suspend fun closeKeyboardAndWaitLayoutSettleDetailed(
@@ -3183,8 +3405,11 @@ class AutoTouchDriver(
         }
         var backDispatchedForSettle = false
         if (isImeVisibleAndTrack()) {
-            performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
-            backDispatchedForSettle = true
+            val dismiss = dismissKeyboardOnce(
+                sourceFunction = "AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed",
+                timeoutMs = minOf(timeoutMs, 400L).coerceAtLeast(120L)
+            )
+            backDispatchedForSettle = dismiss.backDispatched
         }
         val effectivePollDelayMs = minOf(settleIntervalMs.coerceAtLeast(8L), 15L)
         val deadline = platform.currentTimeMs() + timeoutMs
@@ -3212,9 +3437,14 @@ class AutoTouchDriver(
             // Always consult live IME window state rather than potentially stale scan.hasImeWindow.
             val imeStillOpen = isImeVisibleAndTrack()
             if (imeStillOpen) {
-                if (!backDispatchedForSettle) {
-                    performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
-                    backDispatchedForSettle = true
+                // One Back per keyboard event: only retry after the IME has been observed closed since
+                // the previous Back (fresh evidence), never merely because this scan loop is running.
+                if (!backDispatchedForSettle && imeClosedSinceLastBack) {
+                    val retry = dismissKeyboardOnce(
+                        sourceFunction = "AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed.retry",
+                        timeoutMs = 200L
+                    )
+                    backDispatchedForSettle = retry.backDispatched
                 }
                 if (platform.currentTimeMs() >= deadline) {
                     return LayoutSettleResult(

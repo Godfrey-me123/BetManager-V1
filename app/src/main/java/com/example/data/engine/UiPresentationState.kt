@@ -75,18 +75,21 @@ object UiPresentationMapper {
                 shortReason = "Disabled"
             )
         }
-        val targetVal = verifiedTarget ?: requestedTarget
-        val targetLabel = targetVal?.let { "${AutoCashOutEnforcer.formatTarget(it)}×" }
+        val targetsAgree = requestedTarget != null && verifiedTarget != null &&
+            AutoCashOutEnforcer.targetsMatch(verifiedTarget, requestedTarget)
 
-        val isReady = (status == AutoCashOutConfigStatus.READY ||
-            status == AutoCashOutConfigStatus.TARGET_VERIFIED) &&
-            switchState == SwitchState.ON
+        // READY requires fresh verification: switch detected ON *and* a verified numeric target equal to
+        // the requested target. The user's setting (enabled=true), a detected switch alone, or an
+        // intermediate TARGET_VERIFIED state must never render as Ready.
+        val isReady = status == AutoCashOutConfigStatus.READY &&
+            switchState == SwitchState.ON &&
+            targetsAgree
         if (isReady) {
-            val chip = if (targetLabel != null) "Ready $targetLabel" else "Ready"
+            val readyLabel = "${AutoCashOutEnforcer.formatTarget(verifiedTarget!!)}×"
             return AcoChipPresentation(
                 state = AcoChipState.READY,
-                chipText = chip,
-                shortReason = if (targetLabel != null) "Verified at $targetLabel" else "Verified ON"
+                chipText = "Ready $readyLabel",
+                shortReason = "Verified ON at $readyLabel"
             )
         }
 
@@ -129,7 +132,13 @@ object UiPresentationMapper {
             AutoCashOutConfigStatus.CONFIGURING,
             AutoCashOutConfigStatus.SWITCH_ENABLED,
             AutoCashOutConfigStatus.ENABLED -> "Enabling switch…"
-            AutoCashOutConfigStatus.VERIFYING -> "Verifying target…"
+            AutoCashOutConfigStatus.VERIFYING,
+            AutoCashOutConfigStatus.TARGET_VERIFIED -> "Verifying target…"
+            AutoCashOutConfigStatus.READY -> if (switchState == SwitchState.ON) {
+                "Target not verified yet"
+            } else {
+                "Switch state unreadable — verifying"
+            }
             AutoCashOutConfigStatus.SCAN_REQUIRED,
             AutoCashOutConfigStatus.NOT_DETECTED -> "Checking game controls…"
             else -> "Setting up…"

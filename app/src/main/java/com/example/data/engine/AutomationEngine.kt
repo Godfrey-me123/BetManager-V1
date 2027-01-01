@@ -202,6 +202,11 @@ data class EngineUiState(
     val gameAutoCashOutStatus: AutoCashOutConfigStatus = AutoCashOutConfigStatus.NOT_DETECTED,
     val gameAutoCashOutVerifiedTarget: Double? = null,
     val gameAutoCashOutRequestedTarget: Double? = null,
+    /**
+     * True only when a fresh scan proved the game's switch is ON and its numeric target equals the
+     * requested target for the current session generation. Never derived from the user's setting.
+     */
+    val gameAutoCashOutVerifiedReady: Boolean = false,
     val gameAutoCashOutMessage: String? = null,
     val gameAutoCashOutWarning: String? = null,
     val gameAutoCashOutSource: String = "NONE",
@@ -250,6 +255,21 @@ class AutomationEngine(
     private var consecutiveMonitorGameAbsentScans: Int = 0
     @Volatile
     private var lastAutoCashOutConfigAttemptMs: Long = 0L
+
+    /** Persistent-monitor state: suspended means "game temporarily absent", never "monitor stopped". */
+    @Volatile
+    private var acoMonitorSuspended: Boolean = false
+    @Volatile
+    private var acoMonitorSuspendedSinceMs: Long = 0L
+    @Volatile
+    private var acoMonitorSessionGeneration: Long = 0L
+    @Volatile
+    private var acoMonitorOperationId: String = ""
+    private val acoSetupAttemptCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    fun isAcoMonitorSuspended(): Boolean = acoMonitorSuspended
+
+    fun currentAcoMonitorOperationId(): String = acoMonitorOperationId
 
     fun saveAutoCashOutControlRoi(
         controlId: com.example.service.ControlId,
@@ -588,6 +608,7 @@ class AutomationEngine(
             it.copy(
                 gameAutoCashOutStatus = nextStatus,
                 gameAutoCashOutVerifiedTarget = null,
+                gameAutoCashOutVerifiedReady = false,
                 gameAutoCashOutSessionGeneration = newGen
             )
         }
@@ -1771,6 +1792,7 @@ class AutomationEngine(
                             gameAutoCashOutEnabled = config.gameAutoCashOutEnabled,
                             gameAutoCashOutStatus = if (config.gameAutoCashOutEnabled) AutoCashOutConfigStatus.SCAN_REQUIRED else AutoCashOutConfigStatus.NOT_DETECTED,
                             gameAutoCashOutVerifiedTarget = if (config.gameAutoCashOutEnabled) null else it.gameAutoCashOutVerifiedTarget,
+                            gameAutoCashOutVerifiedReady = false,
                             gameAutoCashOutRequestedTarget = if (config.gameAutoCashOutEnabled) config.gameAutoCashOutTarget else null
                         )
                     }
@@ -2579,6 +2601,8 @@ class AutomationEngine(
                 isHeartbeatActive = false,
                 isPausedReconnecting = false,
                 handAutoBetEnabled = false,
+                gameAutoCashOutVerifiedReady = false,
+                gameAutoCashOutVerifiedTarget = null,
                 monitorStatusLabel = "Paused",
                 statusLine = "Stopped: $reason",
                 handState = if (activeBet != null) FloatingHandState.LOCKED else FloatingHandState.WAITING,
@@ -5173,6 +5197,10 @@ class AutomationEngine(
                 gameAutoCashOutTarget = acoSnap.verifiedTarget ?: map.autoCashOutTarget,
                 gameAutoCashOutStatus = acoSnap.status,
                 gameAutoCashOutVerifiedTarget = if (acoSnap.status == AutoCashOutConfigStatus.READY) acoSnap.verifiedTarget else null,
+                gameAutoCashOutVerifiedReady = acoSnap.status == AutoCashOutConfigStatus.READY &&
+                    acoSnap.detectedState == SwitchState.ON &&
+                    AutoCashOutEnforcer.targetsMatch(acoSnap.verifiedTarget, config.gameAutoCashOutTarget) &&
+                    acoSnap.sessionGeneration == currentSessionGenForScan,
                 gameAutoCashOutRequestedTarget = acoSnap.requestedTarget,
                 gameAutoCashOutMessage = acoSnap.lastResultMessage,
                 gameAutoCashOutWarning = acoSnap.warningMessage,
@@ -5211,15 +5239,21 @@ class AutomationEngine(
                     } else {
                         AutoCashOutConfigStatus.NOT_DETECTED
                     },
-                    gameAutoCashOutVerifiedTarget = null
+                    gameAutoCashOutVerifiedTarget = null,
+                    gameAutoCashOutVerifiedReady = false
                 )
             }
         }
 
         if (map.gameWindowFound && config.gameAutoCashOutEnabled) {
             consecutiveMonitorGameAbsentScans = 0
+            // Single idempotent owner: restart the persistent monitor whenever the game is visible again
+            // (game returned, service reconnected, session returned, or app resumed).
+            ensureAcoMonitorRunning()
             val acoVerifiedNow = acoSnap.status == AutoCashOutConfigStatus.READY &&
                 AutoCashOutEnforcer.targetsMatch(acoSnap.verifiedTarget, config.gameAutoCashOutTarget) &&
+                acoSnap.detectedState == SwitchState.ON &&
+                acoSnap.sessionGeneration == currentSessionGenForScan &&
                 recoveryEval?.justRecoveredGame != true
             if (currentlyRunning && effectiveGameValid) {
                 scheduler?.setMode(ScanMode.LIVE)
@@ -5243,12 +5277,12 @@ class AutomationEngine(
         } else if (!config.gameAutoCashOutEnabled) {
             scheduler?.setMode(ScanMode.LIVE)
             acoPriorityRequested.set(false)
-            stopAcoMonitor("Game Auto Cash Out disabled")
+            stopAcoMonitor("Game Auto Cash Out disabled in settings")
         } else if (!map.gameWindowFound && !map.treeEmpty) {
             consecutiveMonitorGameAbsentScans++
-            if (consecutiveMonitorGameAbsentScans >= 2 && !hasActiveRecoveryFlow()) {
-                stopAcoMonitor("Game UI genuinely absent")
-            }
+            // Keep monitoring ownership even with no game on screen; only configuration is paused.
+            ensureAcoMonitorRunning()
+            suspendAcoMonitorForMissingGame(consecutiveMonitorGameAbsentScans)
         }
 
         if (currentlyRunning && !sessionIntentionallyStopped && map.gameWindowFound && effectiveGameValid) {
@@ -5779,6 +5813,10 @@ class AutomationEngine(
                     cancelActivePreEdit()
                     autoCashOutConfigJob?.cancel()
                     autoCashOutConfigJob = null
+                    // ACO ownership survives a missing game; only its configuration attempts pause.
+                    if (_state.value.gameAutoCashOutEnabled && !sessionIntentionallyStopped && !repository.isAppExited()) {
+                        ensureAcoMonitorRunning()
+                    }
                 } else {
                     if (_state.value.gameAutoCashOutEnabled && map.gameWindowFound &&
                         !sessionIntentionallyStopped && !repository.isAppExited()
@@ -5803,13 +5841,30 @@ class AutomationEngine(
         }
     }
 
+    /**
+     * Exactly one authoritative ACO monitoring owner per engine session.
+     *
+     * The owner is persistent: a temporarily missing game only *suspends* configuration attempts,
+     * it never terminates the monitor, so ACO resumes on its own when the game returns, the
+     * accessibility service reconnects, the session returns, or the app resumes. There is no
+     * retry/attempt ceiling. The monitor is only stopped when ACO is disabled, the user
+     * explicitly stops/exits the session, or accessibility is genuinely unavailable.
+     */
     private fun ensureAcoMonitorRunning() {
         if (isTestCoroutineScope()) return
         if (sessionIntentionallyStopped || repository.isAppExited()) return
         if (driver == null || scheduler == null) return
         if (acoMonitorJob?.isActive == true) return
+        acoMonitorSessionGeneration = preparationSessionGeneration.get()
+        acoMonitorOperationId = "aco-${acoMonitorSessionGeneration}-${System.currentTimeMillis()}"
+        acoMonitorSuspended = false
+        val operationId = acoMonitorOperationId
         acoMonitorJob = scope.launch {
-            repository.log(LogCategory.STAKE, "ACO_MONITOR_STARTED", "intervalMs=$ACO_MONITOR_INTERVAL_MS")
+            repository.log(
+                LogCategory.STAKE,
+                "ACO_MONITOR_STARTED",
+                "op=$operationId gen=$acoMonitorSessionGeneration intervalMs=$ACO_MONITOR_INTERVAL_MS — persistent Auto Cash Out monitor"
+            )
             try {
                 while (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isActive == true &&
                     !sessionIntentionallyStopped &&
@@ -5822,12 +5877,22 @@ class AutomationEngine(
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        repository.log(LogCategory.ERROR, "ACO monitor scan error (continuing)", e.message ?: e::class.java.simpleName)
+                        repository.log(
+                            LogCategory.ERROR,
+                            "ACO monitor scan error (continuing)",
+                            "op=$operationId ${e.message ?: e::class.java.simpleName}"
+                        )
                     }
-                    kotlinx.coroutines.delay(ACO_MONITOR_INTERVAL_MS)
+                    kotlinx.coroutines.delay(
+                        if (acoMonitorSuspended) ACO_MONITOR_SUSPENDED_RETRY_MS else ACO_MONITOR_INTERVAL_MS
+                    )
                 }
             } finally {
-                repository.log(LogCategory.STAKE, "ACO_MONITOR_STOPPED", "reason=lifecycle_ended")
+                repository.log(
+                    LogCategory.STAKE,
+                    "ACO_MONITOR_STOPPED",
+                    "op=$operationId reason=lifecycle_ended suspended=$acoMonitorSuspended gen=$acoMonitorSessionGeneration"
+                )
             }
         }
     }
@@ -5836,15 +5901,84 @@ class AutomationEngine(
         val job = acoMonitorJob
         acoMonitorJob = null
         consecutiveMonitorGameAbsentScans = 0
+        val operationId = acoMonitorOperationId
+        val wasSuspended = acoMonitorSuspended
+        acoMonitorSuspended = false
+        acoMonitorSuspendedSinceMs = 0L
         if (job?.isActive == true) {
             job.cancel()
             scope.launch {
-                repository.log(LogCategory.STAKE, "ACO_MONITOR_STOPPED", "reason=$reason")
+                repository.log(
+                    LogCategory.STAKE,
+                    "ACO_MONITOR_STOPPED",
+                    "op=$operationId reason=$reason suspended=$wasSuspended gen=$acoMonitorSessionGeneration"
+                )
+            }
+        } else {
+            scope.launch {
+                repository.log(
+                    LogCategory.STAKE,
+                    "ACO_MONITOR_STOP_SKIPPED",
+                    "op=$operationId reason=$reason (no active monitor job)"
+                )
             }
         }
     }
 
+    /**
+     * Game temporarily absent: suspend ACO configuration attempts but keep the monitor alive so the
+     * game's return is detected automatically. No retry/attempt ceiling is applied.
+     */
+    private suspend fun suspendAcoMonitorForMissingGame(absentScans: Int) {
+        if (!acoMonitorSuspended) {
+            acoMonitorSuspended = true
+            acoMonitorSuspendedSinceMs = System.currentTimeMillis()
+            autoCashOutManager.invalidate(
+                "Game temporarily unavailable — Auto Cash Out setup suspended until the game returns",
+                clearSessionFallback = true
+            )
+            _state.update {
+                it.copy(
+                    gameAutoCashOutStatus = AutoCashOutConfigStatus.SCAN_REQUIRED,
+                    gameAutoCashOutVerifiedTarget = null,
+                    gameAutoCashOutVerifiedReady = false,
+                    gameAutoCashOutMessage = "Game not visible — waiting for the game to return before verifying Auto Cash Out",
+                    gameAutoCashOutWarning = null
+                )
+            }
+            repository.log(
+                LogCategory.STAKE,
+                "ACO_MONITOR_SUSPENDED",
+                "op=$acoMonitorOperationId reason=game_absent absentScans=$absentScans retryMs=$ACO_MONITOR_SUSPENDED_RETRY_MS — monitor stays alive, configuration paused"
+            )
+        } else if (absentScans % 5 == 0) {
+            repository.log(
+                LogCategory.STAKE,
+                "ACO_MONITOR_WAITING",
+                "op=$acoMonitorOperationId reason=game_still_absent absentScans=$absentScans suspendedForMs=${System.currentTimeMillis() - acoMonitorSuspendedSinceMs} retryMs=$ACO_MONITOR_SUSPENDED_RETRY_MS"
+            )
+        }
+    }
+
     suspend fun runAcoMonitorIterationForTest(): Boolean = runAcoMonitorIteration()
+
+    /**
+     * Test-only seam: runs one proactive stake pre-edit pass with the given scan and reports whether
+     * the IME ended closed. Lets regression tests exercise the real pre-edit path deterministically,
+     * including when no strategy pattern has qualified.
+     */
+    suspend fun runProactiveStakePreEditForTest(map: ScreenMap): Boolean {
+        val cfg = repository.getConfig()
+        maybePreEditStake(
+            map = map,
+            config = cfg,
+            currentScreenGameId = lastActiveObservedGameId ?: map.gameName.ifBlank { "Aviator" },
+            betButtonLooksClean = true,
+            calibratedTarget = map.betButton?.bounds,
+            nowMs = System.currentTimeMillis()
+        )
+        return driver?.hasImeWindow() != true
+    }
 
     private suspend fun runAcoMonitorIteration(): Boolean {
         if (sessionIntentionallyStopped || repository.isAppExited()) return false
@@ -5867,14 +6001,23 @@ class AutomationEngine(
             liveMap.autoTabButton == null && liveMap.autoCashOutSwitchTarget == null
         ) {
             consecutiveMonitorGameAbsentScans++
-            if (consecutiveMonitorGameAbsentScans >= 2 && !hasActiveRecoveryFlow()) {
-                repository.log(LogCategory.STAKE, "ACO_MONITOR_SCAN", "Game UI absent (${consecutiveMonitorGameAbsentScans}x) — suspending monitor")
-                stopAcoMonitor("Game UI genuinely absent")
-            }
+            // Suspend, never stop: the monitor must survive temporary absence and resume by itself.
+            suspendAcoMonitorForMissingGame(consecutiveMonitorGameAbsentScans)
             return false
         }
         consecutiveMonitorGameAbsentScans = 0
+        if (acoMonitorSuspended) {
+            val suspendedForMs = (System.currentTimeMillis() - acoMonitorSuspendedSinceMs).coerceAtLeast(0L)
+            acoMonitorSuspended = false
+            repository.log(
+                LogCategory.STAKE,
+                "ACO_MONITOR_RESUMED",
+                "op=$acoMonitorOperationId reason=game_visible game=${liveMap.gameName.ifBlank { liveMap.packageName }} " +
+                    "suspendedForMs=$suspendedForMs — Auto Cash Out setup resumes automatically"
+            )
+        }
         val currentGen = preparationSessionGeneration.get()
+        acoMonitorSessionGeneration = currentGen
         val check = autoCashOutManager.evaluateLiveScan(
             config = liveCfg,
             scan = liveMap,
@@ -5887,13 +6030,21 @@ class AutomationEngine(
             sessionGeneration = currentGen
         )
         val snap = check.snapshot
+        val targetOk = AutoCashOutEnforcer.targetsMatch(snap.verifiedTarget, liveCfg.gameAutoCashOutTarget)
+        // READY is only ever reported from this fresh scan: switch ON + numeric target equal to the
+        // requested target + current session generation. config.gameAutoCashOutEnabled alone is never proof.
+        val verifiedReadyNow = snap.status == AutoCashOutConfigStatus.READY &&
+            snap.detectedState == SwitchState.ON &&
+            targetOk &&
+            snap.sessionGeneration == currentGen
         _state.update {
             it.copy(
                 gameAutoCashOutEnabled = true,
                 gameAutoCashOutState = snap.detectedState,
                 gameAutoCashOutTarget = snap.verifiedTarget ?: liveMap.autoCashOutTarget,
                 gameAutoCashOutStatus = snap.status,
-                gameAutoCashOutVerifiedTarget = if (snap.status == AutoCashOutConfigStatus.READY) snap.verifiedTarget else null,
+                gameAutoCashOutVerifiedTarget = if (verifiedReadyNow) snap.verifiedTarget else null,
+                gameAutoCashOutVerifiedReady = verifiedReadyNow,
                 gameAutoCashOutRequestedTarget = liveCfg.gameAutoCashOutTarget,
                 gameAutoCashOutMessage = snap.lastResultMessage,
                 gameAutoCashOutWarning = snap.warningMessage,
@@ -5902,13 +6053,13 @@ class AutomationEngine(
                 gameAutoCashOutSessionGeneration = snap.sessionGeneration
             )
         }
-        val targetOk = AutoCashOutEnforcer.targetsMatch(snap.verifiedTarget, liveCfg.gameAutoCashOutTarget)
-        if (snap.status == AutoCashOutConfigStatus.READY && snap.detectedState == SwitchState.ON && targetOk) {
+        if (verifiedReadyNow) {
             acoPriorityRequested.set(false)
             repository.log(
                 LogCategory.STAKE,
                 "ACO_MONITOR_SCAN",
-                "switch=ON target=${snap.verifiedTarget}x status=READY (no rewrite needed)"
+                "op=$acoMonitorOperationId gen=$currentGen switch=ON requested=${liveCfg.gameAutoCashOutTarget}x " +
+                    "actual=${snap.verifiedTarget}x status=READY source=${snap.evidenceSource} — fresh verification, no rewrite/toggle needed"
             )
             return true
         }
@@ -5917,7 +6068,10 @@ class AutomationEngine(
         repository.log(
             LogCategory.STAKE,
             "ACO_MONITOR_SCAN",
-            "switch=${snap.detectedState} target=${liveMap.autoCashOutTarget ?: "null"} status=${snap.status} req=${liveCfg.gameAutoCashOutTarget}x reason=${snap.lastResultMessage} nextRetryMs=$ACO_MONITOR_INTERVAL_MS"
+            "op=$acoMonitorOperationId gen=$currentGen switch=${snap.detectedState} " +
+                "requested=${liveCfg.gameAutoCashOutTarget}x actual=${liveMap.autoCashOutTarget ?: "unreadable"} " +
+                "verifiedTarget=${snap.verifiedTarget ?: "null"} status=${snap.status} reason=${snap.lastResultMessage} " +
+                "nextRetryMs=$ACO_MONITOR_INTERVAL_MS"
         )
         if (isBetActionPending || isBetExecutionQueuedOrRunning || isCashOutActionPending) {
             repository.log(
@@ -5930,6 +6084,14 @@ class AutomationEngine(
         if (autoCashOutConfigJob?.isActive == true && activeAutoCashOutJobGeneration == currentGen) {
             return false
         }
+        val setupAttempt = acoSetupAttemptCounter.incrementAndGet()
+        repository.log(
+            LogCategory.STAKE,
+            "ACO_SETUP_ATTEMPT",
+            "op=$acoMonitorOperationId attempt=$setupAttempt gen=$currentGen switch=${snap.detectedState} " +
+                "requested=${liveCfg.gameAutoCashOutTarget}x actual=${liveMap.autoCashOutTarget ?: "unreadable"} " +
+                "trigger=monitor"
+        )
         val outcome = verifyAndConfigureAutoCashOutWithOutcome(
             knownConfig = liveCfg,
             preferredBounds = scanBounds ?: liveMap.betButton?.bounds,
@@ -5937,6 +6099,14 @@ class AutomationEngine(
             initialMap = liveMap,
             yieldToBet = _state.value.isRunning,
             expectedSessionGeneration = currentGen
+        )
+        repository.log(
+            LogCategory.STAKE,
+            "ACO_SETUP_RESULT",
+            "op=$acoMonitorOperationId attempt=$setupAttempt gen=$currentGen result=$outcome " +
+                "switch=${_state.value.gameAutoCashOutState} requested=${liveCfg.gameAutoCashOutTarget}x " +
+                "actual=${_state.value.gameAutoCashOutTarget ?: "unreadable"} verified=${_state.value.gameAutoCashOutVerifiedTarget ?: "null"} " +
+                "verifiedReady=${_state.value.gameAutoCashOutVerifiedReady} status=${_state.value.gameAutoCashOutStatus}"
         )
         if (outcome == AcoConfigAttemptOutcome.READY) {
             acoPriorityRequested.set(false)
@@ -6029,6 +6199,14 @@ class AutomationEngine(
                     }
                     scheduler?.setMode(if (_state.value.isRunning) ScanMode.LIVE else ScanMode.SETUP)
                     lastAutoCashOutConfigAttemptMs = System.currentTimeMillis()
+                    val setupAttempt = acoSetupAttemptCounter.incrementAndGet()
+                    repository.log(
+                        LogCategory.STAKE,
+                        "ACO_SETUP_ATTEMPT",
+                        "op=$acoMonitorOperationId attempt=$setupAttempt gen=$jobSessionGen " +
+                            "switch=${_state.value.gameAutoCashOutState} requested=${liveCfg.gameAutoCashOutTarget}x " +
+                            "actual=${_state.value.gameAutoCashOutTarget ?: "unreadable"} trigger=proactive"
+                    )
                     val outcome = verifyAndConfigureAutoCashOutWithOutcome(
                         knownConfig = liveCfg,
                         preferredBounds = preferredBounds ?: activeTargetBounds(),
@@ -6043,6 +6221,15 @@ class AutomationEngine(
                         continue
                     }
                     attempt++
+                    repository.log(
+                        LogCategory.STAKE,
+                        "ACO_SETUP_RESULT",
+                        "op=$acoMonitorOperationId attempt=$setupAttempt gen=$jobSessionGen result=$outcome " +
+                            "switch=${_state.value.gameAutoCashOutState} requested=${liveCfg.gameAutoCashOutTarget}x " +
+                            "actual=${_state.value.gameAutoCashOutTarget ?: "unreadable"} " +
+                            "verified=${_state.value.gameAutoCashOutVerifiedTarget ?: "null"} " +
+                            "verifiedReady=${_state.value.gameAutoCashOutVerifiedReady} status=${_state.value.gameAutoCashOutStatus}"
+                    )
                     if (outcome == AcoConfigAttemptOutcome.READY ||
                         (_state.value.gameAutoCashOutStatus == AutoCashOutConfigStatus.READY &&
                             _state.value.gameAutoCashOutSessionGeneration == jobSessionGen)
@@ -6295,6 +6482,10 @@ class AutomationEngine(
                     gameAutoCashOutTarget = snap.verifiedTarget ?: it.gameAutoCashOutTarget,
                     gameAutoCashOutStatus = snap.status,
                     gameAutoCashOutVerifiedTarget = if (snap.status == AutoCashOutConfigStatus.READY) snap.verifiedTarget else null,
+                    gameAutoCashOutVerifiedReady = snap.status == AutoCashOutConfigStatus.READY &&
+                        snap.detectedState == SwitchState.ON &&
+                        AutoCashOutEnforcer.targetsMatch(snap.verifiedTarget, cfg.gameAutoCashOutTarget) &&
+                        snap.sessionGeneration == sessionGeneration,
                     gameAutoCashOutRequestedTarget = snap.requestedTarget,
                     gameAutoCashOutMessage = snap.lastResultMessage,
                     gameAutoCashOutWarning = snap.warningMessage,
@@ -6459,11 +6650,22 @@ class AutomationEngine(
                     ok
                 }
                 is RecoveryActionPlan.NavigateBack -> {
-                    val ok = driver?.performRecoveryBack("AutomationEngine.attemptGameReconnectionStep")?.isProceedable == true
+                    // Recovery navigation carries a unique attempt id plus the screen/session identity and
+                    // the timestamp of the scan evidence behind it, so a second Back can only be dispatched
+                    // after fresh evidence post-dates the previous one.
+                    val attemptId = "reconnect-${snap.gameId.ifBlank { currentMap.packageName }}-$nextAttempts"
+                    val backResult = driver?.performRecoveryBack(
+                        sourceFunction = "AutomationEngine.attemptGameReconnectionStep",
+                        attemptId = attemptId,
+                        screenIdentity = "${currentMap.packageName}:${currentMap.gameName}",
+                        freshEvidenceAtMs = currentMap.timestampMs
+                    )
+                    val ok = backResult?.isProceedable == true
                     repository.log(
                         LogCategory.DETECTION,
                         "Auto-reconnect back (#$nextAttempts): ${plan.reason}",
-                        "dispatched=$ok"
+                        "attemptId=$attemptId screen=${currentMap.packageName}:${currentMap.gameName} " +
+                            "evidenceAtMs=${currentMap.timestampMs} dispatched=$ok detail=${backResult?.reason ?: "no driver"}"
                     )
                     ok
                 }
@@ -6980,33 +7182,25 @@ class AutomationEngine(
                     return@withLock
                 }
                 var imeDismissedCleanly = !currentDriver.hasImeWindow()
-                if (syncResult.success && syncResult.usedTouchTap && currentDriver.hasImeWindow()) {
-                    val preImeBounds = if (!map.hasImeWindow) (map.betButton?.bounds ?: calibratedTarget) else null
-                    val settleRes = currentDriver.closeKeyboardAndWaitLayoutSettleDetailed(
-                        settleIntervalMs = 20L,
-                        timeoutMs = 500L,
-                        preferredBetPanelBounds = preferredPanelBounds,
-                        preKeyboardBetBounds = preImeBounds,
-                        shouldYield = shouldYieldNow
+                if (syncResult.success && currentDriver.hasImeWindow()) {
+                    // Dismiss promptly after EVERY successful stake edit — accessibility, touch, or any
+                    // other supported input method — even when no strategy pattern has qualified yet.
+                    // Never waits for pattern detection, a betting signal, or a future bet request, and
+                    // never repeats Back: the single authoritative dismissal dispatches at most one.
+                    val dismissResult = currentDriver.dismissKeyboardOnce(
+                        sourceFunction = "AutomationEngine.maybePreEditStake",
+                        timeoutMs = 450L
                     )
-                    val settledField = settleRes.scan?.stakeField
-                    val settledVal = settledField?.primaryText()?.let { AccessibilityController.parseNumericValue(it) }
-                    imeDismissedCleanly = settleRes.scan != null &&
-                        !currentDriver.hasImeWindow() &&
-                        settledVal != null &&
-                        kotlin.math.abs(settledVal - desiredStake) <= config.stakeTolerance
-                    if (imeDismissedCleanly && !shouldHardInvalidatePreEdit()) {
-                        currentDriver.recordVerifiedPreparedStake(
-                            value = settledVal!!,
-                            text = settledField!!.primaryText(),
-                            formattedStake = formattedStake,
-                            fieldTarget = settledField,
-                            progressionVersion = capturedAuthVersion,
-                            gameId = currentScreenGameId,
-                            packageName = settleRes.scan.packageName.ifBlank { map.packageName },
-                            sessionGeneration = sessionGen
-                        )
-                    } else {
+                    imeDismissedCleanly = dismissResult.closed && !currentDriver.hasImeWindow()
+                    repository.log(
+                        LogCategory.DETECTION,
+                        "Stake edit keyboard dismissal",
+                        "stake=${StakeCalculator.formatStake(desiredStake)} caller=AutomationEngine.maybePreEditStake " +
+                            "usedTouchTap=${syncResult.usedTouchTap} backDispatched=${dismissResult.backDispatched} " +
+                            "closed=${dismissResult.closed} elapsedMs=${dismissResult.elapsedMs} " +
+                            "coalesced=${dismissResult.coalescedWith ?: "none"}"
+                    )
+                    if (!imeDismissedCleanly) {
                         lastPreEditKey = null
                         lastPreEditAtMs = 0L
                         lastPreEditSucceeded = false
@@ -10290,6 +10484,7 @@ class AutomationEngine(
         private const val MAX_TIMED_CASHOUT_TOTAL_CLICK_FAILURES = 8
         private const val TIMED_CASHOUT_EXPIRY_RETRY_DELAY_MS = 120L
         private const val ACO_MONITOR_INTERVAL_MS = 2_000L
+        private const val ACO_MONITOR_SUSPENDED_RETRY_MS = 2_500L
         private const val ACO_PRIORITY_WAIT_TIMEOUT_MS = 3_000L
 
         private fun createDefaultScope(): CoroutineScope {
