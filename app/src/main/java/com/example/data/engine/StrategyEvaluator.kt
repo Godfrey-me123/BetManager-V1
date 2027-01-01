@@ -1101,11 +1101,10 @@ object StrategyEvaluator {
                 val req = targetColors.size
                 val dir = strategy.colorMatchDirection
                 fun sampleMatchesColor(sample: LiveCrashSample, idx: Int): Boolean {
-                    val sampleCat = if (sample.colorCategory != CrashColorCategory.Other) {
-                        sample.colorCategory
-                    } else {
-                        ColorClassifier.fallbackCategoryForMultiplier(sample.multiplier)
-                    }
+                    val sampleCat = ColorClassifier.resolveEffectiveCategory(
+                        sample.colorCategory,
+                        sample.multiplier
+                    )
                     val catOk = targetColors[idx]?.let { sampleCat == it } ?: true
                     val expectedHex = hexFilters.getOrNull(idx)?.trim().orEmpty()
                     val hexOk = expectedHex.isBlank() ||

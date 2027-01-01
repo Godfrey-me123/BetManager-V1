@@ -20,6 +20,7 @@ import com.example.data.model.StrategyConfig
 import com.example.data.model.StrategyRule
 import com.example.data.model.StrategyRuleType
 import com.example.data.model.TargetObservationCycleEntity
+import com.example.diagnostics.PatternDiagnostics
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -39,7 +40,7 @@ import kotlinx.coroutines.launch
         MultiplierRecord::class,
         TargetObservationCycleEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -47,6 +48,8 @@ abstract class BetManagerDatabase : RoomDatabase() {
     abstract fun betManagerDao(): BetManagerDao
 
     companion object {
+        private const val COMPONENT = "BetManagerDatabase"
+
         @Volatile
         private var INSTANCE: BetManagerDatabase? = null
 
@@ -126,6 +129,19 @@ abstract class BetManagerDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE custom_pattern_strategies ADD COLUMN isDefaultGenerated INTEGER NOT NULL DEFAULT 0"
+                )
+                // Preserve the identity of default rows written by builds that encoded it in user-visible text.
+                db.execSQL(
+                    "UPDATE custom_pattern_strategies SET isDefaultGenerated = 1 " +
+                        "WHERE customMessage LIKE '%${CustomPatternStrategy.DEFAULT_PATTERN_ONLY_MARKER}%'"
+                )
+            }
+        }
+
         fun getInstance(context: Context): BetManagerDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -133,7 +149,15 @@ abstract class BetManagerDatabase : RoomDatabase() {
                     BetManagerDatabase::class.java,
                     "betmanager_db"
                 )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+                    .addMigrations(
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8,
+                        MIGRATION_8_9,
+                        MIGRATION_9_10
+                    )
                     .fallbackToDestructiveMigration()
                     .fallbackToDestructiveMigrationOnDowngrade()
                     .build()
@@ -149,6 +173,7 @@ abstract class BetManagerDatabase : RoomDatabase() {
                         }
                         CoroutineScope(Dispatchers.IO + dbInitHandler).launch {
                             seedDefaultsIfNeeded(db.betManagerDao())
+                            resetTransientDetectionStateOnStartup(db.betManagerDao())
                         }
                     }
             }
@@ -172,24 +197,110 @@ abstract class BetManagerDatabase : RoomDatabase() {
             seedDefaultPatternStrategiesIfNeeded(dao)
         }
 
-        /**
-         * Seeds the two default non-wagering pattern recognition definitions ONLY when no valid
-         * user-created strategies exist. Never overwrites, deletes, or duplicates strategies.
-         */
-        suspend fun seedDefaultPatternStrategiesIfNeeded(dao: BetManagerDao) {
-            val existing = dao.getCustomStrategies()
-            val hasValidUserStrategy = existing.any { strat ->
-                !strat.isDefaultPatternDefinition() &&
-                    com.example.data.model.StrategyRangeValidator.validate(strat, emptyList()).isValid
-            }
-            if (hasValidUserStrategy) return
+        data class DefaultSeedResult(
+            val seededNames: List<String> = emptyList(),
+            val skippedReason: String? = null
+        )
 
-            val existingNames = existing.map { it.name.trim().lowercase(java.util.Locale.US) }.toSet()
-            CustomPatternStrategy.defaultPatternRecognitionStrategies().forEach { defaultStrat ->
-                val normName = defaultStrat.name.trim().lowercase(java.util.Locale.US)
-                if (normName !in existingNames) {
-                    dao.upsertCustomStrategy(defaultStrat)
+        /**
+         * Seeds the two default non-wagering pattern definitions ONLY when no valid user-created
+         * strategy exists. Never overwrites, deletes, or duplicates a persisted strategy.
+         */
+        suspend fun seedDefaultPatternStrategiesIfNeeded(dao: BetManagerDao): DefaultSeedResult {
+            val existing = try {
+                dao.getCustomStrategies()
+            } catch (err: Throwable) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                PatternDiagnostics.error(
+                    COMPONENT,
+                    "seedDefaultPatternStrategiesIfNeeded.read",
+                    "Could not read stored strategies (${err.javaClass.simpleName}); defaults not applied"
+                )
+                throw err
+            }
+
+            if (CustomPatternStrategy.hasValidUserCreatedStrategy(existing)) {
+                PatternDiagnostics.info(
+                    COMPONENT,
+                    "seedDefaultPatternStrategiesIfNeeded",
+                    "User-created strategies take priority; default pattern definitions not seeded"
+                )
+                return DefaultSeedResult(skippedReason = "user_strategies_present")
+            }
+
+            val canonical = CustomPatternStrategy.defaultPatternRecognitionStrategies()
+            val existingDefaults = existing.filter { it.isDefaultPatternDefinition() }
+            val missing = canonical.filter { default ->
+                existing.none { row ->
+                    row.isDefaultPatternDefinition() &&
+                        row.name.trim().equals(default.name.trim(), ignoreCase = true)
                 }
+            }
+            if (missing.isEmpty()) {
+                return DefaultSeedResult(skippedReason = "already_present")
+            }
+            if (existingDefaults.size >= canonical.size) {
+                // The user renamed/replaced the seeded rows; keep their configuration untouched.
+                PatternDiagnostics.info(
+                    COMPONENT,
+                    "seedDefaultPatternStrategiesIfNeeded",
+                    "Existing default rows already cover both slots; no canonical default re-added"
+                )
+                return DefaultSeedResult(skippedReason = "defaults_customised")
+            }
+
+            val seeded = mutableListOf<String>()
+            missing.forEach { defaultStrat ->
+                try {
+                    // Atomic re-check inside the transaction guards against concurrent seeding paths.
+                    if (dao.insertDefaultStrategyIfAbsent(defaultStrat)) {
+                        seeded.add(defaultStrat.name)
+                    }
+                } catch (err: Throwable) {
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                    PatternDiagnostics.error(
+                        COMPONENT,
+                        "seedDefaultPatternStrategiesIfNeeded.insert",
+                        "Failed to persist default pattern definition '${defaultStrat.name}' (${err.javaClass.simpleName})"
+                    )
+                    throw err
+                }
+            }
+            if (seeded.isEmpty()) {
+                // A user-created strategy was saved while seeding ran; defaults correctly yielded.
+                return DefaultSeedResult(skippedReason = "user_strategies_present")
+            }
+            PatternDiagnostics.info(
+                COMPONENT,
+                "seedDefaultPatternStrategiesIfNeeded",
+                "Activated default pattern definitions: ${seeded.joinToString(",")}"
+            )
+            return DefaultSeedResult(seededNames = seeded)
+        }
+
+        /**
+         * Transient match flags belong to the process that computed them. Clearing them once per
+         * process start keeps every displayed status derived from stored history instead of a
+         * stale flag left behind by a terminated process.
+         */
+        suspend fun resetTransientDetectionStateOnStartup(dao: BetManagerDao) {
+            try {
+                val cleared = dao.clearTransientDetectionState()
+                if (cleared > 0) {
+                    PatternDiagnostics.info(
+                        COMPONENT,
+                        "resetTransientDetectionStateOnStartup",
+                        "Cleared transient match flags on $cleared strategy row(s)"
+                    )
+                }
+            } catch (err: Throwable) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                PatternDiagnostics.error(
+                    COMPONENT,
+                    "resetTransientDetectionStateOnStartup",
+                    "Could not clear transient match flags (${err.javaClass.simpleName})"
+                )
+                throw err
             }
         }
 

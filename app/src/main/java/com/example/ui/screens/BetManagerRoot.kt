@@ -70,6 +70,7 @@ fun BetManagerRoot(
     val engineState by viewModel.engineState.collectAsStateWithLifecycle()
     val config by viewModel.config.collectAsStateWithLifecycle()
     val customStrategies by viewModel.customStrategies.collectAsStateWithLifecycle()
+    val activeCustomStrategies by viewModel.activeCustomStrategies.collectAsStateWithLifecycle()
     val patternOccurrences by viewModel.patternOccurrences.collectAsStateWithLifecycle()
     val statisticalReport by viewModel.statisticalReport.collectAsStateWithLifecycle()
     val agentExplanation by viewModel.agentExplanation.collectAsStateWithLifecycle()
@@ -197,6 +198,7 @@ fun BetManagerRoot(
                         StrategyScreen(
                             currentConfig = config,
                             customStrategies = customStrategies,
+                            activeStrategies = activeCustomStrategies,
                             patternOccurrences = patternOccurrences,
                             onSaveCustomStrategy = viewModel::saveCustomStrategy,
                             onToggleCustomStrategyEnabled = viewModel::toggleCustomStrategyEnabled,

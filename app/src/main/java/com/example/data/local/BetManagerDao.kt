@@ -334,6 +334,34 @@ interface BetManagerDao {
     @Query("DELETE FROM custom_pattern_strategies WHERE id = :id")
     suspend fun deleteCustomStrategyById(id: Long)
 
+    /**
+     * Atomically inserts one generated default pattern definition.
+     * Re-checks inside the transaction so concurrent seeding paths (database init, repository
+     * init, engine init) can never create a second row for the same default or add a default
+     * once a valid user-created strategy exists.
+     */
+    @Transaction
+    suspend fun insertDefaultStrategyIfAbsent(strategy: com.example.data.model.CustomPatternStrategy): Boolean {
+        val existing = getCustomStrategies()
+        if (existing.any { it.isValidUserCreatedStrategy() }) return false
+        if (existing.any { row ->
+                row.isDefaultPatternDefinition() &&
+                    row.name.trim().equals(strategy.name.trim(), ignoreCase = true)
+            }
+        ) {
+            return false
+        }
+        upsertCustomStrategy(strategy.copy(isDefaultGenerated = true))
+        return true
+    }
+
+    /**
+     * Clears the transient match flags that are only meaningful for the process that computed them.
+     * Trigger/evaluation keys are preserved so acknowledged occurrences are not replayed.
+     */
+    @Query("UPDATE custom_pattern_strategies SET currentlyReached = 0, currentlyApproaching = 0")
+    suspend fun clearTransientDetectionState(): Int
+
     @Query("SELECT * FROM pattern_occurrences ORDER BY triggerTimestampMs DESC, id DESC LIMIT 500")
     fun observePatternOccurrences(): Flow<List<PatternOccurrenceRecord>>
 

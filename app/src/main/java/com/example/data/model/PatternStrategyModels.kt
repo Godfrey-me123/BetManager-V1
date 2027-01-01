@@ -102,6 +102,22 @@ object ColorClassifier {
             else -> CrashColorCategory.Pink
         }
     }
+
+    /**
+     * Single source of truth for "which colour tier does this round belong to".
+     * Records classified as [CrashColorCategory.Other] carry no reliable tier, so the game's
+     * multiplier tiers are used instead. Detection, evaluation and the UI must all use this
+     * resolver, otherwise the same stored history yields different pattern results per component.
+     */
+    fun resolveEffectiveCategory(
+        category: CrashColorCategory,
+        multiplier: Double
+    ): CrashColorCategory =
+        if (category == CrashColorCategory.Other) {
+            fallbackCategoryForMultiplier(multiplier)
+        } else {
+            category
+        }
 }
 
 enum class HistoryCollectionStatus(val displayLabel: String) {
@@ -578,7 +594,13 @@ data class CustomPatternStrategy(
     val lastNotifiedAtMs: Long = 0L,
     val currentlyApproaching: Boolean = false,
     val currentlyReached: Boolean = false,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    /**
+     * True only for rows written by the built-in default seeder. Persisted explicitly so that
+     * editing a default definition (name, colours, message) can never silently turn it into a
+     * user-created strategy, and so user-authored text can never be mistaken for a default.
+     */
+    val isDefaultGenerated: Boolean = false
 ) {
     fun effectiveGroup(): StrategyGroup = when (strategyMode) {
         StrategyMode.STRATEGY_B_BIG_INTERVALS -> StrategyGroup.TIME_INTERVAL
@@ -609,8 +631,11 @@ data class CustomPatternStrategy(
         return copy(conditionsJson = serializeConditions(conditions))
     }
 
-    fun isDefaultPatternDefinition(): Boolean =
-        customMessage.contains(DEFAULT_PATTERN_ONLY_MARKER)
+    fun isDefaultPatternDefinition(): Boolean = isDefaultGenerated
+
+    /** A strategy the user created and that is currently valid enough to be honoured. */
+    fun isValidUserCreatedStrategy(): Boolean =
+        !isDefaultPatternDefinition() && StrategyRangeValidator.validate(this, emptyList()).isValid
 
     fun getColorSequence(): List<CrashColorCategory> {
         if (colorSequenceCsv.isBlank()) return emptyList()
@@ -767,13 +792,18 @@ data class CustomPatternStrategy(
     companion object {
         const val DEFAULT_STRATEGY_1_NAME = "Strategy 1"
         const val DEFAULT_STRATEGY_2_NAME = "Strategy 2"
+        /**
+         * Legacy marker that older builds embedded in [CustomPatternStrategy.customMessage].
+         * Only read by the 9 -> 10 database migration to backfill [CustomPatternStrategy.isDefaultGenerated];
+         * no longer written to user-visible text.
+         */
         const val DEFAULT_PATTERN_ONLY_MARKER = "[DEFAULT_PATTERN_ONLY]"
         const val MAX_COLOR_SEQUENCE_LENGTH = 20
 
         /**
-         * Canonical default strategies used ONLY when no valid user-created strategies exist.
-         * Triggers real bets when active, and automatically pauses/yields whenever the user adds
-         * any valid custom strategy or rule. Restores if the user deletes all custom strategies.
+         * Canonical default pattern definitions used ONLY when no valid user-created strategies exist.
+         * These are non-wagering pattern-recognition definitions: they are observed and reported,
+         * and they yield automatically whenever the user saves any valid custom strategy.
          * - Strategy 1: Purple
          * - Strategy 2: Purple, Blue, Blue, Blue
          */
@@ -789,8 +819,9 @@ data class CustomPatternStrategy(
                 notificationEnabled = true,
                 useAlarmStyle = false,
                 notificationLevel = NotificationPriorityLevel.STANDARD,
-                customMessage = "$DEFAULT_PATTERN_ONLY_MARKER Default strategy: Purple (auto-pauses when custom strategies exist)",
-                sortOrder = 0
+                customMessage = "",
+                sortOrder = 0,
+                isDefaultGenerated = true
             ),
             CustomPatternStrategy(
                 name = DEFAULT_STRATEGY_2_NAME,
@@ -808,26 +839,29 @@ data class CustomPatternStrategy(
                 notificationEnabled = true,
                 useAlarmStyle = false,
                 notificationLevel = NotificationPriorityLevel.STANDARD,
-                customMessage = "$DEFAULT_PATTERN_ONLY_MARKER Default strategy: Purple -> Blue -> Blue -> Blue (auto-pauses when custom strategies exist)",
-                sortOrder = 1
+                customMessage = "",
+                sortOrder = 1,
+                isDefaultGenerated = true
             )
         )
 
+        /** True when at least one persistence-backed, valid user-created strategy exists. */
+        fun hasValidUserCreatedStrategy(allStrategies: List<CustomPatternStrategy>): Boolean =
+            allStrategies.any { it.isValidUserCreatedStrategy() }
+
         /**
-         * Returns the active pattern strategies obeying priority rules:
-         * - If any valid user-created strategy exists, ONLY user-created strategies are returned (defaults ignored).
-         * - Otherwise, valid default pattern-recognition definitions are returned.
+         * Single priority policy shared by persistence, the detection engine and the UI:
+         * - If any valid user-created strategy exists, ONLY those strategies are active.
+         * - Otherwise the valid default pattern-recognition definitions are active.
          */
         fun resolveActivePatternStrategies(allStrategies: List<CustomPatternStrategy>): List<CustomPatternStrategy> {
-            val validUserStrategies = allStrategies.filter {
-                !it.isDefaultPatternDefinition() && StrategyRangeValidator.validate(it, emptyList()).isValid
-            }
-            if (validUserStrategies.isNotEmpty()) {
-                return validUserStrategies.sortedWith(compareBy({ it.sortOrder }, { it.id }))
+            val ordering = compareBy<CustomPatternStrategy>({ it.sortOrder }, { it.id })
+            if (hasValidUserCreatedStrategy(allStrategies)) {
+                return allStrategies.filter { it.isValidUserCreatedStrategy() }.sortedWith(ordering)
             }
             return allStrategies
                 .filter { it.isDefaultPatternDefinition() && StrategyRangeValidator.validate(it, emptyList()).isValid }
-                .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+                .sortedWith(ordering)
         }
 
         fun serializeConditions(conditions: List<PatternCondition>): String {
