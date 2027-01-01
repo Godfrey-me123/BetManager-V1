@@ -306,32 +306,55 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     fun saveStrategyConfig(updated: StrategyConfig) {
         val synced = updated.normalized()
         viewModelScope.launch {
-            val prev = repository.getConfig()
-            repository.saveConfig(synced)
-            val balanceParamsChanged = prev.autoBalanceBaseStakeEnabled != synced.autoBalanceBaseStakeEnabled ||
-                kotlin.math.abs(prev.startingBalance - synced.startingBalance) > 0.001 ||
-                kotlin.math.abs(prev.baseStakePercentage - synced.baseStakePercentage) > 0.001 ||
-                kotlin.math.abs(prev.minPermittedBaseStake - synced.minPermittedBaseStake) > 0.001
-            if (synced.autoBalanceBaseStakeEnabled && !engine.hasActiveBetLock() &&
-                (balanceParamsChanged || repository.getCurrentCalculatedBaseStake() == null)
-            ) {
-                val minPermitted = synced.minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
-                val rawCalc = StakeCalculator.calculatePercentageBaseStake(synced.startingBalance, synced.baseStakePercentage)
-                val effectiveCalc = StakeCalculator.clampStake(
-                    rawCalc.coerceAtLeast(minPermitted),
-                    synced.minStake,
-                    synced.maxStake
+            try {
+                val prev = repository.getConfig()
+                repository.saveConfig(synced)
+                val baseStakeChanged = kotlin.math.abs(prev.baseStake - synced.baseStake) > 0.001
+                val balanceParamsChanged = prev.autoBalanceBaseStakeEnabled != synced.autoBalanceBaseStakeEnabled ||
+                    kotlin.math.abs(prev.startingBalance - synced.startingBalance) > 0.001 ||
+                    kotlin.math.abs(prev.baseStakePercentage - synced.baseStakePercentage) > 0.001 ||
+                    kotlin.math.abs(prev.minPermittedBaseStake - synced.minPermittedBaseStake) > 0.001
+                if (synced.autoBalanceBaseStakeEnabled && !engine.hasActiveBetLock() &&
+                    (balanceParamsChanged || repository.getCurrentCalculatedBaseStake() == null)
+                ) {
+                    val minPermitted = synced.minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+                    val rawCalc = StakeCalculator.calculatePercentageBaseStake(synced.startingBalance, synced.baseStakePercentage)
+                    val effectiveCalc = StakeCalculator.clampStake(
+                        rawCalc.coerceAtLeast(minPermitted),
+                        synced.minStake,
+                        synced.maxStake
+                    )
+                    repository.saveCurrentCalculatedBaseStake(effectiveCalc)
+                    repository.resetBalanceRecalculationReferences(synced.startingBalance)
+                    repository.setStoppedInvalidBalanceOrStake(false, null)
+                } else if (baseStakeChanged) {
+                    val effective = repository.alignCalculatedBaseStakeWithConfig(synced)
+                    repository.log(
+                        LogCategory.STAKE,
+                        "Base stake updated to ${StakeCalculator.formatStake(effective)}",
+                        "configured=${StakeCalculator.formatStake(synced.baseStake)} · persisted=${StakeCalculator.formatStake(effective)}"
+                    )
+                }
+                engine.syncStakeWithConfig(resetProgression = false)
+                repository.log(
+                    LogCategory.STRATEGY,
+                    "Saved strategy configuration",
+                    "Low < ${synced.lowThreshold}x · Big >= ${synced.bigThreshold}x · Mode=${synced.afterLoss.name}"
                 )
-                repository.saveCurrentCalculatedBaseStake(effectiveCalc)
-                repository.resetBalanceRecalculationReferences(synced.startingBalance)
-                repository.setStoppedInvalidBalanceOrStake(false, null)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                com.example.diagnostics.AppDiagnostics.recordNonFatalCrash(
+                    getApplication(),
+                    "BetManagerViewModel.saveStrategyConfig",
+                    err
+                )
+                repository.log(
+                    LogCategory.ERROR,
+                    "Failed saving strategy configuration",
+                    err.message ?: err.javaClass.simpleName
+                )
             }
-            engine.syncStakeWithConfig(resetProgression = false)
-            repository.log(
-                LogCategory.STRATEGY,
-                "Saved strategy configuration",
-                "Low < ${synced.lowThreshold}x · Big >= ${synced.bigThreshold}x · Mode=${synced.afterLoss.name}"
-            )
         }
     }
 
@@ -523,8 +546,35 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updateBaseStake(value: Double) {
+        if (!value.isFinite() || value <= 0.0) return
         val safe = value.coerceAtLeast(0.01)
-        updateConfig { it.copy(baseStake = safe).normalized() }
+        viewModelScope.launch {
+            try {
+                val updated = repository.updateConfig { it.copy(baseStake = safe).normalized() }
+                if (kotlin.math.abs(updated.baseStake - safe) <= 0.001) {
+                    val effective = repository.alignCalculatedBaseStakeWithConfig(updated)
+                    repository.log(
+                        LogCategory.STAKE,
+                        "Base stake updated to ${StakeCalculator.formatStake(effective)}",
+                        "configured=${StakeCalculator.formatStake(updated.baseStake)} · persisted=${StakeCalculator.formatStake(effective)}"
+                    )
+                }
+                engine.syncStakeWithConfig(resetProgression = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                com.example.diagnostics.AppDiagnostics.recordNonFatalCrash(
+                    getApplication(),
+                    "BetManagerViewModel.updateBaseStake",
+                    err
+                )
+                repository.log(
+                    LogCategory.ERROR,
+                    "Failed updating base stake",
+                    err.message ?: err.javaClass.simpleName
+                )
+            }
+        }
     }
 
     fun updateAfterLossMode(mode: AfterLossMode) {

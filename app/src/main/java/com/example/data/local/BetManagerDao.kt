@@ -34,6 +34,7 @@ enum class RoundWriteStatus {
     INSERTED,
     PROMOTED_TO_CONFIRMED,
     PROMOTED_TO_NO_BET,
+    PROMOTED_UNVERIFIED_DETAILS,
     DUPLICATE_CONFIRMED_SKIPPED,
     DUPLICATE_UNVERIFIED_SKIPPED
 }
@@ -142,12 +143,20 @@ interface BetManagerDao {
     @Update
     suspend fun updateRound(round: RoundRecord)
 
+    /**
+     * Atomic, duplicate-safe round write. A confirmed row is immutable: later unverified, NO BET or
+     * conflicting writes can never overwrite or duplicate it. When a pending row is promoted its
+     * original event timestamp is kept so a result confirmed after midnight stays in the day the
+     * round actually happened instead of jumping into the next day's totals.
+     */
     @Transaction
     suspend fun insertRoundSafelyWithStatus(round: RoundRecord): RoundWriteResult {
         val cleanId = round.roundId.trim()
         if (cleanId.isNotEmpty()) {
             val existing = findRoundByRoundId(cleanId)
             if (existing != null) {
+                val eventTimestampMs = existing.timestampMs.takeIf { it > 0L } ?: round.timestampMs
+                val resolvedSiteName = round.siteName.takeIf { it.isNotBlank() } ?: existing.siteName
                 if (existing.won != null) {
                     // Never overwrite or duplicate an already-confirmed win/loss record.
                     return RoundWriteResult(
@@ -161,7 +170,14 @@ interface BetManagerDao {
                 }
                 if (round.won != null && round.stakePlaced != null && round.stakePlaced > 0.0) {
                     // Promote an unverified/pending record only when a confirmed outcome arrives.
-                    updateRound(round.copy(id = existing.id, roundId = cleanId))
+                    updateRound(
+                        round.copy(
+                            id = existing.id,
+                            roundId = cleanId,
+                            timestampMs = eventTimestampMs,
+                            siteName = resolvedSiteName
+                        )
+                    )
                     return RoundWriteResult(
                         rowId = existing.id,
                         status = RoundWriteStatus.PROMOTED_TO_CONFIRMED,
@@ -178,7 +194,14 @@ interface BetManagerDao {
                     existing.stakePlaced > 0.0
                 ) {
                     // Resolve a previously unverified placed-bet row to NO BET so it stops counting as pending.
-                    updateRound(round.copy(id = existing.id, roundId = cleanId))
+                    updateRound(
+                        round.copy(
+                            id = existing.id,
+                            roundId = cleanId,
+                            timestampMs = eventTimestampMs,
+                            siteName = resolvedSiteName
+                        )
+                    )
                     return RoundWriteResult(
                         rowId = existing.id,
                         status = RoundWriteStatus.PROMOTED_TO_NO_BET,
@@ -186,6 +209,32 @@ interface BetManagerDao {
                         previousStake = existing.stakePlaced,
                         newWon = null,
                         newStake = null
+                    )
+                }
+                val existingHasStake = existing.stakePlaced != null && existing.stakePlaced > 0.0
+                val incomingHasStake = round.stakePlaced != null && round.stakePlaced > 0.0
+                if (!existingHasStake && incomingHasStake && round.won == null) {
+                    // The placed stake was only proven after an observation-only row was written.
+                    // Upgrade that row so a real placed bet is never hidden in the observation-only
+                    // bucket (and stays visible as a pending settlement).
+                    updateRound(
+                        round.copy(
+                            id = existing.id,
+                            roundId = cleanId,
+                            timestampMs = eventTimestampMs,
+                            won = null,
+                            profitDelta = 0.0,
+                            crashMultiplier = if (round.crashMultiplier > 0.0) round.crashMultiplier else existing.crashMultiplier,
+                            siteName = resolvedSiteName
+                        )
+                    )
+                    return RoundWriteResult(
+                        rowId = existing.id,
+                        status = RoundWriteStatus.PROMOTED_UNVERIFIED_DETAILS,
+                        previousWon = existing.won,
+                        previousStake = existing.stakePlaced,
+                        newWon = null,
+                        newStake = round.stakePlaced
                     )
                 }
                 return RoundWriteResult(
@@ -227,6 +276,19 @@ interface BetManagerDao {
     // ---- session wipe (preserve today's settled AND today's placed pending/unverified records) ----
     @Query("DELETE FROM round_records WHERE NOT (stakePlaced IS NOT NULL AND stakePlaced > 0 AND timestampMs >= :dayStartMs)")
     suspend fun clearUnsettledAndHistoricalRounds(dayStartMs: Long)
+
+    /**
+     * Removes observation-only rows and unsettled non-placed rows while preserving every settled
+     * (confirmed win/loss) record on ANY date plus today's placed-but-unsettled bets. Settled
+     * results are daily accounting records, not observations, so session clears must not delete
+     * them or the daily report would silently lose earlier days.
+     */
+    @Query(
+        "DELETE FROM round_records WHERE NOT (" +
+            "stakePlaced IS NOT NULL AND stakePlaced > 0 AND (won IS NOT NULL OR timestampMs >= :dayStartMs)" +
+            ")"
+    )
+    suspend fun clearObservationsPreservingSettledRounds(dayStartMs: Long)
 
     @Query("DELETE FROM round_records")
     suspend fun clearRounds()

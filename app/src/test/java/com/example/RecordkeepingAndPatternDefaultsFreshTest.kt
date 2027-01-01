@@ -788,12 +788,13 @@ class RecordkeepingAndPatternDefaultsFreshTest {
 
         assertEquals(99, repository.getMaxStoredRoundNumber("R-"))
 
-        // clearRecordedGameData must preserve today's settled AND today's pending placed bets
+        // clearRecordedGameData must preserve today's settled AND today's pending placed bets, and
+        // must never delete previously settled results (they are the daily accounting records).
         repository.clearRecordedGameData()
         val remaining = db.betManagerDao().getRecentRoundsOnce().map { it.roundId }.toSet()
         assertTrue("Today's confirmed bet must be preserved", "R-4" in remaining)
         assertTrue("Today's pending placed bet must be preserved", "R-12" in remaining)
-        assertFalse("Historical round from yesterday should be cleared", "R-2" in remaining)
+        assertTrue("Previously settled round must survive session clear", "R-2" in remaining)
         assertFalse("Observation-only round should be cleared", "R-99" in remaining)
     }
 }
