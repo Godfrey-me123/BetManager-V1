@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -66,6 +67,15 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val customStrategies: StateFlow<List<CustomPatternStrategy>> = repository.customStrategiesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    /**
+     * The strategies pattern detection actually honours right now — user-created strategies when any
+     * valid one is stored, otherwise the default pattern definitions. Derived from persisted rows so
+     * the UI can never show a configuration that differs from the engine's.
+     */
+    val activeCustomStrategies: StateFlow<List<CustomPatternStrategy>> = repository.customStrategiesFlow
+        .map { stored -> CustomPatternStrategy.resolveActivePatternStrategies(stored) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val patternOccurrences: StateFlow<List<PatternOccurrenceRecord>> = repository.patternOccurrencesFlow

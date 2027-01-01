@@ -96,6 +96,7 @@ import java.util.Locale
 fun StrategyScreen(
     currentConfig: StrategyConfig?,
     customStrategies: List<CustomPatternStrategy> = emptyList(),
+    activeStrategies: List<CustomPatternStrategy> = emptyList(),
     patternOccurrences: List<PatternOccurrenceRecord> = emptyList(),
     onSaveCustomStrategy: (CustomPatternStrategy) -> Unit = {},
     onToggleCustomStrategyEnabled: (CustomPatternStrategy, Boolean) -> Unit = { _, _ -> },
@@ -149,11 +150,10 @@ fun StrategyScreen(
     var preselectedSubtype by remember { mutableStateOf(MultiplierRuleSubtype.STANDARD_THRESHOLD) }
     var showCustomBuilder by remember { mutableStateOf(false) }
 
-    val hasValidUserStrategy = remember(customStrategies) {
-        customStrategies.any {
-            !it.isDefaultPatternDefinition() &&
-                StrategyRangeValidator.validate(it, emptyList()).isValid
-        }
+    // Activation always comes from the shared resolver the detection engine uses, so the badge can
+    // never disagree with what is actually being monitored.
+    val resolvedActiveStrategies = remember(customStrategies, activeStrategies) {
+        activeStrategies.ifEmpty { CustomPatternStrategy.resolveActivePatternStrategies(customStrategies) }
     }
     val orderedStrategies = remember(customStrategies, selectedGroupFilter) {
         val sorted = customStrategies.sortedWith(compareBy<CustomPatternStrategy> { it.sortOrder }.thenBy { it.id })
@@ -245,7 +245,8 @@ fun StrategyScreen(
                                 }
                                 CustomStrategyItemCard(
                                     strategy = strategy,
-                                    isPausedByUserStrategy = strategy.isDefaultPatternDefinition() && hasValidUserStrategy,
+                                    isPausedByUserStrategy = strategy.isDefaultPatternDefinition() &&
+                                        resolvedActiveStrategies.none { it.id == strategy.id },
                                     occurrences = stratOccurrences,
                                     canMoveUp = idx > 0,
                                     canMoveDown = idx < orderedStrategies.lastIndex,

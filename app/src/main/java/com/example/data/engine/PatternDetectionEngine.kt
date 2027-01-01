@@ -7,6 +7,7 @@ import com.example.data.model.PatternCondition
 import com.example.data.model.PatternLogicOperator
 import com.example.data.model.RepeatNotificationPolicy
 import com.example.data.model.StrategyNotificationType
+import com.example.diagnostics.PatternDiagnostics
 import java.util.Locale
 import kotlin.math.abs
 
@@ -41,10 +42,40 @@ class PatternDetectionEngine {
 
     companion object {
         private const val TAG = "PatternDetectionEngine"
+        const val COMPONENT = "PatternDetectionEngine"
         fun formatMultiplier(value: Double): String = String.format(Locale.US, "%.2fx", value)
         fun safeLogD(msg: String) {
             runCatching { android.util.Log.d(TAG, msg) }
         }
+    }
+
+    private fun warn(operation: String, message: String) {
+        PatternDiagnostics.warn(COMPONENT, operation, message)
+    }
+
+    private fun error(operation: String, message: String) {
+        PatternDiagnostics.error(COMPONENT, operation, message)
+    }
+
+    /**
+     * Normalizes stored crash history into the one evaluation order every caller shares:
+     * ascending crash time, then observation order, then row id.
+     * Rows without a usable dedup key cannot be proven unique, so they are excluded from
+     * pattern counting and reported instead of being counted twice.
+     */
+    private fun orderedUniqueCrashRecords(
+        crashRecords: List<CrashRecord>,
+        operation: String
+    ): List<CrashRecord> {
+        val missingKeyCount = crashRecords.count { it.dedupKey.isBlank() }
+        if (missingKeyCount > 0) {
+            warn(operation, "$missingKeyCount crash record(s) had no dedup key and were excluded from pattern evaluation")
+        }
+        val sorted = crashRecords
+            .filter { it.dedupKey.isNotBlank() }
+            .sortedWith(compareBy({ it.crashTimestamp }, { it.observationOrder }, { it.id }))
+        val seenKeys = HashSet<String>(sorted.size)
+        return sorted.filter { seenKeys.add(it.dedupKey.trim()) }
     }
 
     fun evaluateCondition(
@@ -166,10 +197,11 @@ class PatternDetectionEngine {
             return PatternEvaluationBatch(updatedStrategies = strategies, events = emptyList())
         }
 
+        // sequenceIndex increases with observation order, so ties must break ascending to stay chronological.
         val chronological = records.sortedWith(
             compareBy<MultiplierRecord>(
                 { it.crashTimestamp },
-                { -it.sequenceIndex },
+                { it.sequenceIndex },
                 { it.id }
             )
         )
@@ -443,20 +475,8 @@ class PatternDetectionEngine {
         val alertEvents = mutableListOf<PatternAlertEvent>()
         val occurrences = mutableListOf<com.example.data.model.PatternOccurrenceRecord>()
 
-        val deduplicatedChronological = crashRecords
-            .sortedWith(compareBy({ it.crashTimestamp }, { it.observationOrder }, { it.id }))
-            .let { sorted ->
-                val seenKeys = HashSet<String>(sorted.size)
-                sorted.filter { rec ->
-                    val key = rec.dedupKey.trim()
-                    key.isEmpty() || seenKeys.add(key)
-                }
-            }
-        val chronological = deduplicatedChronological
-        val hasValidUserStrategy = strategies.any {
-            !it.isDefaultPatternDefinition() &&
-                com.example.data.model.StrategyRangeValidator.validate(it, emptyList()).isValid
-        }
+        val chronological = orderedUniqueCrashRecords(crashRecords, "evaluateStrategiesOnCrashRecords")
+        val hasValidUserStrategy = CustomPatternStrategy.hasValidUserCreatedStrategy(strategies)
 
         for (strategy in strategies) {
             if (!strategy.isEnabled || (hasValidUserStrategy && strategy.isDefaultPatternDefinition())) {
@@ -865,7 +885,10 @@ class PatternDetectionEngine {
                 com.example.data.model.StrategyMode.STRATEGY_C_COLOR_PATTERNS -> {
                     val seqValidation = strategy.validateColorSequence()
                     if (!seqValidation.isValid) {
-                        safeLogD("Invalid color pattern config '${strategy.name}': ${seqValidation.errors.joinToString("; ")}")
+                        warn(
+                            "evaluateStrategiesOnCrashRecords",
+                            "Skipped invalid color pattern '${strategy.name}': ${seqValidation.errors.joinToString("; ")}"
+                        )
                         updatedStrategies.add(
                             strategy.copy(
                                 lastEvaluatedRecordKey = latest.dedupKey,
@@ -887,18 +910,25 @@ class PatternDetectionEngine {
                     }
                     val dir = strategy.colorMatchDirection
                     val cols = strategy.gridColumnsForVertical.coerceIn(2, 12)
-                    val lastEvalIdx = if (!strategy.lastEvaluatedRecordKey.isNullOrBlank()) {
+                    val hasBaselineKey = !strategy.lastEvaluatedRecordKey.isNullOrBlank()
+                    val lastEvalIdx = if (hasBaselineKey) {
                         gameScoped.indexOfLast { it.dedupKey == strategy.lastEvaluatedRecordKey }
                     } else {
                         -1
                     }
                     // Step through every newly arrived event chronologically so valid matches are never skipped.
-                    val startIdx = if (lastEvalIdx >= 0 && lastEvalIdx < gameScoped.lastIndex) {
-                        lastEvalIdx + 1
-                    } else if (lastEvalIdx >= gameScoped.lastIndex) {
-                        gameScoped.lastIndex
-                    } else {
-                        0
+                    // A baseline that is no longer present (pruned rows or another game partition) must not
+                    // replay old history: only the newest snapshot may be evaluated in that case.
+                    val startIdx = when {
+                        !hasBaselineKey -> 0
+                        lastEvalIdx >= 0 -> (lastEvalIdx + 1).coerceAtMost(gameScoped.lastIndex)
+                        else -> {
+                            warn(
+                                "evaluateStrategiesOnCrashRecords",
+                                "Baseline record for '${strategy.name}' is no longer stored; evaluating only the newest round instead of replaying history"
+                            )
+                            gameScoped.lastIndex
+                        }
                     }
 
                     var nextStrat = strategy
@@ -1249,24 +1279,12 @@ class PatternDetectionEngine {
             )
         }
 
-        val hasValidUserStrategy = enabled.any {
-            !it.isDefaultPatternDefinition() &&
-                com.example.data.model.StrategyRangeValidator.validate(it, emptyList()).isValid
-        }
-        val activeStrategies = if (hasValidUserStrategy) {
+        val activeStrategies = if (CustomPatternStrategy.hasValidUserCreatedStrategy(enabled)) {
             enabled.filter { !it.isDefaultPatternDefinition() }
         } else {
             enabled
         }
-        val chronological = crashRecords
-            .sortedWith(compareBy({ it.crashTimestamp }, { it.observationOrder }, { it.id }))
-            .let { sorted ->
-                val seenKeys = HashSet<String>(sorted.size)
-                sorted.filter { rec ->
-                    val key = rec.dedupKey.trim()
-                    key.isEmpty() || seenKeys.add(key)
-                }
-            }
+        val chronological = orderedUniqueCrashRecords(crashRecords, "computeCustomStrategiesProgress")
         var bestProgress: PatternProgress? = null
 
         for (strategy in activeStrategies) {
@@ -1544,7 +1562,11 @@ class PatternDetectionEngine {
         if (slice.size != targetColors.size || targetColors.isEmpty()) return false
         return slice.indices.all { idx ->
             val rec = slice[idx]
-            val catOk = targetColors[idx]?.let { rec.colorCategory == it } ?: true
+            // Shares ColorClassifier.resolveEffectiveCategory with StrategyEvaluator so a stored round
+            // can never match in the UI/decision path while missing here (or the reverse).
+            val recCategory = com.example.data.model.ColorClassifier
+                .resolveEffectiveCategory(rec.colorCategory, rec.multiplier)
+            val catOk = targetColors[idx]?.let { recCategory == it } ?: true
             val expectedHex = hexFilters.getOrNull(idx)?.trim().orEmpty()
             val hexOk = when {
                 expectedHex.isBlank() || expectedHex.equals("ANY", ignoreCase = true) -> true
