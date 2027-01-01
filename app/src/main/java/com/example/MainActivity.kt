@@ -42,7 +42,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleExitIntent(incoming: Intent?): Boolean {
         if (incoming?.action == ACTION_EXIT_APP) {
+            // Consume the action so a restored or re-delivered exit intent cannot silently finish
+            // the activity again on a later resume/process restore.
+            runCatching { incoming.action = null }
             explicitExitRequested = true
+            com.example.diagnostics.AppDiagnostics.setExitRequestSource(applicationContext, "action_exit_app")
             com.example.diagnostics.AppDiagnostics.setIntentionalExit(applicationContext, true)
             com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
                 applicationContext,
@@ -50,7 +54,7 @@ class MainActivity : ComponentActivity() {
                 "ACTION_EXIT_APP",
                 commitSync = true
             )
-            finishAllAndRemoveTask()
+            finishAllAndRemoveTask("action_exit_app")
             return true
         }
         return false
@@ -73,19 +77,43 @@ class MainActivity : ComponentActivity() {
                 "explicit exit requested",
                 commitSync = true
             )
-            finishAllAndRemoveTask()
+            finishAllAndRemoveTask("finish_from_exit")
         }
     }
 
-    private fun finishAllAndRemoveTask() {
+    private fun finishAllAndRemoveTask(reason: String) {
         runCatching { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
-        runCatching { finishAffinity() }
-        runCatching { finishAndRemoveTask() }.onFailure { finish() }
+            .onFailure { recordExitPathFailure("clearFlags", it) }
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
+            applicationContext,
+            "MainActivity.finishAllAndRemoveTask",
+            "reason=$reason",
+            commitSync = true
+        )
+        runCatching { finishAffinity() }.onFailure { recordExitPathFailure("finishAffinity", it) }
+        runCatching { finishAndRemoveTask() }
+            .onFailure {
+                recordExitPathFailure("finishAndRemoveTask", it)
+                runCatching { finish() }.onFailure { finishErr -> recordExitPathFailure("finish", finishErr) }
+            }
+    }
+
+    private fun recordExitPathFailure(step: String, error: Throwable) {
+        com.example.diagnostics.AppDiagnostics.recordNonFatalCrash(
+            applicationContext,
+            "MainActivity.finishAllAndRemoveTask.$step",
+            error
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
+            applicationContext,
+            "MainActivity.onNewIntent",
+            "action=${intent.action.orEmpty()}"
+        )
         if (handleExitIntent(intent)) return
         captureDeepLinkExtras(intent)
     }
@@ -93,6 +121,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(applicationContext, "MainActivity.onStart")
+    }
+
+    override fun onRestart() {
+        super.onRestart()
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(applicationContext, "MainActivity.onRestart")
     }
 
     override fun onResume() {
@@ -138,8 +171,20 @@ class MainActivity : ComponentActivity() {
             "MainActivity.onDestroy",
             "isFinishing=$isFinishing isChangingConfigurations=$isChangingConfigurations explicitExit=$explicitExitRequested"
         )
+        if (isFinishing && !explicitExitRequested && !isChangingConfigurations) {
+            // Evidence trail for a disappearance that was not an explicit in-app exit request.
+            com.example.service.ScreenEarnerAccessibilityService.recordLifecycleDiagnostic(
+                applicationContext,
+                "MainActivity.finishWithoutExitRequest",
+                "activity finished without an exit request"
+            )
+        }
         if (explicitExitRequested && isFinishing && !isChangingConfigurations) {
-            com.example.service.ScreenEarnerAccessibilityService.performFullExit(applicationContext, relaunchExit = false)
+            com.example.service.ScreenEarnerAccessibilityService.performFullExit(
+                applicationContext,
+                relaunchExit = false,
+                source = "main_activity_on_destroy"
+            )
         }
         super.onDestroy()
     }
@@ -189,8 +234,16 @@ class MainActivity : ComponentActivity() {
                     onExitActivity = {
                         explicitExitRequested = true
                         com.example.diagnostics.AppDiagnostics.setIntentionalExit(applicationContext, true)
-                        com.example.service.ScreenEarnerAccessibilityService.performFullExit(applicationContext, relaunchExit = false)
-                        finishAllAndRemoveTask()
+                        com.example.diagnostics.AppDiagnostics.setExitRequestSource(
+                            applicationContext,
+                            "main_activity_exit_button"
+                        )
+                        com.example.service.ScreenEarnerAccessibilityService.performFullExit(
+                            applicationContext,
+                            relaunchExit = false,
+                            source = "main_activity_exit_button"
+                        )
+                        finishAllAndRemoveTask("main_activity_exit_button")
                     }
                 )
             }

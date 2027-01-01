@@ -187,7 +187,7 @@ fun BetManagerRoot(
                                 viewModel.switchToOverlayMode(onMinimized = onSwitchToOverlay)
                             },
                             onExitApp = {
-                                onSwitchToOverlay()
+                                onExitActivity()
                             },
                             onClearHistory = viewModel::clearHistory,
                             onRestartSession = viewModel::restartSession

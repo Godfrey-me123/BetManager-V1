@@ -504,7 +504,10 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun exitApp() {
-        ScreenEarnerAccessibilityService.performFullExit(getApplication())
+        ScreenEarnerAccessibilityService.performFullExit(
+            getApplication(),
+            source = "viewmodel_exitApp"
+        )
     }
 
     fun openAccessibilitySettings() {
