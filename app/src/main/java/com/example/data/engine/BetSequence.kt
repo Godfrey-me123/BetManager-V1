@@ -215,7 +215,11 @@ class BetSequence(
     private val onRecoveryStageChanged: ((RecoveryStageState) -> Unit)? = null
 ) {
     companion object {
-        const val BUDGET_MS = 4_000L
+        /**
+         * Hard bound for the QUALIFIED → CALCULATE → EDIT → VERIFY → BET window. There is no
+         * 12-second budget: the whole verified sequence must finish (or safely skip) inside this.
+         */
+        const val EXECUTION_WINDOW_MS = 3_500L
         const val TARGET_SIGNAL_TO_TAP_MS = 3_000L
         const val MAX_SYNC_ATTEMPTS = 2
     }
@@ -339,7 +343,7 @@ class BetSequence(
         fun currentTimings(): BetExecutionTimings = timings.build()
 
         // Execution budget starts only after the valid signal is accepted and execution ownership is acquired.
-        fun budgetExpired(): Boolean = (timeProvider() - acquiredAtMs) >= BUDGET_MS
+        fun budgetExpired(): Boolean = (timeProvider() - acquiredAtMs) >= EXECUTION_WINDOW_MS
 
         // 1. Pre-checks
         if (!isRunning && !isManualTrigger) {
@@ -440,12 +444,22 @@ class BetSequence(
 
         val initialStakeField = scan.stakeField
         if (initialStakeField == null) {
-            val hasCalibratedTarget = preferredBetBounds != null && !preferredBetBounds.isEmpty
-            if (!hasCalibratedTarget && !isManualTrigger) {
+            val tolerance = config.stakeTolerance.coerceAtLeast(0.01)
+            val cachedStake = driver.lastVerifiedStake
+            val stakeAlreadyVerified = cachedStake != null &&
+                cachedStake.verified &&
+                abs(cachedStake.value - stake) <= tolerance &&
+                !driver.hasImeWindow()
+            if (!stakeAlreadyVerified) {
+                if (cachedStake != null && abs(cachedStake.value - stake) > tolerance) {
+                    driver.invalidateVerifiedStakeCache()
+                }
+                // Never force an unverified tap: skip this opportunity and let the next scan retry.
                 return abort(
                     stake,
-                    "Stake box not found — drag BET hand onto game Bet button",
-                    LogCategory.ERROR,
+                    "Stake field not resolvable in this scan and no verified ${StakeCalculator.formatStake(stake)} " +
+                        "cached — skipping opportunity safely (will retry automatically)",
+                    LogCategory.SKIP,
                     timings = currentTimings()
                 )
             }
@@ -1235,7 +1249,7 @@ class BetSequence(
         var activeCalibratedBetBtn = betButton
         var activeCalibratedScan = scan
         if (driver.hasImeWindow()) {
-            val remainingMs = (BUDGET_MS - (timeProvider() - timings.ownershipAcquiredAtMs)).coerceAtLeast(150L)
+            val remainingMs = (EXECUTION_WINDOW_MS - (timeProvider() - timings.ownershipAcquiredAtMs)).coerceAtLeast(150L)
             val imeSettle = driver.closeKeyboardAndWaitLayoutSettleDetailed(
                 settleIntervalMs = 20L,
                 timeoutMs = minOf(800L, remainingMs),
@@ -1420,7 +1434,7 @@ class BetSequence(
                 },
                 ribbonMultipliers = scan.ribbonMultipliers.ifEmpty { prevScan.ribbonMultipliers }
             )
-            val budgetExpiredNow = (timeProvider() - acquiredAtMs) >= BUDGET_MS
+            val budgetExpiredNow = (timeProvider() - acquiredAtMs) >= EXECUTION_WINDOW_MS
             if ((!scan.gameWindowFound ||
                     scan.stakeField == null ||
                     (scan.betButton == null && scan.cancelButton == null && preferredBetBounds == null)) &&
@@ -1457,7 +1471,7 @@ class BetSequence(
             activeBetBtn.isVisible
 
         if (fastPathNoLayoutSettle) {
-            if ((timeProvider() - acquiredAtMs) >= BUDGET_MS) {
+            if ((timeProvider() - acquiredAtMs) >= EXECUTION_WINDOW_MS) {
                 return SettleVerifyOutcome(
                     abortResult = abort(
                         targetStake,
@@ -1502,7 +1516,7 @@ class BetSequence(
         }
 
         val stakeReadText = syncResult.readBackText
-        if ((timeProvider() - acquiredAtMs) >= BUDGET_MS) {
+        if ((timeProvider() - acquiredAtMs) >= EXECUTION_WINDOW_MS) {
             return SettleVerifyOutcome(
                 abortResult = abort(
                     targetStake,
@@ -1515,7 +1529,7 @@ class BetSequence(
             )
         }
         val hasIme = driver.hasImeWindow() || activeScan.hasImeWindow
-        val remainingPreTapMs = (BUDGET_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(120L)
+        val remainingPreTapMs = (EXECUTION_WINDOW_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(120L)
         val settleResult = driver.closeKeyboardAndWaitLayoutSettleDetailed(
             settleIntervalMs = if (hasIme) 20L else 0L,
             timeoutMs = minOf(if (hasIme) 1200L else 200L, remainingPreTapMs),
@@ -1776,7 +1790,7 @@ class BetSequence(
 
     private suspend fun dismissImeAfterStakeWrite(acquiredAtMs: Long) {
         if (driver.hasImeWindow()) {
-            val imeRemainingMs = (BUDGET_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(150L)
+            val imeRemainingMs = (EXECUTION_WINDOW_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(150L)
             driver.ensureImeDismissed(timeoutMs = minOf(600L, imeRemainingMs))
         }
     }
@@ -1785,7 +1799,7 @@ class BetSequence(
         acquiredAtMs: Long,
         preferredBetBounds: RectBounds?
     ): Pair<com.example.service.ScreenMap?, String?> {
-        val remainingMs = (BUDGET_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(150L)
+        val remainingMs = (EXECUTION_WINDOW_MS - (timeProvider() - acquiredAtMs)).coerceAtLeast(150L)
         val imeSettle = driver.closeKeyboardAndWaitLayoutSettleDetailed(
             settleIntervalMs = 20L,
             timeoutMs = minOf(800L, remainingMs),

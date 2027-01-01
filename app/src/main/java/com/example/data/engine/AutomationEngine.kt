@@ -307,6 +307,15 @@ class AutomationEngine(
 
     private var activeBet: ActiveBetRecord? = null
     private val pendingSettlementBets = CopyOnWriteArrayList<ActiveBetRecord>()
+    /**
+     * Single authority for bet-attempt bookkeeping and terminal outcomes. Attempts always end in
+     * WON / LOST / NO_BET, so an unresolved tap, unknown state or missing callback cannot block betting.
+     */
+    private val betAttemptLedger = BetAttemptLedger()
+    /** Single writer for loss/win progression, keyed by attempt so replays cannot double-apply. */
+    private val stakeProgressionAuthority = StakeProgressionAuthority()
+    @Volatile
+    private var lastAttemptSweepLogKey: String? = null
     private val progressionLock = Mutex()
     private val betPriorityRequests = AtomicInteger(0)
     @Volatile
@@ -869,6 +878,52 @@ class AutomationEngine(
         betMatchesScreenGame(bet, screenGameId) &&
             bet.roundSignature !in settledBetSignatures &&
             bet.roundSignature !in outcomeAppliedSignatures
+
+    /**
+     * Bounded, deterministic attempt resolution. Any attempt that outlives its resolution window is
+     * classified NO_BET, its engine locks are released, and monitoring continues. Progression is
+     * never touched here: an unproven bet is never counted as a win or a loss.
+     */
+    private suspend fun sweepExpiredBetAttempts(nowMs: Long) {
+        val expired = betAttemptLedger.sweepExpired(nowMs)
+        if (expired.isEmpty()) return
+        for (attempt in expired) {
+            val matchingActive = activeBet?.takeIf { it.roundSignature == attempt.roundKey }
+            if (matchingActive != null) {
+                // Keep only records that actually carry settlement evidence; drop ghost locks entirely.
+                val hasSettlementEvidence = matchingActive.balanceDeductedConfirmed ||
+                    matchingActive.balanceAfterConfirm != null ||
+                    matchingActive.observedCashOutMultiplier != null ||
+                    matchingActive.observedWinAmount != null ||
+                    matchingActive.observedCrashMultiplier != null
+                if (hasSettlementEvidence) {
+                    upsertPendingBet(matchingActive.copy(canClaimScreenBanner = true))
+                }
+                activeBet = null
+            }
+            if (lockedRoundKey == attempt.roundKey) {
+                lockedRoundKey = null
+                lockedAtMs = 0L
+            }
+            if (lastBetTapRoundKey == attempt.roundKey) {
+                lastBetTapRoundKey = null
+                lastBetTapAtEventMs = 0L
+            }
+            if (_state.value.betLifecycleState != BetLifecycleState.WAITING_FOR_SIGNAL) {
+                transitionBetLifecycle(BetLifecycleState.WAITING_FOR_SIGNAL)
+            }
+            val logKey = "${attempt.attemptId}|${attempt.roundKey}"
+            if (logKey != lastAttemptSweepLogKey) {
+                lastAttemptSweepLogKey = logKey
+                repository.log(
+                    LogCategory.SKIP,
+                    "Attempt ${attempt.attemptId} → NO_BET",
+                    "round=${attempt.roundKey} stake=${StakeCalculator.formatStake(attempt.stakePlacedActual)} " +
+                        "reason=${attempt.resolutionReason} — progression untouched, monitoring continues"
+                )
+            }
+        }
+    }
 
     private fun pruneSettledPendingBets(): Int {
         val before = pendingSettlementBets.size
@@ -2685,6 +2740,8 @@ class AutomationEngine(
         betExecutionQueuedSinceMs = 0L
         releaseBetLock(clearTapTracking = true)
         pendingSettlementBets.clear()
+        betAttemptLedger.clear()
+        lastAttemptSweepLogKey = null
         lastBetSequenceStartEventTimeMs = 0L
         lastBetTapRoundKey = null
         lastBetTapAtEventMs = 0L
@@ -5332,6 +5389,7 @@ class AutomationEngine(
             }
             delayedCrashRescanJob = null
         }
+        sweepExpiredBetAttempts(eventTimeMs)
         // Evict stale already-settled/outcome-applied records before evaluating unresolved-bet gate.
         val prunedSettledCount = pruneSettledPendingBets()
         if (prunedSettledCount > 0) {
@@ -7769,6 +7827,14 @@ class AutomationEngine(
                                 progressionVersionAtBet = versionAtBet
                             )
                             latestConfirmedBetEpoch = maxOf(latestConfirmedBetEpoch, roundEpochCounter)
+                            betAttemptLedger.beginAttempt(
+                                roundKey = roundKey,
+                                roundEpochId = roundEpochCounter,
+                                gameId = currentScreenGameId,
+                                stakeWanted = verifiedStake,
+                                stakePlacedActual = verifiedStake,
+                                nowMs = placedAt
+                            )
                             roundBetAcceptedSignatures.add(roundKey)
                             lockedRoundKey = roundKey
                             lockedAtMs = placedAt
@@ -7826,6 +7892,14 @@ class AutomationEngine(
                                 preTapRetryCount = 0
                                 lockedRoundKey = roundKey
                                 lockedAtMs = uncertainAt
+                                betAttemptLedger.beginAttempt(
+                                    roundKey = roundKey,
+                                    roundEpochId = roundEpochCounter,
+                                    gameId = currentScreenGameId,
+                                    stakeWanted = verifiedStake,
+                                    stakePlacedActual = verifiedStake,
+                                    nowMs = uncertainAt
+                                )
                                 upsertPendingBet(
                                     ActiveBetRecord(
                                         roundSignature = roundKey,
@@ -9035,43 +9109,71 @@ class AutomationEngine(
                 wasApplied = false
             )
         }
-        outcomeAppliedSignatures.add(bet.roundSignature)
-
         val actualPlacedStake = if (bet.stake.isFinite() && bet.stake > 0.0) bet.stake else prevStake
-        val result = if (won) {
-            StakeCalculator.onWin(
+        var committedAuth: com.example.data.local.AuthoritativeProgression? = null
+        val decision = stakeProgressionAuthority.apply(
+            attempt = BetAttempt(
+                attemptId = bet.roundSignature,
+                sequence = bet.roundEpochId,
+                roundKey = bet.roundSignature,
+                roundEpochId = bet.roundEpochId,
+                gameId = bet.gameId,
+                stakeWanted = bet.stake,
+                stakePlacedActual = actualPlacedStake,
+                openedAtMs = bet.placedAtMs,
+                deadlineAtMs = bet.placedAtMs,
+                outcome = if (won) BetTerminalOutcome.WON else BetTerminalOutcome.LOST
+            ),
+            state = StakeProgressionState(
+                currentStake = prevStake,
+                consecutiveLosses = prevLosses,
+                recoveryDeficit = prevDeficit,
+                version = authBefore.version
+            ),
+            rules = StakeProgressionRules(
                 baseStake = betBaseStake,
-                previousStake = actualPlacedStake,
-                previousConsecutiveLosses = prevLosses,
-                currentDeficit = prevDeficit,
-                targetMultiplier = targetMult,
-                resetAfterWin = betResetAfterWin,
-                actualProfit = actualProfit,
                 minStake = liveCfg.minStake,
-                maxStake = liveCfg.maxStake
-            )
-        } else {
-            StakeCalculator.onLoss(
-                previousStake = actualPlacedStake,
-                baseStake = betBaseStake,
-                mode = betAfterLoss,
+                maxStake = liveCfg.maxStake,
+                afterLoss = betAfterLoss,
                 addAmount = betAddAmount,
-                previousConsecutiveLosses = prevLosses,
-                stopAfterLosses = betStopAfterLosses,
-                currentDeficit = prevDeficit,
-                minStake = liveCfg.minStake,
-                maxStake = liveCfg.maxStake
+                stopAfterLosses = betStopAfterLosses
             )
-        }
-        var finalSavedAuth = repository.saveAuthoritativeProgression(
-            currentStake = result.nextStake,
-            consecutiveLosses = result.consecutiveLosses,
-            recoveryDeficit = result.recoveryDeficit,
-            markConfirmedWinClear = won,
-            confirmedWinEpoch = if (won) bet.roundEpochId else 0L
+        ) { committed ->
+            // Persist inside the commit callback so the outcome is marked processed only after the write.
+            committedAuth = repository.saveAuthoritativeProgression(
+                currentStake = committed.currentStake,
+                consecutiveLosses = committed.consecutiveLosses,
+                recoveryDeficit = committed.recoveryDeficit,
+                markConfirmedWinClear = won,
+                confirmedWinEpoch = if (won) bet.roundEpochId else 0L
+            )
+        } ?: return@withLock StakeProgressionResult(
+            nextStake = StakeCalculator.clampStake(prevStake, liveCfg.minStake, liveCfg.maxStake),
+            consecutiveLosses = prevLosses,
+            shouldStop = false,
+            recoveryDeficit = prevDeficit,
+            wasApplied = false
         )
+
+        val result = StakeProgressionResult(
+            nextStake = decision.after.currentStake,
+            consecutiveLosses = decision.after.consecutiveLosses,
+            shouldStop = decision.shouldStop,
+            recoveryDeficit = decision.after.recoveryDeficit,
+            wasApplied = true
+        )
+        var finalSavedAuth = committedAuth
+            ?: repository.getAuthoritativeProgression(StakeCalculator.clampStake(betBaseStake, liveCfg.minStake, liveCfg.maxStake))
+        outcomeAppliedSignatures.add(bet.roundSignature)
         authoritativeProgressionVersion = finalSavedAuth.version
         repository.saveOutcomeAppliedSignature(bet.roundSignature)
+        // Commit-then-mark: the attempt is recorded as resolved only after progression was persisted.
+        betAttemptLedger.resolveByRoundKey(
+            roundKey = bet.roundSignature,
+            outcome = if (won) BetTerminalOutcome.WON else BetTerminalOutcome.LOST,
+            nowMs = System.currentTimeMillis(),
+            reason = if (won) "verified win" else "verified loss"
+        )
         if (bet.roundEpochId > 0L) {
             latestSettledBetEpoch = maxOf(latestSettledBetEpoch, bet.roundEpochId)
         }
