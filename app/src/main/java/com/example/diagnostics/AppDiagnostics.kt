@@ -40,7 +40,8 @@ data class CrashReport(
     val lowMemory: Boolean,
     val javaHeapUsedMb: Long,
     val javaHeapMaxMb: Long,
-    val backgroundServiceState: String
+    val backgroundServiceState: String,
+    val exitRequestSource: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("timestampMs", timestampMs)
@@ -61,7 +62,11 @@ data class CrashReport(
         put("javaHeapUsedMb", javaHeapUsedMb)
         put("javaHeapMaxMb", javaHeapMaxMb)
         put("backgroundServiceState", backgroundServiceState)
+        put("exitRequestSource", exitRequestSource)
     }
+
+    val isFatal: Boolean
+        get() = AppDiagnostics.isFatalCrashSource(source)
 
     companion object {
         fun fromJson(raw: String?): CrashReport? {
@@ -86,7 +91,8 @@ data class CrashReport(
                     lowMemory = o.optBoolean("lowMemory", false),
                     javaHeapUsedMb = o.optLong("javaHeapUsedMb", -1L),
                     javaHeapMaxMb = o.optLong("javaHeapMaxMb", -1L),
-                    backgroundServiceState = o.optString("backgroundServiceState", "")
+                    backgroundServiceState = o.optString("backgroundServiceState", ""),
+                    exitRequestSource = o.optString("exitRequestSource", "")
                 )
             }.getOrNull()
         }
@@ -157,6 +163,9 @@ object AppDiagnostics {
     private const val TAG = "AppDiagnostics"
     private const val PREFS_NAME = "betmanager_diagnostics"
     private const val KEY_LAST_CRASH = "last_crash_report"
+    private const val KEY_LAST_FATAL_CRASH = "last_fatal_crash_report"
+    private const val KEY_CRASH_HISTORY = "crash_history"
+    private const val KEY_EXIT_REQUEST_SOURCE = "exit_request_source"
     private const val KEY_LAST_PROCESS_EXIT = "last_process_exit_summary"
     private const val KEY_LAST_SEEN_EXIT_TS = "last_seen_process_exit_ts"
     private const val KEY_LIFECYCLE_BREADCRUMBS = "lifecycle_breadcrumbs"
@@ -167,7 +176,12 @@ object AppDiagnostics {
     private const val KEY_PROCESS_RECREATED = "process_recreated"
     private const val KEY_BACKGROUND_SERVICE_STATE = "background_service_state"
     private const val MAX_BREADCRUMBS = 30
+    private const val MAX_CRASH_HISTORY = 5
     private const val MAX_STACK_TRACE_CHARS = 12_000
+
+    const val SOURCE_UNCAUGHT_EXCEPTION = "UNCAUGHT_EXCEPTION"
+    private const val SOURCE_COROUTINE_PREFIX = "COROUTINE_EXCEPTION"
+    private const val SOURCE_NON_FATAL_PREFIX = "NON_FATAL"
 
     private val lock = Any()
     private val breadcrumbs = CopyOnWriteArrayList<String>()
@@ -196,6 +210,9 @@ object AppDiagnostics {
     @Volatile
     private var backgroundServiceState: String = "STOPPED"
 
+    @Volatile
+    private var lastExitRequestSource: String = ""
+
     fun init(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
@@ -213,7 +230,7 @@ object AppDiagnostics {
                 try {
                     persistCrashReport(
                         context = ctx,
-                        source = "UNCAUGHT_EXCEPTION",
+                        source = SOURCE_UNCAUGHT_EXCEPTION,
                         threadName = thread.name,
                         throwable = throwable
                     )
@@ -244,6 +261,21 @@ object AppDiagnostics {
             }
         }
     }
+
+    /** Records which user-visible action requested an intentional exit, for post-mortem attribution. */
+    fun setExitRequestSource(context: Context?, source: String) {
+        lastExitRequestSource = source
+        val ctx = context?.applicationContext ?: appContext ?: return
+        runCatching {
+            prefs(ctx).edit().putString(KEY_EXIT_REQUEST_SOURCE, source).commit()
+        }
+    }
+
+    fun getLastExitRequestSource(context: Context): String =
+        prefs(context).getString(KEY_EXIT_REQUEST_SOURCE, "").orEmpty()
+
+    fun isFatalCrashSource(source: String): Boolean =
+        source == SOURCE_UNCAUGHT_EXCEPTION || source.startsWith(SOURCE_COROUTINE_PREFIX)
 
     fun setAccessibilityConnected(context: Context?, connected: Boolean) {
         accessibilityConnected = connected
@@ -315,7 +347,7 @@ object AppDiagnostics {
         runCatching {
             persistCrashReport(
                 context = ctx,
-                source = "COROUTINE_EXCEPTION:$source",
+                source = "$SOURCE_COROUTINE_PREFIX:$source",
                 threadName = Thread.currentThread().name,
                 throwable = throwable
             )
@@ -328,7 +360,7 @@ object AppDiagnostics {
         runCatching {
             persistCrashReport(
                 context = ctx,
-                source = "NON_FATAL:$source",
+                source = "$SOURCE_NON_FATAL_PREFIX:$source",
                 threadName = Thread.currentThread().name,
                 throwable = throwable
             )
@@ -363,11 +395,19 @@ object AppDiagnostics {
             lowMemory = mem.lowMemory,
             javaHeapUsedMb = mem.javaHeapUsedMb,
             javaHeapMaxMb = mem.javaHeapMaxMb,
-            backgroundServiceState = backgroundServiceState
+            backgroundServiceState = backgroundServiceState,
+            exitRequestSource = lastExitRequestSource.ifBlank {
+                runCatching { getLastExitRequestSource(ctx) }.getOrDefault("")
+            }
         )
-        prefs(ctx).edit()
-            .putString(KEY_LAST_CRASH, report.toJson().toString())
-            .commit()
+        val json = report.toJson().toString()
+        val editor = prefs(ctx).edit().putString(KEY_LAST_CRASH, json)
+        // A non-fatal record must never overwrite the fatal evidence used to classify the previous death.
+        if (report.isFatal) {
+            editor.putString(KEY_LAST_FATAL_CRASH, json)
+        }
+        editor.commit()
+        appendCrashHistory(ctx, report)
         recordLifecycleEvent(
             context = ctx,
             eventName = "CRASH_RECORDED:$source",
@@ -375,6 +415,38 @@ object AppDiagnostics {
             commitSync = true
         )
         return report
+    }
+
+    private fun appendCrashHistory(context: Context, report: CrashReport) {
+        runCatching {
+            val existing = getCrashHistory(context).toMutableList()
+            existing.add(0, report)
+            while (existing.size > MAX_CRASH_HISTORY) {
+                existing.removeAt(existing.lastIndex)
+            }
+            val arr = JSONArray()
+            existing.forEach { arr.put(it.toJson()) }
+            prefs(context).edit().putString(KEY_CRASH_HISTORY, arr.toString()).commit()
+        }
+    }
+
+    /** Most recent fatal (uncaught / uncaught-coroutine) crash. Non-fatal records never appear here. */
+    fun getLastFatalCrashReport(context: Context): CrashReport? =
+        CrashReport.fromJson(prefs(context).getString(KEY_LAST_FATAL_CRASH, null))
+            ?.takeIf { it.isFatal }
+            ?: getLastCrashReport(context)?.takeIf { it.isFatal }
+
+    /** Up to [MAX_CRASH_HISTORY] most recent crash/failure records, newest first. */
+    fun getCrashHistory(context: Context): List<CrashReport> {
+        val raw = prefs(context).getString(KEY_CRASH_HISTORY, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    CrashReport.fromJson(arr.optJSONObject(i)?.toString())?.let { add(it) }
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     fun captureMemorySnapshot(context: Context): MemorySnapshot {
@@ -418,7 +490,7 @@ object AppDiagnostics {
             val classification = classifyExitReason(
                 reasonCode = latest.reason,
                 wasIntentionalExit = wasIntentional,
-                hasMatchingCrashReport = getLastCrashReport(context)?.timestampMs?.let {
+                hasMatchingCrashReport = getLastFatalCrashReport(context)?.timestampMs?.let {
                     kotlin.math.abs(latest.timestamp - it) <= 15_000L
                 } ?: false
             )
@@ -465,10 +537,17 @@ object AppDiagnostics {
     }
 
     fun classifyPreviousTermination(context: Context): TerminationClassification {
+        val lastCrash = getLastFatalCrashReport(context)
         val lastExit = getLastProcessExitSummary(context)
-        if (lastExit != null) return lastExit.classification
-        val lastCrash = getLastCrashReport(context)
-        if (lastCrash != null && lastCrash.source != "NON_FATAL") return TerminationClassification.CRASH
+        if (lastExit != null) {
+            val fromSystem = lastExit.classification
+            // A recorded fatal crash beats an unattributed "normal" system exit reason.
+            if (fromSystem == TerminationClassification.NORMAL_OR_UNKNOWN && lastCrash != null) {
+                return TerminationClassification.CRASH
+            }
+            return fromSystem
+        }
+        if (lastCrash != null) return TerminationClassification.CRASH
         val wasIntentional = prefs(context).getBoolean(KEY_INTENTIONAL_EXIT, false)
         return if (wasIntentional) TerminationClassification.INTENTIONAL_EXIT else TerminationClassification.NORMAL_OR_UNKNOWN
     }
@@ -498,6 +577,7 @@ object AppDiagnostics {
             activeScreen = "UNKNOWN"
             intentionalExit = false
             processRecreated = false
+            lastExitRequestSource = ""
         }
         prefs(context).edit().clear().commit()
     }

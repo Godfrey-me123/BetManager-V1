@@ -165,13 +165,14 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
          * Stops monitoring & automation, hides all floating hands/panels, cancels notifications,
          * wipes play-session progression/history, and launches ACTION_EXIT_APP when requested.
          */
-        fun performFullExit(context: Context, relaunchExit: Boolean = true) {
+        fun performFullExit(context: Context, relaunchExit: Boolean = true, source: String = "unspecified") {
             val appCtx = context.applicationContext
             val alreadyExited = exited && BetManagerRepository.isAppExited(appCtx)
             runCatching {
                 BetManagerRepository.setAppExited(appCtx, true)
             }
             com.example.diagnostics.AppDiagnostics.setIntentionalExit(appCtx, true)
+            com.example.diagnostics.AppDiagnostics.setExitRequestSource(appCtx, source)
             exited = true
             if (alreadyExited && !relaunchExit) {
                 runCatching { AlarmAudioController.stopAlarm(appCtx) }
@@ -179,7 +180,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 runCatching { instance?.hideFloatingHand() }
                 return
             }
-            recordLifecycleDiagnostic(appCtx, "performFullExit", "relaunchExit=$relaunchExit")
+            recordLifecycleDiagnostic(appCtx, "performFullExit", "relaunchExit=$relaunchExit source=$source")
             runCatching { AlarmAudioController.stopAlarm(appCtx) }
             runCatching { sharedEngine?.stopForExit() }
             diagnosticsIoScope.launch {
@@ -416,7 +417,7 @@ class ScreenEarnerAccessibilityService : AccessibilityService() {
                 }
             },
             onExitApp = {
-                performFullExit(this)
+                performFullExit(this, source = "overlay_panel_exit_button")
             },
             onToggleKeepScreenAwake = {
                 serviceScope.launch {
