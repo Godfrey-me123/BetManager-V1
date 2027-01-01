@@ -139,7 +139,15 @@ abstract class BetManagerDatabase : RoomDatabase() {
                     .build()
                     .also { db ->
                         INSTANCE = db
-                        CoroutineScope(Dispatchers.IO).launch {
+                        val appCtx = context.applicationContext
+                        val dbInitHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+                            com.example.diagnostics.AppDiagnostics.recordCoroutineException(
+                                appCtx,
+                                "BetManagerDatabase.seedDefaults",
+                                throwable
+                            )
+                        }
+                        CoroutineScope(Dispatchers.IO + dbInitHandler).launch {
                             seedDefaultsIfNeeded(db.betManagerDao())
                         }
                     }
@@ -155,11 +163,33 @@ abstract class BetManagerDatabase : RoomDatabase() {
 
         suspend fun seedDefaultsIfNeeded(dao: BetManagerDao) {
             dao.insertConfigIfAbsent(StrategyConfig())
-            // Remove legacy default seeded rules so only user-configured strategies exist
+            // Remove legacy default seeded rules so only user-configured rules exist
             dao.deleteRulesByNames(LEGACY_SEEDED_RULE_NAMES)
             dao.insertNotificationSettingsIfAbsent(NotificationSettings())
             if (dao.getAlarmProfiles().isEmpty()) {
                 dao.insertAlarmProfilesIfAbsent(AlarmProfileEntity.defaultProfiles())
+            }
+            seedDefaultPatternStrategiesIfNeeded(dao)
+        }
+
+        /**
+         * Seeds the two default non-wagering pattern recognition definitions ONLY when no valid
+         * user-created strategies exist. Never overwrites, deletes, or duplicates strategies.
+         */
+        suspend fun seedDefaultPatternStrategiesIfNeeded(dao: BetManagerDao) {
+            val existing = dao.getCustomStrategies()
+            val hasValidUserStrategy = existing.any { strat ->
+                !strat.isDefaultPatternDefinition() &&
+                    com.example.data.model.StrategyRangeValidator.validate(strat, emptyList()).isValid
+            }
+            if (hasValidUserStrategy) return
+
+            val existingNames = existing.map { it.name.trim().lowercase(java.util.Locale.US) }.toSet()
+            CustomPatternStrategy.defaultPatternRecognitionStrategies().forEach { defaultStrat ->
+                val normName = defaultStrat.name.trim().lowercase(java.util.Locale.US)
+                if (normName !in existingNames) {
+                    dao.upsertCustomStrategy(defaultStrat)
+                }
             }
         }
 

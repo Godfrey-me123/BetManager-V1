@@ -708,9 +708,18 @@ object StrategyEvaluator {
             !cleanGameId.equals("unknown", ignoreCase = true) &&
             !cleanGameId.equals("crash_game", ignoreCase = true)
 
-        val sortedEnabledCustom = customStrategies
-            .filter { it.isEnabled }
-            .sortedWith(compareBy<CustomPatternStrategy>({ it.sortOrder }, { it.id }))
+        val hasValidUserCustom = customStrategies.any {
+            !it.isDefaultPatternDefinition() &&
+                com.example.data.model.StrategyRangeValidator.validate(it, emptyList()).isValid
+        }
+        val hasAnyUserRule = rules.isNotEmpty()
+        val sortedEnabledCustom = if (hasValidUserCustom || hasAnyUserRule) {
+            // User has created custom strategies or rules: defaults pause and yield exclusively to user rules.
+            customStrategies.filter { it.isEnabled && !it.isDefaultPatternDefinition() }
+        } else {
+            // No valid user strategies or rules exist: built-in defaults actively trigger bets.
+            customStrategies.filter { it.isEnabled }
+        }.sortedWith(compareBy<CustomPatternStrategy>({ it.sortOrder }, { it.id }))
         val matchingCustom = sortedEnabledCustom.filter { strat ->
             strat.targetGameId.equals("ALL", ignoreCase = true) ||
                 !hasSpecificGame ||
@@ -780,7 +789,15 @@ object StrategyEvaluator {
         }
 
         val effectiveGameId = cleanGameId.ifBlank { "unknown" }
-        val chronological = liveSamplesNewestFirst.asReversed()
+        val chronological = liveSamplesNewestFirst
+            .asReversed()
+            .let { ordered ->
+                val seen = HashSet<String>(ordered.size)
+                ordered.filter { sample ->
+                    val key = sample.dedupKey.trim()
+                    key.isEmpty() || seen.add(key)
+                }
+            }
         val evaluatedItems = mutableListOf<Pair<PatternProgress, CustomPatternStrategy?>>()
 
         for (strategy in matchingCustom) {
@@ -1062,7 +1079,17 @@ object StrategyEvaluator {
             }
 
             StrategyMode.STRATEGY_C_COLOR_PATTERNS -> {
-                val rawTargets = strategy.getColorSequence()
+                val seqValidation = strategy.validateColorSequence()
+                if (!seqValidation.isValid) {
+                    return PatternProgress(
+                        ruleName = strategy.name,
+                        conditionDescription = strategy.summaryDescription(),
+                        statusText = "Invalid color pattern: ${seqValidation.errors.firstOrNull() ?: "check configuration"}",
+                        strategyDbId = strategy.id,
+                        canonicalStrategyId = canonId
+                    )
+                }
+                val rawTargets = seqValidation.parsedColors
                 val hexFilters = strategy.getCustomHexSequence()
                 val targetColors: List<CrashColorCategory?> = if (rawTargets.isNotEmpty()) {
                     rawTargets
@@ -1070,15 +1097,6 @@ object StrategyEvaluator {
                     hexFilters.map { hex ->
                         if (hex.equals("ANY", ignoreCase = true)) null else ColorClassifier.classifyHex(hex)
                     }
-                }
-                if (targetColors.isEmpty()) {
-                    return PatternProgress(
-                        ruleName = strategy.name,
-                        conditionDescription = strategy.summaryDescription(),
-                        statusText = "No color sequence configured",
-                        strategyDbId = strategy.id,
-                        canonicalStrategyId = canonId
-                    )
                 }
                 val req = targetColors.size
                 val dir = strategy.colorMatchDirection

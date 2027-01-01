@@ -77,7 +77,7 @@ fun SimpleHomeScreen(
     engineState: EngineUiState,
     config: StrategyConfig,
     lastFiveResults: List<RoundRecord>,
-    todayProfit: Double,
+    pendingUnverifiedCount: Int = 0,
     keepScreenAwake: Boolean = false,
     onToggleStartStop: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -102,16 +102,27 @@ fun SimpleHomeScreen(
         verifiedTarget = engineState.gameAutoCashOutVerifiedTarget,
         warning = engineState.gameAutoCashOutWarning
     )
+    val isSafetyBlocked = engineState.isSafetyStopped ||
+        UiPresentationMapper.isSafetyStopped(engineState.monitorStatusLabel, engineState.statusLine)
+    val isOperationallyActive = UiPresentationMapper.isOperationallyActive(
+        serviceConnected = engineState.serviceConnected,
+        isRunning = engineState.isRunning,
+        isHeartbeatActive = engineState.isHeartbeatActive,
+        isSafetyStopped = isSafetyBlocked,
+        isPausedReconnecting = engineState.isPausedReconnecting
+    )
     val homeStateStabilizer = androidx.compose.runtime.remember { UiSystemStateStabilizer() }
     val rawUiSystemState = UiPresentationMapper.resolveSystemState(
         serviceConnected = engineState.serviceConnected,
         isRunning = engineState.isRunning,
         isAlarmActive = engineState.isAlarmActive,
-        isSafetyStopped = UiPresentationMapper.isSafetyStopped(engineState.monitorStatusLabel, engineState.statusLine),
+        isSafetyStopped = isSafetyBlocked,
         recoveryState = engineState.recoveryState,
         cashOutMode = cashOutMode,
         acoChipState = acoPresentation.state,
-        inRound = UiPresentationMapper.isInRound(engineState.phase, engineState.betLifecycleState)
+        inRound = UiPresentationMapper.isInRound(engineState.phase, engineState.betLifecycleState),
+        isHeartbeatActive = engineState.isHeartbeatActive,
+        isPausedReconnecting = engineState.isPausedReconnecting
     )
     val nowMs = System.currentTimeMillis()
     val uiSystemState = androidx.compose.runtime.remember(
@@ -141,10 +152,14 @@ fun SimpleHomeScreen(
         rawStatusLine = engineState.statusLine,
         isScanStale = isScanStale,
         lastScanAgeMs = scanAgeMs,
-        debtJustCleared = debtJustCleared
+        debtJustCleared = debtJustCleared,
+        isRunning = engineState.isRunning,
+        isHeartbeatActive = engineState.isHeartbeatActive,
+        handAutoBetEnabled = engineState.handAutoBetEnabled
     )
+    val effectiveBase = engineState.effectiveBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: config.baseStake
     val recoveryStrip = UiPresentationMapper.buildRecoveryStrip(
-        baseStake = config.baseStake,
+        baseStake = effectiveBase,
         nextStake = engineState.currentStake,
         consecutiveLosses = engineState.consecutiveLosses,
         recoveryDeficit = engineState.recoveryDeficit,
@@ -154,6 +169,8 @@ fun SimpleHomeScreen(
     val statusColor by animateColorAsState(
         targetValue = when (uiSystemState) {
             UiSystemState.STOPPED -> StateStoppedGrey
+            UiSystemState.DISCONNECTED -> CoralDanger
+            UiSystemState.RECONNECTING -> StateFindingAmber
             UiSystemState.FINDING_GAME -> StateFindingAmber
             UiSystemState.ACO_SETUP -> StateAcoBlue
             UiSystemState.WATCHING -> StateWatchingGreen
@@ -513,14 +530,30 @@ fun SimpleHomeScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
-                                Text(
-                                    text = if (engineState.handAutoBetEnabled) {
+                                val autoSubtitle = when {
+                                    engineState.handAutoBetEnabled && isOperationallyActive ->
                                         "Automatically taps calibrated BET hand each trigger"
-                                    } else {
+                                    engineState.handAutoBetEnabled && (uiSystemState == UiSystemState.RECONNECTING || engineState.isPausedReconnecting) ->
+                                        "Paused while reconnecting — not betting"
+                                    engineState.handAutoBetEnabled ->
+                                        "Monitoring inactive — not betting"
+                                    isSafetyBlocked ->
+                                        "Blocked by safety stop — fix limits or balance"
+                                    !engineState.serviceConnected ->
+                                        "Enable Accessibility Service first"
+                                    else ->
                                         "Manual tap only — enable for automatic hand betting"
-                                    },
+                                }
+                                val autoColor = when {
+                                    engineState.handAutoBetEnabled && isOperationallyActive -> EmeraldPrimary
+                                    engineState.handAutoBetEnabled -> GoldAccent
+                                    isSafetyBlocked -> CoralDanger
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Text(
+                                    text = autoSubtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (engineState.handAutoBetEnabled) EmeraldPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = autoColor,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -872,11 +905,22 @@ fun SimpleHomeScreen(
                         },
                         modifier = Modifier.weight(1f)
                     )
+                    val cleanDebt = if (engineState.recoveryDeficit > 0.01) engineState.recoveryDeficit else 0.0
+                    val debtValueText = if (cleanDebt > 0.0) {
+                        "-${StakeCalculator.formatStake(cleanDebt)} ${engineState.currency}"
+                    } else {
+                        "0.00 ${engineState.currency}"
+                    }
+                    val debtSubtitle = if (cleanDebt > 0.0 || engineState.consecutiveLosses > 0) {
+                        "L:${engineState.consecutiveLosses} · Recovery active"
+                    } else {
+                        "Clear · At base stake"
+                    }
                     MetricTile(
-                        label = "TODAY'S PROFIT",
-                        value = formatSignedProfit(todayProfit, engineState.currency),
-                        subtitle = engineState.monitorStatusLabel,
-                        accentColor = if (todayProfit >= 0.0) EmeraldPrimary else CoralDanger,
+                        label = "RECOVERY DEBT",
+                        value = debtValueText,
+                        subtitle = debtSubtitle,
+                        accentColor = if (cleanDebt > 0.0) CoralDanger else EmeraldPrimary,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -894,11 +938,32 @@ fun SimpleHomeScreen(
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(
-                            text = "LAST 5 RESULTS",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "LAST 5 CONFIRMED RESULTS",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (pendingUnverifiedCount > 0) {
+                                Surface(
+                                    color = GoldAccent.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(1.dp, GoldAccent.copy(alpha = 0.45f)),
+                                    modifier = Modifier.testTag("pending_unverified_badge")
+                                ) {
+                                    Text(
+                                        text = "$pendingUnverifiedCount unverified",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = GoldAccent,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
                         if (lastFiveResults.isEmpty()) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1102,3 +1167,4 @@ private fun formatSignedProfit(amount: Double, currency: String): String {
     val prefix = if (amount >= 0.0) "+" else "-"
     return "$prefix${StakeCalculator.formatStake(kotlin.math.abs(amount))} $currency"
 }
+

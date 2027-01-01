@@ -75,7 +75,7 @@ fun BetManagerRoot(
     val agentExplanation by viewModel.agentExplanation.collectAsStateWithLifecycle()
     val selectedPatternGameId by viewModel.selectedPatternGameId.collectAsStateWithLifecycle()
     val lastFiveResults by viewModel.lastFiveResults.collectAsStateWithLifecycle()
-    val todayProfit by viewModel.todayProfit.collectAsStateWithLifecycle()
+    val dailyOutcomeSummary by viewModel.dailyOutcomeSummary.collectAsStateWithLifecycle()
     val targetObservationCycles by viewModel.targetObservationCycles.collectAsStateWithLifecycle()
     val logs by viewModel.logs.collectAsStateWithLifecycle()
     val keepScreenAwake by viewModel.keepScreenAwake.collectAsStateWithLifecycle()
@@ -107,6 +107,10 @@ fun BetManagerRoot(
             selectTab(target)
             onRequestedTabConsumed()
         }
+    }
+
+    LaunchedEffect(currentRoute) {
+        currentRoute?.let { com.example.diagnostics.AppDiagnostics.setActiveScreen(it) }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -171,7 +175,7 @@ fun BetManagerRoot(
                             engineState = engineState,
                             config = config,
                             lastFiveResults = lastFiveResults,
-                            todayProfit = todayProfit,
+                            pendingUnverifiedCount = dailyOutcomeSummary.pendingOrUnverifiedCount,
                             keepScreenAwake = keepScreenAwake,
                             onToggleStartStop = viewModel::toggleStartStop,
                             onOpenAccessibilitySettings = viewModel::openAccessibilitySettings,

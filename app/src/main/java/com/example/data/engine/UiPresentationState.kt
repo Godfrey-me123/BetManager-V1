@@ -13,6 +13,8 @@ enum class UiSystemState(
     val colorArgb: Int
 ) {
     STOPPED("Stopped", 0xFF6B7280.toInt()),
+    DISCONNECTED("Disconnected", 0xFFDC2626.toInt()),
+    RECONNECTING("Reconnecting", 0xFFD97706.toInt()),
     FINDING_GAME("Finding Game", 0xFFD97706.toInt()),
     ACO_SETUP("ACO Setup", 0xFF2563EB.toInt()),
     WATCHING("Watching", 0xFF16A34A.toInt()),
@@ -139,6 +141,14 @@ object UiPresentationMapper {
         )
     }
 
+    fun isOperationallyActive(
+        serviceConnected: Boolean,
+        isRunning: Boolean,
+        isHeartbeatActive: Boolean,
+        isSafetyStopped: Boolean,
+        isPausedReconnecting: Boolean
+    ): Boolean = serviceConnected && isRunning && isHeartbeatActive && !isSafetyStopped && !isPausedReconnecting
+
     fun resolveSystemState(
         serviceConnected: Boolean,
         isRunning: Boolean,
@@ -147,10 +157,15 @@ object UiPresentationMapper {
         recoveryState: GameRecoveryState,
         cashOutMode: CashOutMode,
         acoChipState: AcoChipState,
-        inRound: Boolean
+        inRound: Boolean,
+        isHeartbeatActive: Boolean = true,
+        isPausedReconnecting: Boolean = false
     ): UiSystemState = when {
         isAlarmActive || isSafetyStopped -> UiSystemState.BLOCKED_SAFETY
-        !serviceConnected || !isRunning -> UiSystemState.STOPPED
+        isPausedReconnecting && !isRunning -> UiSystemState.RECONNECTING
+        !serviceConnected -> UiSystemState.DISCONNECTED
+        !isRunning -> UiSystemState.STOPPED
+        !isHeartbeatActive -> UiSystemState.RECONNECTING
         recoveryState.isInRecoveryFlow -> UiSystemState.FINDING_GAME
         cashOutMode == CashOutMode.GAME_ACO && acoChipState != AcoChipState.READY -> UiSystemState.ACO_SETUP
         inRound -> UiSystemState.IN_ROUND
@@ -187,11 +202,13 @@ object UiPresentationMapper {
             serviceConnected = engineState.serviceConnected,
             isRunning = engineState.isRunning,
             isAlarmActive = engineState.isAlarmActive,
-            isSafetyStopped = isSafetyStopped(engineState.monitorStatusLabel, engineState.statusLine),
+            isSafetyStopped = engineState.isSafetyStopped || isSafetyStopped(engineState.monitorStatusLabel, engineState.statusLine),
             recoveryState = engineState.recoveryState,
             cashOutMode = cashOutMode,
             acoChipState = aco.state,
-            inRound = isInRound(engineState.phase, engineState.betLifecycleState)
+            inRound = isInRound(engineState.phase, engineState.betLifecycleState),
+            isHeartbeatActive = engineState.isHeartbeatActive,
+            isPausedReconnecting = engineState.isPausedReconnecting
         )
     }
 
@@ -212,13 +229,16 @@ object UiPresentationMapper {
         rawStatusLine: String,
         isScanStale: Boolean,
         lastScanAgeMs: Long,
-        debtJustCleared: Boolean = false
+        debtJustCleared: Boolean = false,
+        isRunning: Boolean = false,
+        isHeartbeatActive: Boolean = true,
+        handAutoBetEnabled: Boolean = false
     ): String {
         if (isAlarmActive) {
             return activeAlarmTitle?.takeIf { it.isNotBlank() }?.let { "Alarm: $it" }
                 ?: "Tap Stop Alarm to silence"
         }
-        if (isScanStale && uiState != UiSystemState.STOPPED) {
+        if (isScanStale && uiState != UiSystemState.STOPPED && uiState != UiSystemState.DISCONNECTED) {
             val secs = (lastScanAgeMs / 1000L).coerceAtLeast(1L)
             return "Scan paused (${secs}s)"
         }
@@ -226,7 +246,17 @@ object UiPresentationMapper {
             return "Debt cleared — back to base stake"
         }
         return when (uiState) {
-            UiSystemState.STOPPED -> "Tap Start to monitor"
+            UiSystemState.STOPPED -> if (handAutoBetEnabled) {
+                "Monitoring off — Auto Bet paused"
+            } else {
+                "Tap Start to monitor"
+            }
+            UiSystemState.DISCONNECTED -> "Accessibility disconnected — tap to enable"
+            UiSystemState.RECONNECTING -> when {
+                isRunning && !isHeartbeatActive -> "Monitoring paused — restarting scan…"
+                handAutoBetEnabled -> "Reconnecting — Auto Bet paused"
+                else -> compactReason(rawStatusLine).ifBlank { "Reconnecting accessibility…" }
+            }
             UiSystemState.BLOCKED_SAFETY -> {
                 rawStatusLine
                     .removePrefix("Stopped (Safety):")

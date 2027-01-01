@@ -1,0 +1,73 @@
+Problem → cause → files → fix (overlay flicker only)
+
+───
+
+Problem
+Floating overlays (BET hand, bubble/panel, cash-out hand) disappear and reappear by themselves, mainly when the multiplier crashes and the app tries to bet. User did not hide/show them. Other systems (betting, ACO logic, patterns, progression) stay as they are.
+
+Cause
+At crash → bet, many engine.state updates + pass-through flag changes call wm.updateViewLayout. On any failure, updateViewLayoutSafelyremoves the overlay view and schedules reattach. Watchdog / attach listeners reattach → visible flicker. Overlay updates are not throttled, so crash-time floods make this worse.
+
+Files (only these)
+1. app/src/main/java/com/example/service/FloatingHandsOverlayManager.kt — main fix
+2. app/src/main/java/com/example/service/ScreenEarnerAccessibilityService.kt — throttle overlay update only
+
+Do not change: AutomationEngine, BetSequence, AutoCashOutEnforcer, AutoTouchDriver, stake/progression, recovery, UI screens, Room, etc.
+
+Fix needed (minimal)
+1. updateViewLayoutSafely: on failure → retry layout only (1–2 times). Do not remove views or clear bet/panel/bubble/cash-out slots on a single failure. Remove/reattach only if view is truly detached or after repeated hard failures.
+2. Pass-through / hideTemporarily / restore: keep flag-only behavior; never remove or set GONE.
+3. Throttle overlay pushes in accessibility service: debounce/sample overlayManager.update(...) (~150–300 ms) or distinctUntilChanged on stable fields so live multiplier ticks don’t rebuild layout every frame.
+4. Leave watchdog as safety net only; it must not fight constant remove/reattach.
+5. No API renames, no behavior changes to bet/ACO/recovery.
+
+───
+
+Prompt for AI (copy-paste)
+
+You are fixing ONE bug only in BetManager (Android Kotlin).
+
+BUG
+Floating overlays (BET hand, status bubble/panel, cash-out hand) disappear and reappear by themselves, especially when the game multiplier crashes and a bet is attempted. User did not hide/show. Other features work and must stay intact.
+
+ROOT CAUSE
+In FloatingHandsOverlayManager, updateViewLayoutSafely() on ANY WindowManager.updateViewLayout failure removes the overlay view and schedules reattach. At crash→bet, rapid engine state updates + FLAG_NOT_TOUCHABLE pass-through toggles stress WM → failures → remove → watchdog/reattach → visible flicker. Overlay updates from ScreenEarnerAccessibilityService are not throttled (combine + collectLatest on every liveMultiplier/phase/handState change).
+
+SCOPE — ONLY THESE FILES
+1. app/src/main/java/com/example/service/FloatingHandsOverlayManager.kt
+2. app/src/main/java/com/example/service/ScreenEarnerAccessibilityService.kt
+
+DO NOT TOUCH
+AutomationEngine, BetSequence, AutoCashOutEnforcer, AutoTouchDriver, StakeCalculator, GameSessionRecoveryManager, PatternDetectionEngine, ViewModel, Compose screens, Room/Repository, models, manifests, build files, or any betting/ACO/strategy/progression logic.
+
+REQUIRED FIXES
+
+A) FloatingHandsOverlayManager.updateViewLayoutSafely
+- On updateViewLayout failure: retry 1–2 times on main thread (short delay optional).
+- Do NOT remove the view, do NOT null bubbleView/panelView/betHandView/cashOutHandView, do NOT call removeBetHand/removeCashOutHand/removePanelWidgetsAndView/removeViewSafely solely because of one updateViewLayout failure.
+- Only schedule full reattach if the view is actually detached from the window (isAttachedToWindow == false) or after repeated consecutive hard failures (e.g. 3+).
+- Keep existing success path and logging.
+
+B) Pass-through paths (setPassThrough, hideTemporarilyForBounds, restoreAfterInteraction, applyCurrentPassThroughFlagsOnMain)
+- Must remain non-destructive: only toggle FLAG_NOT_TOUCHABLE (and related flags). Never remove views, never set visibility GONE/INVISIBLE for pass-through.
+- Do not change public method signatures.
+
+C) ScreenEarnerAccessibilityService overlay observer
+- Keep the existing combine of engine/config/prefs flows.
+- Before overlayManager.update(OverlayInfo(...)), throttle so updates are not applied on every live multiplier tick:
+  - Prefer distinctUntilChanged on a compact key of fields that affect overlay structure/visibility (isRunning, handState, phase, statusLine, stake, showFloatingHand, cash-out mode/status, loss streak, etc.), AND/OR
+  - sample/debounce ~200ms for high-frequency fields (liveMultiplier, latestCrashText) while still allowing immediate update when handState, isRunning, or phase changes.
+- Do not change exited / showFloatingHand / hideByUser / showByUser logic.
+- Do not alter engine, scanning, or bet execution.
+
+D) Constraints
+- No new dependencies.
+- No refactors outside the above.
+- Watchdog may stay; it must not be the primary recovery for every layout failure.
+- User hide (userHidden) and service teardown (serviceTornDown) behavior must remain exactly as today.
+- After change: overlays stay continuously visible during crash→bet; pass-through still lets taps hit the game; bet/ACO/strategy behavior unchanged.
+
+DELIVERABLE
+- Minimal code edits in the two files only.
+- Short comment above the changed updateViewLayoutSafely and the throttle explaining why (prevent flicker, no remove on layout fail).
+- Do not rewrite unrelated methods.

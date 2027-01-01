@@ -129,6 +129,11 @@ data class PersistedBetSnapshot(
 /**
  * Persisted snapshot of an active betting game session used to automatically recover
  * the previously selected game when the user exits, logs out, or navigates within the same platform.
+ *
+ * NOTE (Single Source of Truth): [intentionallyStopped], [handAutoBetEnabled], [currentStake],
+ * [consecutiveLosses], and [recoveryDeficit] are persisted mirrors for UI/recovery context only —
+ * never primary authorities over [BetManagerRepository.getAuthoritativeProgression],
+ * `KEY_APP_EXITED`, or `KEY_HAND_AUTO_BET`.
  */
 data class GameSessionSnapshot(
     val sessionActive: Boolean = false,

@@ -43,6 +43,13 @@ class MainActivity : ComponentActivity() {
     private fun handleExitIntent(incoming: Intent?): Boolean {
         if (incoming?.action == ACTION_EXIT_APP) {
             explicitExitRequested = true
+            com.example.diagnostics.AppDiagnostics.setIntentionalExit(applicationContext, true)
+            com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
+                applicationContext,
+                "MainActivity.handleExitIntent",
+                "ACTION_EXIT_APP",
+                commitSync = true
+            )
             finishAllAndRemoveTask()
             return true
         }
@@ -59,6 +66,13 @@ class MainActivity : ComponentActivity() {
     fun finishFromExit() {
         runOnUiThread {
             explicitExitRequested = true
+            com.example.diagnostics.AppDiagnostics.setIntentionalExit(applicationContext, true)
+            com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
+                applicationContext,
+                "MainActivity.finishFromExit",
+                "explicit exit requested",
+                commitSync = true
+            )
             finishAllAndRemoveTask()
         }
     }
@@ -76,9 +90,15 @@ class MainActivity : ComponentActivity() {
         captureDeepLinkExtras(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(applicationContext, "MainActivity.onStart")
+    }
+
     override fun onResume() {
         super.onResume()
         if (handleExitIntent(intent)) return
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(applicationContext, "MainActivity.onResume")
         com.example.service.ScreenEarnerAccessibilityService.registerMainActivity(this)
         if (!explicitExitRequested && (
                 com.example.service.ScreenEarnerAccessibilityService.exited ||
@@ -90,8 +110,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(applicationContext, "MainActivity.onPause")
+        super.onPause()
+    }
+
+    override fun onStop() {
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
+            applicationContext,
+            "MainActivity.onStop",
+            "isFinishing=$isFinishing isChangingConfigurations=$isChangingConfigurations",
+            commitSync = isFinishing
+        )
+        super.onStop()
+    }
+
     override fun onDestroy() {
         com.example.service.ScreenEarnerAccessibilityService.unregisterMainActivity(this)
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
+            applicationContext,
+            "MainActivity.onDestroy",
+            "isFinishing=$isFinishing isChangingConfigurations=$isChangingConfigurations explicitExit=$explicitExitRequested",
+            commitSync = true
+        )
         com.example.service.ScreenEarnerAccessibilityService.recordLifecycleDiagnostic(
             applicationContext,
             "MainActivity.onDestroy",
@@ -107,6 +148,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (handleExitIntent(intent)) return
         captureDeepLinkExtras(intent)
+
+        com.example.diagnostics.AppDiagnostics.setProcessRecreated(applicationContext, savedInstanceState != null)
+        com.example.diagnostics.AppDiagnostics.setIntentionalExit(applicationContext, false)
+        com.example.diagnostics.AppDiagnostics.recordLifecycleEvent(
+            applicationContext,
+            "MainActivity.onCreate",
+            "recreated=${savedInstanceState != null} action=${intent?.action.orEmpty()}"
+        )
 
         com.example.service.ScreenEarnerAccessibilityService.registerMainActivity(this)
         com.example.service.ScreenEarnerAccessibilityService.onAppLaunched(applicationContext)
@@ -139,6 +188,7 @@ class MainActivity : ComponentActivity() {
                     onSwitchToOverlay = { moveTaskToBack(true) },
                     onExitActivity = {
                         explicitExitRequested = true
+                        com.example.diagnostics.AppDiagnostics.setIntentionalExit(applicationContext, true)
                         com.example.service.ScreenEarnerAccessibilityService.performFullExit(applicationContext, relaunchExit = false)
                         finishAllAndRemoveTask()
                     }

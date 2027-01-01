@@ -609,6 +609,9 @@ data class CustomPatternStrategy(
         return copy(conditionsJson = serializeConditions(conditions))
     }
 
+    fun isDefaultPatternDefinition(): Boolean =
+        customMessage.contains(DEFAULT_PATTERN_ONLY_MARKER)
+
     fun getColorSequence(): List<CrashColorCategory> {
         if (colorSequenceCsv.isBlank()) return emptyList()
         return colorSequenceCsv.split(",")
@@ -635,6 +638,67 @@ data class CustomPatternStrategy(
                     else -> null
                 }
             }
+    }
+
+    fun validateColorSequence(): ColorSequenceValidation {
+        val rawColorTokens = if (colorSequenceCsv.isBlank()) {
+            emptyList()
+        } else {
+            colorSequenceCsv.split(",").map { it.trim() }
+        }
+        val emptyColorTokenCount = rawColorTokens.count { it.isEmpty() }
+        val invalidColorTokens = rawColorTokens.filter { token ->
+            token.isNotEmpty() && CrashColorCategory.entries.none {
+                it.name.equals(token, ignoreCase = true) ||
+                    it.displayName.equals(token, ignoreCase = true)
+            }
+        }
+        val validColors = rawColorTokens.mapNotNull { token ->
+            if (token.isEmpty()) return@mapNotNull null
+            CrashColorCategory.entries.firstOrNull {
+                it.name.equals(token, ignoreCase = true) ||
+                    it.displayName.equals(token, ignoreCase = true)
+            }
+        }
+
+        val rawHexTokens = if (customColorHexFilterCsv.isBlank()) {
+            emptyList()
+        } else {
+            customColorHexFilterCsv.split(",").map { it.trim() }
+        }
+        val invalidHexTokens = rawHexTokens.filter { token ->
+            if (token.isEmpty()) return@filter true
+            if (token.equals("ANY", ignoreCase = true)) return@filter false
+            ColorClassifier.parseHexToArgb(token) == null
+        }
+
+        val errors = mutableListOf<String>()
+        if (emptyColorTokenCount > 0) {
+            errors.add("Color sequence contains an empty slot.")
+        }
+        if (invalidColorTokens.isNotEmpty()) {
+            errors.add("Unrecognized color token(s): ${invalidColorTokens.joinToString(", ")}.")
+        }
+        if (invalidHexTokens.isNotEmpty()) {
+            errors.add("Invalid custom HEX color token(s): ${invalidHexTokens.joinToString(", ")}.")
+        }
+        val effectiveLen = maxOf(validColors.size, rawHexTokens.size)
+        if (effectiveLen == 0) {
+            errors.add("Select at least one color or custom HEX color in the sequence.")
+        } else if (effectiveLen > MAX_COLOR_SEQUENCE_LENGTH) {
+            errors.add("Color sequence length ($effectiveLen) exceeds maximum ($MAX_COLOR_SEQUENCE_LENGTH).")
+        }
+        if (validColors.isNotEmpty() && rawHexTokens.isNotEmpty() && rawHexTokens.size != validColors.size) {
+            errors.add("Custom HEX filter count (${rawHexTokens.size}) does not match color sequence length (${validColors.size}).")
+        }
+
+        return ColorSequenceValidation(
+            isValid = errors.isEmpty(),
+            parsedColors = validColors,
+            invalidColorTokens = invalidColorTokens,
+            invalidHexTokens = invalidHexTokens,
+            errors = errors
+        )
     }
 
     fun getSpecificAlertTimes(): List<Pair<Int, Int>> {
@@ -701,6 +765,71 @@ data class CustomPatternStrategy(
     }
 
     companion object {
+        const val DEFAULT_STRATEGY_1_NAME = "Strategy 1"
+        const val DEFAULT_STRATEGY_2_NAME = "Strategy 2"
+        const val DEFAULT_PATTERN_ONLY_MARKER = "[DEFAULT_PATTERN_ONLY]"
+        const val MAX_COLOR_SEQUENCE_LENGTH = 20
+
+        /**
+         * Canonical default strategies used ONLY when no valid user-created strategies exist.
+         * Triggers real bets when active, and automatically pauses/yields whenever the user adds
+         * any valid custom strategy or rule. Restores if the user deletes all custom strategies.
+         * - Strategy 1: Purple
+         * - Strategy 2: Purple, Blue, Blue, Blue
+         */
+        fun defaultPatternRecognitionStrategies(): List<CustomPatternStrategy> = listOf(
+            CustomPatternStrategy(
+                name = DEFAULT_STRATEGY_1_NAME,
+                isEnabled = true,
+                strategyGroup = StrategyGroup.COLOR_SEQUENCE,
+                strategyMode = StrategyMode.STRATEGY_C_COLOR_PATTERNS,
+                colorMatchDirection = ColorMatchDirection.HORIZONTAL,
+                colorSequenceCsv = CrashColorCategory.Purple.name,
+                targetGameId = "ALL",
+                notificationEnabled = true,
+                useAlarmStyle = false,
+                notificationLevel = NotificationPriorityLevel.STANDARD,
+                customMessage = "$DEFAULT_PATTERN_ONLY_MARKER Default strategy: Purple (auto-pauses when custom strategies exist)",
+                sortOrder = 0
+            ),
+            CustomPatternStrategy(
+                name = DEFAULT_STRATEGY_2_NAME,
+                isEnabled = true,
+                strategyGroup = StrategyGroup.COLOR_SEQUENCE,
+                strategyMode = StrategyMode.STRATEGY_C_COLOR_PATTERNS,
+                colorMatchDirection = ColorMatchDirection.HORIZONTAL,
+                colorSequenceCsv = listOf(
+                    CrashColorCategory.Purple,
+                    CrashColorCategory.Blue,
+                    CrashColorCategory.Blue,
+                    CrashColorCategory.Blue
+                ).joinToString(",") { it.name },
+                targetGameId = "ALL",
+                notificationEnabled = true,
+                useAlarmStyle = false,
+                notificationLevel = NotificationPriorityLevel.STANDARD,
+                customMessage = "$DEFAULT_PATTERN_ONLY_MARKER Default strategy: Purple -> Blue -> Blue -> Blue (auto-pauses when custom strategies exist)",
+                sortOrder = 1
+            )
+        )
+
+        /**
+         * Returns the active pattern strategies obeying priority rules:
+         * - If any valid user-created strategy exists, ONLY user-created strategies are returned (defaults ignored).
+         * - Otherwise, valid default pattern-recognition definitions are returned.
+         */
+        fun resolveActivePatternStrategies(allStrategies: List<CustomPatternStrategy>): List<CustomPatternStrategy> {
+            val validUserStrategies = allStrategies.filter {
+                !it.isDefaultPatternDefinition() && StrategyRangeValidator.validate(it, emptyList()).isValid
+            }
+            if (validUserStrategies.isNotEmpty()) {
+                return validUserStrategies.sortedWith(compareBy({ it.sortOrder }, { it.id }))
+            }
+            return allStrategies
+                .filter { it.isDefaultPatternDefinition() && StrategyRangeValidator.validate(it, emptyList()).isValid }
+                .sortedWith(compareBy({ it.sortOrder }, { it.id }))
+        }
+
         fun serializeConditions(conditions: List<PatternCondition>): String {
             if (conditions.isEmpty()) return ""
             return conditions.joinToString(";") { c ->
@@ -746,6 +875,14 @@ data class CustomPatternStrategy(
         }
     }
 }
+
+data class ColorSequenceValidation(
+    val isValid: Boolean,
+    val parsedColors: List<CrashColorCategory>,
+    val invalidColorTokens: List<String> = emptyList(),
+    val invalidHexTokens: List<String> = emptyList(),
+    val errors: List<String> = emptyList()
+)
 
 data class StrategyValidationResult(
     val isValid: Boolean,
@@ -810,8 +947,9 @@ object StrategyRangeValidator {
                 errors.add("Minimum interval minutes cannot exceed maximum interval minutes.")
             }
         } else if (candidate.effectiveGroup() == StrategyGroup.COLOR_SEQUENCE) {
-            if (candidate.getColorSequence().isEmpty() && candidate.getCustomHexSequence().isEmpty()) {
-                errors.add("Select at least one color or custom HEX color in the sequence.")
+            val colorValidation = candidate.validateColorSequence()
+            if (!colorValidation.isValid) {
+                errors.addAll(colorValidation.errors)
             }
         }
 

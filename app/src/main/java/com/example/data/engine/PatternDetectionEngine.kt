@@ -443,11 +443,30 @@ class PatternDetectionEngine {
         val alertEvents = mutableListOf<PatternAlertEvent>()
         val occurrences = mutableListOf<com.example.data.model.PatternOccurrenceRecord>()
 
-        val chronological = crashRecords.sortedWith(compareBy({ it.crashTimestamp }, { it.id }))
+        val deduplicatedChronological = crashRecords
+            .sortedWith(compareBy({ it.crashTimestamp }, { it.observationOrder }, { it.id }))
+            .let { sorted ->
+                val seenKeys = HashSet<String>(sorted.size)
+                sorted.filter { rec ->
+                    val key = rec.dedupKey.trim()
+                    key.isEmpty() || seenKeys.add(key)
+                }
+            }
+        val chronological = deduplicatedChronological
+        val hasValidUserStrategy = strategies.any {
+            !it.isDefaultPatternDefinition() &&
+                com.example.data.model.StrategyRangeValidator.validate(it, emptyList()).isValid
+        }
 
         for (strategy in strategies) {
-            if (!strategy.isEnabled) {
-                updatedStrategies.add(strategy)
+            if (!strategy.isEnabled || (hasValidUserStrategy && strategy.isDefaultPatternDefinition())) {
+                updatedStrategies.add(
+                    if (strategy.currentlyReached || strategy.currentlyApproaching) {
+                        strategy.copy(currentlyReached = false, currentlyApproaching = false)
+                    } else {
+                        strategy
+                    }
+                )
                 continue
             }
 
@@ -844,7 +863,19 @@ class PatternDetectionEngine {
                 }
 
                 com.example.data.model.StrategyMode.STRATEGY_C_COLOR_PATTERNS -> {
-                    val rawTargets = strategy.getColorSequence()
+                    val seqValidation = strategy.validateColorSequence()
+                    if (!seqValidation.isValid) {
+                        safeLogD("Invalid color pattern config '${strategy.name}': ${seqValidation.errors.joinToString("; ")}")
+                        updatedStrategies.add(
+                            strategy.copy(
+                                lastEvaluatedRecordKey = latest.dedupKey,
+                                currentlyReached = false,
+                                currentlyApproaching = false
+                            )
+                        )
+                        continue
+                    }
+                    val rawTargets = seqValidation.parsedColors
                     val hexFilters = strategy.getCustomHexSequence()
                     val targetColors: List<com.example.data.model.CrashColorCategory?> = if (rawTargets.isNotEmpty()) {
                         rawTargets
@@ -854,89 +885,130 @@ class PatternDetectionEngine {
                             else com.example.data.model.ColorClassifier.classifyHex(hex)
                         }
                     }
-                    var nextStrat = strategy.copy(lastEvaluatedRecordKey = latest.dedupKey)
                     val dir = strategy.colorMatchDirection
-
-                    val horizontalMatched: List<CrashRecord>? =
-                        if ((dir == com.example.data.model.ColorMatchDirection.HORIZONTAL ||
-                                dir == com.example.data.model.ColorMatchDirection.BOTH) &&
-                            targetColors.isNotEmpty() && gameScoped.size >= targetColors.size
-                        ) {
-                            val slice = gameScoped.takeLast(targetColors.size)
-                            if (matchesColorAndHexSequence(slice, targetColors, hexFilters)) slice else null
-                        } else null
-
                     val cols = strategy.gridColumnsForVertical.coerceIn(2, 12)
-                    val verticalMatched: List<CrashRecord>? =
-                        if ((dir == com.example.data.model.ColorMatchDirection.VERTICAL ||
-                                dir == com.example.data.model.ColorMatchDirection.BOTH) &&
-                            targetColors.isNotEmpty() &&
-                            gameScoped.size >= ((targetColors.size - 1) * cols + 1)
-                        ) {
-                            val verticalSlice = (0 until targetColors.size).map { idx ->
-                                val offsetFromNewest = (targetColors.size - 1 - idx) * cols
-                                gameScoped[gameScoped.size - 1 - offsetFromNewest]
-                            }
-                            if (matchesColorAndHexSequence(verticalSlice, targetColors, hexFilters)) verticalSlice else null
-                        } else null
-
-                    val matchedSlice = horizontalMatched ?: verticalMatched
-                    val matchModeLabel = when {
-                        horizontalMatched != null && verticalMatched != null -> "Horizontal & Vertical"
-                        verticalMatched != null -> "Vertical (${cols} cols)"
-                        else -> "Horizontal"
+                    val lastEvalIdx = if (!strategy.lastEvaluatedRecordKey.isNullOrBlank()) {
+                        gameScoped.indexOfLast { it.dedupKey == strategy.lastEvaluatedRecordKey }
+                    } else {
+                        -1
+                    }
+                    // Step through every newly arrived event chronologically so valid matches are never skipped.
+                    val startIdx = if (lastEvalIdx >= 0 && lastEvalIdx < gameScoped.lastIndex) {
+                        lastEvalIdx + 1
+                    } else if (lastEvalIdx >= gameScoped.lastIndex) {
+                        gameScoped.lastIndex
+                    } else {
+                        0
                     }
 
-                    if (matchedSlice != null) {
-                        val anchor = matchedSlice.first()
-                        val occKey = "stratC_${strategy.id}_${latest.gameId}_${anchor.dedupKey}_${latest.dedupKey}"
-                        safeLogD("Color pattern REACHED '${strategy.name}': latest=${formatMultiplier(latest.multiplier)} (${latest.colorCategory.displayName} ${latest.detectedColorHex}), mode=$matchModeLabel")
-                        val cooldownRepeat = strategy.lastTriggeredOccurrenceKey == occKey &&
-                            strategy.repeatPolicy == com.example.data.model.RepeatNotificationPolicy.COOLDOWN_MINUTES &&
-                            strategy.repeatCooldownMinutes > 0 &&
-                            (nowMs - strategy.lastNotifiedAtMs) >= strategy.repeatCooldownMinutes * 60_000L
-                        if (strategy.lastTriggeredOccurrenceKey != occKey || cooldownRepeat) {
-                            val hourStart = com.example.data.model.CalendarHourUtils.hourStartFor(latest.crashTimestamp)
-                            val seqDesc = targetColors.mapIndexed { idx, c ->
-                                hexFilters.getOrNull(idx)?.takeIf { !it.equals("ANY", true) } ?: (c?.displayName ?: "ANY")
-                            }.joinToString(" -> ")
-                            val hexNote = matchedSlice.joinToString(", ") { it.detectedColorHex }
-                            occurrences.add(
-                                com.example.data.model.PatternOccurrenceRecord(
-                                    occurrenceKey = occKey,
-                                    strategyId = strategy.id,
-                                    strategyName = strategy.name,
-                                    gameId = latest.gameId,
-                                    gameName = latest.gameName,
-                                    patternType = "${strategy.strategyMode.name}_$matchModeLabel",
-                                    triggerTimestampMs = latest.crashTimestamp,
-                                    hourStartTimestamp = hourStart,
-                                    detailsSummary = "Observed $matchModeLabel color sequence: $seqDesc ($hexNote)",
-                                    firstMatchedTimestampMs = anchor.crashTimestamp
+                    var nextStrat = strategy
+                    val emittedOccKeys = HashSet<String>()
+                    for (endIdx in startIdx..gameScoped.lastIndex) {
+                        val stepSlice = gameScoped.subList(0, endIdx + 1)
+                        val stepLatest = stepSlice.last()
+                        nextStrat = nextStrat.copy(lastEvaluatedRecordKey = stepLatest.dedupKey)
+
+                        val horizontalMatched: List<CrashRecord>? =
+                            if ((dir == com.example.data.model.ColorMatchDirection.HORIZONTAL ||
+                                    dir == com.example.data.model.ColorMatchDirection.BOTH) &&
+                                targetColors.isNotEmpty() && stepSlice.size >= targetColors.size
+                            ) {
+                                val slice = stepSlice.takeLast(targetColors.size)
+                                if (matchesColorAndHexSequence(slice, targetColors, hexFilters)) slice else null
+                            } else null
+
+                        val verticalMatched: List<CrashRecord>? =
+                            if ((dir == com.example.data.model.ColorMatchDirection.VERTICAL ||
+                                    dir == com.example.data.model.ColorMatchDirection.BOTH) &&
+                                targetColors.isNotEmpty() &&
+                                stepSlice.size >= ((targetColors.size - 1) * cols + 1)
+                            ) {
+                                val verticalSlice = (0 until targetColors.size).map { idx ->
+                                    val offsetFromNewest = (targetColors.size - 1 - idx) * cols
+                                    stepSlice[stepSlice.size - 1 - offsetFromNewest]
+                                }
+                                if (matchesColorAndHexSequence(verticalSlice, targetColors, hexFilters)) verticalSlice else null
+                            } else null
+
+                        val matchedSlice = horizontalMatched ?: verticalMatched
+                        val matchModeLabel = when {
+                            horizontalMatched != null && verticalMatched != null -> "Horizontal & Vertical"
+                            verticalMatched != null -> "Vertical (${cols} cols)"
+                            else -> "Horizontal"
+                        }
+
+                        if (matchedSlice != null) {
+                            val anchor = matchedSlice.first()
+                            val occKey = "stratC_${strategy.id}_${stepLatest.gameId}_${anchor.dedupKey}_${stepLatest.dedupKey}"
+                            safeLogD("Color pattern REACHED '${strategy.name}': latest=${formatMultiplier(stepLatest.multiplier)} (${stepLatest.colorCategory.displayName} ${stepLatest.detectedColorHex}), mode=$matchModeLabel")
+                            val cooldownRepeat = nextStrat.lastTriggeredOccurrenceKey == occKey &&
+                                strategy.repeatPolicy == com.example.data.model.RepeatNotificationPolicy.COOLDOWN_MINUTES &&
+                                strategy.repeatCooldownMinutes > 0 &&
+                                (nowMs - nextStrat.lastNotifiedAtMs) >= strategy.repeatCooldownMinutes * 60_000L
+                            if ((nextStrat.lastTriggeredOccurrenceKey != occKey && emittedOccKeys.add(occKey)) || cooldownRepeat) {
+                                val hourStart = com.example.data.model.CalendarHourUtils.hourStartFor(stepLatest.crashTimestamp)
+                                val seqDesc = targetColors.mapIndexed { idx, c ->
+                                    hexFilters.getOrNull(idx)?.takeIf { !it.equals("ANY", true) } ?: (c?.displayName ?: "ANY")
+                                }.joinToString(" -> ")
+                                val hexNote = matchedSlice.joinToString(", ") { it.detectedColorHex }
+                                occurrences.add(
+                                    com.example.data.model.PatternOccurrenceRecord(
+                                        occurrenceKey = occKey,
+                                        strategyId = strategy.id,
+                                        strategyName = strategy.name,
+                                        gameId = stepLatest.gameId,
+                                        gameName = stepLatest.gameName,
+                                        patternType = "${strategy.strategyMode.name}_$matchModeLabel",
+                                        triggerTimestampMs = stepLatest.crashTimestamp,
+                                        hourStartTimestamp = hourStart,
+                                        detailsSummary = "Observed $matchModeLabel color sequence: $seqDesc ($hexNote)",
+                                        firstMatchedTimestampMs = anchor.crashTimestamp
+                                    )
                                 )
-                            )
-                            alertEvents.add(
-                                PatternAlertEvent(
-                                    strategy = nextStrat,
-                                    notificationType = StrategyNotificationType.STRATEGY_REACHED,
-                                    title = "${latest.gameName}: ${strategy.name}",
-                                    message = "Observed $matchModeLabel color sequence $seqDesc (latest ${formatMultiplier(latest.multiplier)} · ${latest.detectedColorHex}).",
-                                    triggeringRecordKey = latest.dedupKey,
-                                    triggeringMultiplier = latest.multiplier,
-                                    occurrenceKey = occKey,
-                                    timestampMs = nowMs
+                                alertEvents.add(
+                                    PatternAlertEvent(
+                                        strategy = nextStrat,
+                                        notificationType = StrategyNotificationType.STRATEGY_REACHED,
+                                        title = "${stepLatest.gameName}: ${strategy.name}",
+                                        message = "Observed $matchModeLabel color sequence $seqDesc (latest ${formatMultiplier(stepLatest.multiplier)} · ${stepLatest.detectedColorHex}).",
+                                        triggeringRecordKey = stepLatest.dedupKey,
+                                        triggeringMultiplier = stepLatest.multiplier,
+                                        occurrenceKey = occKey,
+                                        timestampMs = nowMs
+                                    )
                                 )
-                            )
+                                nextStrat = nextStrat.copy(
+                                    lastTriggeredOccurrenceKey = occKey,
+                                    lastNotifiedAtMs = nowMs,
+                                    currentlyReached = true,
+                                    currentlyApproaching = false
+                                )
+                            } else {
+                                nextStrat = nextStrat.copy(
+                                    currentlyReached = true,
+                                    currentlyApproaching = false
+                                )
+                            }
+                        } else {
+                            var prefixMatched = 0
+                            if (targetColors.size >= 2) {
+                                for (k in (targetColors.size - 1) downTo 1) {
+                                    if (stepSlice.size >= k) {
+                                        val tailSlice = stepSlice.takeLast(k)
+                                        if (matchesColorAndHexSequence(tailSlice, targetColors.take(k), hexFilters.take(k))) {
+                                            prefixMatched = k
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            val isApproaching = targetColors.size >= 2 && prefixMatched == targetColors.size - 1
+                            safeLogD("Color pattern not matched '${strategy.name}': latest=${formatMultiplier(stepLatest.multiplier)} (${stepLatest.colorCategory.displayName} ${stepLatest.detectedColorHex}), dir=$dir, prefix=$prefixMatched/${targetColors.size}")
                             nextStrat = nextStrat.copy(
-                                lastTriggeredOccurrenceKey = occKey,
-                                lastNotifiedAtMs = nowMs,
-                                currentlyReached = true,
-                                currentlyApproaching = false
+                                currentlyReached = false,
+                                currentlyApproaching = isApproaching
                             )
                         }
-                    } else {
-                        safeLogD("Color pattern not matched '${strategy.name}': latest=${formatMultiplier(latest.multiplier)} (${latest.colorCategory.displayName} ${latest.detectedColorHex}), dir=$dir, seq=${targetColors.joinToString(",") { it?.displayName ?: "ANY" }}")
-                        nextStrat = nextStrat.copy(currentlyReached = false, currentlyApproaching = false)
                     }
                     updatedStrategies.add(nextStrat)
                 }
@@ -1177,10 +1249,27 @@ class PatternDetectionEngine {
             )
         }
 
-        val chronological = crashRecords.sortedWith(compareBy({ it.crashTimestamp }, { it.id }))
+        val hasValidUserStrategy = enabled.any {
+            !it.isDefaultPatternDefinition() &&
+                com.example.data.model.StrategyRangeValidator.validate(it, emptyList()).isValid
+        }
+        val activeStrategies = if (hasValidUserStrategy) {
+            enabled.filter { !it.isDefaultPatternDefinition() }
+        } else {
+            enabled
+        }
+        val chronological = crashRecords
+            .sortedWith(compareBy({ it.crashTimestamp }, { it.observationOrder }, { it.id }))
+            .let { sorted ->
+                val seenKeys = HashSet<String>(sorted.size)
+                sorted.filter { rec ->
+                    val key = rec.dedupKey.trim()
+                    key.isEmpty() || seenKeys.add(key)
+                }
+            }
         var bestProgress: PatternProgress? = null
 
-        for (strategy in enabled) {
+        for (strategy in activeStrategies) {
             if (!activeGameId.isNullOrBlank() &&
                 !strategy.targetGameId.equals("ALL", ignoreCase = true) &&
                 !strategy.targetGameId.equals(activeGameId, ignoreCase = true)
@@ -1235,7 +1324,9 @@ class PatternDetectionEngine {
         val sig = strategy.lastTriggeredOccurrenceKey.orEmpty()
         val canonicalId = com.example.data.model.ContinuousRecoveryTargets.resolveId(strategy)
         val wrongGameSig = isOccurrenceSignatureForOtherGame(sig, activeGameId)
-        if (strategy.currentlyReached && sig.isNotBlank() && !wrongGameSig) {
+        val isTimeStrategy = strategy.strategyMode == com.example.data.model.StrategyMode.STRATEGY_B_BIG_INTERVALS ||
+            sig.startsWith("specTime_")
+        if (isTimeStrategy && strategy.currentlyReached && sig.isNotBlank() && !wrongGameSig) {
             return PatternProgress(
                 ruleName = strategy.name,
                 matchedCount = 1,
@@ -1370,7 +1461,29 @@ class PatternDetectionEngine {
             }
 
             com.example.data.model.StrategyMode.STRATEGY_C_COLOR_PATTERNS -> {
-                val targets = strategy.getColorSequence()
+                val seqValidation = strategy.validateColorSequence()
+                if (!seqValidation.isValid) {
+                    return PatternProgress(
+                        ruleName = strategy.name,
+                        matchedCount = 0,
+                        requiredCount = 1,
+                        isMatched = false,
+                        signalStage = PatternSignalStage.NONE,
+                        statusText = "${strategy.name}: Invalid pattern (${seqValidation.errors.firstOrNull() ?: "check config"})",
+                        triggerSignature = "",
+                        strategyDbId = strategy.id,
+                        canonicalStrategyId = canonicalId
+                    )
+                }
+                val hexFilters = strategy.getCustomHexSequence()
+                val targets: List<com.example.data.model.CrashColorCategory?> = if (seqValidation.parsedColors.isNotEmpty()) {
+                    seqValidation.parsedColors
+                } else {
+                    hexFilters.map { hex ->
+                        if (hex.equals("ANY", ignoreCase = true)) null
+                        else com.example.data.model.ColorClassifier.classifyHex(hex)
+                    }
+                }
                 val req = targets.size.coerceAtLeast(1)
                 var matched = 0
                 if (targets.isNotEmpty() && scoped.isNotEmpty()) {
@@ -1378,7 +1491,7 @@ class PatternDetectionEngine {
                         if (scoped.size >= k) {
                             val slice = scoped.takeLast(k)
                             val subTargets = targets.take(k)
-                            val subHex = strategy.getCustomHexSequence().take(k)
+                            val subHex = hexFilters.take(k)
                             if (matchesColorAndHexSequence(slice, subTargets, subHex)) {
                                 matched = k
                                 break
@@ -1386,8 +1499,9 @@ class PatternDetectionEngine {
                         }
                     }
                 }
+                val isMatchedNow = matched >= req
                 val stage = when {
-                    matched >= req && strategy.currentlyReached -> PatternSignalStage.HIGH_SIGNAL
+                    isMatchedNow -> PatternSignalStage.HIGH_SIGNAL
                     req >= 2 && matched == req - 1 -> PatternSignalStage.PRE_SIGNAL
                     else -> PatternSignalStage.NONE
                 }
@@ -1395,10 +1509,10 @@ class PatternDetectionEngine {
                     ruleName = strategy.name,
                     matchedCount = matched,
                     requiredCount = req,
-                    isMatched = matched >= req && strategy.currentlyReached,
+                    isMatched = isMatchedNow,
                     signalStage = stage,
                     statusText = "${strategy.name}: $matched/$req (${strategy.summaryDescription()})",
-                    triggerSignature = sig,
+                    triggerSignature = if (isMatchedNow) sig else "",
                     strategyDbId = strategy.id,
                     canonicalStrategyId = canonicalId
                 )

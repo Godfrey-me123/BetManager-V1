@@ -1234,7 +1234,7 @@ class BetSequence(
         }
         var activeCalibratedBetBtn = betButton
         var activeCalibratedScan = scan
-        if (driver.hasImeWindow() || activeCalibratedScan.hasImeWindow) {
+        if (driver.hasImeWindow()) {
             val remainingMs = (BUDGET_MS - (timeProvider() - timings.ownershipAcquiredAtMs)).coerceAtLeast(150L)
             val imeSettle = driver.closeKeyboardAndWaitLayoutSettleDetailed(
                 settleIntervalMs = 20L,
@@ -1243,7 +1243,7 @@ class BetSequence(
                 preKeyboardBetBounds = null
             )
             val postImeScan = imeSettle.scan
-            if (postImeScan == null || postImeScan.hasImeWindow || driver.hasImeWindow()) {
+            if (postImeScan == null || driver.hasImeWindow()) {
                 return abort(
                     targetStake,
                     imeSettle.failureReason ?: "Keyboard refused to close before calibrated Bet tap",
@@ -1793,7 +1793,7 @@ class BetSequence(
             preKeyboardBetBounds = null
         )
         val postImeScan = imeSettle.scan
-        if (postImeScan == null || postImeScan.hasImeWindow || driver.hasImeWindow()) {
+        if (postImeScan == null || driver.hasImeWindow()) {
             return null to (imeSettle.failureReason ?: "Keyboard refused to close before Bet tap")
         }
         if (postImeScan.phase != GamePhase.BETTING_OPEN ||

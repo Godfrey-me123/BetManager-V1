@@ -811,6 +811,12 @@ class AutoTouchDriver(
     @Volatile
     var lastOperationOrder: List<String> = emptyList()
 
+    @Volatile
+    private var lastImeDismissBackAtMs: Long = Long.MIN_VALUE / 2
+
+    @Volatile
+    private var imeClosedSinceLastBack: Boolean = true
+
     fun invalidateVerifiedStakeCache() {
         lastVerifiedStake = null
     }
@@ -1188,11 +1194,35 @@ class AutoTouchDriver(
             platform.hasExternalWindowAt(bounds)
         }
 
-    fun hasImeWindow(): Boolean = platform.hasImeWindow()
+    fun hasImeWindow(): Boolean = isImeVisibleAndTrack()
 
-    /** Guarded keyboard-close helper: dispatches GLOBAL_ACTION_BACK ONLY when an IME window is visible. */
+    private fun isImeVisibleAndTrack(): Boolean {
+        val visible = platform.hasImeWindow()
+        if (!visible) {
+            imeClosedSinceLastBack = true
+        }
+        return visible
+    }
+
+    /** Guarded keyboard-close helper: dispatches GLOBAL_ACTION_BACK ONLY when an IME window is visible and not already closing. */
     fun performGlobalBack(sourceFunction: String = "AutoTouchDriver.performGlobalBack"): ClickResult {
         val screen = resolveCurrentScreen(allowFallbackScan = false)
+        val imeVisible = isImeVisibleAndTrack()
+        val nowMs = platform.currentTimeMs()
+        if (imeVisible && !imeClosedSinceLastBack && (nowMs - lastImeDismissBackAtMs) in 0L until IME_DISMISS_BACK_COOLDOWN_MS) {
+            val cooldownReason = "Keyboard dismiss already dispatched; waiting for IME close animation"
+            recordAuditEvent(
+                sourceFunction = sourceFunction,
+                actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
+                decision = TouchAuditDecision.REJECTED_EXIT_GUARD,
+                reason = cooldownReason,
+                target = null,
+                tapX = null,
+                tapY = null,
+                screen = screen
+            )
+            return ClickResult(ClickOutcome.REFUSED_DISABLED, cooldownReason)
+        }
         val safety = evaluateTouchSafety(TouchActionType.KEYBOARD_DISMISS_BACK, null, -1f, -1f, screen)
         if (!safety.allowed) {
             recordAuditEvent(
@@ -1218,6 +1248,10 @@ class AutoTouchDriver(
             screen = screen
         )
         val ok = platform.performGlobalBack()
+        if (ok) {
+            lastImeDismissBackAtMs = platform.currentTimeMs()
+            imeClosedSinceLastBack = !platform.hasImeWindow()
+        }
         recordAuditEvent(
             sourceFunction = sourceFunction,
             actionType = TouchActionType.KEYBOARD_DISMISS_BACK,
@@ -2671,11 +2705,11 @@ class AutoTouchDriver(
             }
 
             // Dismiss keyboard AT MOST ONCE per edit if it stayed open after committing.
-            if (!backDispatchedThisEdit && platform.hasImeWindow() && (attemptWriteOk || focusUnavailableForOcr)) {
+            if (!backDispatchedThisEdit && isImeVisibleAndTrack() && (attemptWriteOk || focusUnavailableForOcr)) {
                 delay(60L)
-                if (platform.hasImeWindow()) {
+                if (isImeVisibleAndTrack()) {
                     backDispatchedThisEdit = true
-                    platform.performGlobalBack()
+                    performGlobalBack("AutoTouchDriver.editOcrFieldViaKeyboard")
                 }
             }
 
@@ -3122,23 +3156,19 @@ class AutoTouchDriver(
 
     suspend fun ensureImeDismissed(
         timeoutMs: Long = 500L,
-        maxAttempts: Int = 3
+        maxAttempts: Int = 1
     ): Boolean {
-        if (!platform.hasImeWindow()) return true
+        if (!isImeVisibleAndTrack()) return true
         val deadline = platform.currentTimeMs() + timeoutMs.coerceAtLeast(100L)
-        var attempts = 0
-        while (attempts < maxAttempts && platform.hasImeWindow()) {
+        if (maxAttempts > 0) {
+            // Dispatch at most ONE guarded Back per keyboard-close cycle to avoid racing the close animation
+            // and accidentally sending a second Back to the game/browser after the IME closes.
             performGlobalBack("AutoTouchDriver.ensureImeDismissed")
-            attempts++
-            val stepDeadline = minOf(deadline, platform.currentTimeMs() + 140L)
-            while (platform.hasImeWindow() && platform.currentTimeMs() < stepDeadline) {
-                delay(20L)
-            }
-            if (!platform.hasImeWindow() || platform.currentTimeMs() >= deadline) {
-                break
-            }
         }
-        return !platform.hasImeWindow()
+        while (isImeVisibleAndTrack() && platform.currentTimeMs() < deadline) {
+            delay(20L)
+        }
+        return !isImeVisibleAndTrack()
     }
 
     suspend fun closeKeyboardAndWaitLayoutSettleDetailed(
@@ -3151,12 +3181,10 @@ class AutoTouchDriver(
         if (shouldYield()) {
             return LayoutSettleResult(scan = null, failureReason = "Yielded to priority bet execution")
         }
-        var imeDismissAttempts = 0
-        var lastBackAtMs = 0L
-        if (platform.hasImeWindow()) {
+        var backDispatchedForSettle = false
+        if (isImeVisibleAndTrack()) {
             performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
-            imeDismissAttempts++
-            lastBackAtMs = platform.currentTimeMs()
+            backDispatchedForSettle = true
         }
         val effectivePollDelayMs = minOf(settleIntervalMs.coerceAtLeast(8L), 15L)
         val deadline = platform.currentTimeMs() + timeoutMs
@@ -3181,13 +3209,12 @@ class AutoTouchDriver(
                 }
             }
 
-            val imeStillOpen = scan.hasImeWindow || platform.hasImeWindow()
+            // Always consult live IME window state rather than potentially stale scan.hasImeWindow.
+            val imeStillOpen = isImeVisibleAndTrack()
             if (imeStillOpen) {
-                val nowMs = platform.currentTimeMs()
-                if (imeDismissAttempts < 3 && (imeDismissAttempts == 0 || nowMs >= lastBackAtMs + 45L)) {
+                if (!backDispatchedForSettle) {
                     performGlobalBack("AutoTouchDriver.closeKeyboardAndWaitLayoutSettleDetailed")
-                    imeDismissAttempts++
-                    lastBackAtMs = platform.currentTimeMs()
+                    backDispatchedForSettle = true
                 }
                 if (platform.currentTimeMs() >= deadline) {
                     return LayoutSettleResult(
@@ -3275,6 +3302,8 @@ class AutoTouchDriver(
     }
 
     companion object {
+        private const val IME_DISMISS_BACK_COOLDOWN_MS = 900L
+
         /**
          * Pure helper based on AutoTouch MacroParser/AutoService exact vs partial match priority.
          */

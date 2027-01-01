@@ -87,7 +87,10 @@ interface SystemNotificationDispatcher {
 
 object AlarmAudioController {
     private const val TAG = "AlarmAudioController"
-    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val scopeExceptionHandler = kotlinx.coroutines.CoroutineExceptionHandler { _, throwable ->
+        com.example.diagnostics.AppDiagnostics.recordCoroutineException(lastAppContext, TAG, throwable)
+    }
+    private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob() + scopeExceptionHandler)
 
     private val _isAlarmRinging = MutableStateFlow(false)
     val isAlarmRinging: StateFlow<Boolean> = _isAlarmRinging.asStateFlow()

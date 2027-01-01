@@ -1,10 +1,12 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.provider.Settings
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -22,6 +24,7 @@ import com.example.data.engine.StatisticalAnalysisEngine
 import com.example.data.engine.StatisticalReport
 import com.example.data.local.BetManagerDatabase
 import com.example.data.local.BetManagerRepository
+import com.example.data.local.DailyOutcomeSummary
 import com.example.data.model.AfterLossMode
 import com.example.data.model.BettingMode
 import com.example.data.model.CashOutMode
@@ -33,9 +36,11 @@ import com.example.data.model.NotificationSettings
 import com.example.data.model.PatternOccurrenceRecord
 import com.example.data.model.RoundRecord
 import com.example.data.model.StrategyConfig
+import com.example.data.model.StrategyRangeValidator
 import com.example.data.model.StrategyRule
 import com.example.service.ScreenEarnerAccessibilityService
 import com.example.service.StrategyNotificationManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -128,10 +133,14 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     val todayProfit: StateFlow<Double> = repository.todayProfitFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
+    val dailyOutcomeSummary: StateFlow<DailyOutcomeSummary> = repository.dailyOutcomeSummaryFlow()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DailyOutcomeSummary())
+
     val logs: StateFlow<List<DiagnosticLogEntry>> = repository.logsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val keepScreenAwake: StateFlow<Boolean> = repository.keepScreenAwakeFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StrategyConfig().keepScreenAwake)
 
     val alarmHighSignalEnabled: StateFlow<Boolean> = repository.alarmHighSignalFlow
     val preSignalNotificationEnabled: StateFlow<Boolean> = repository.preSignalNotificationFlow
@@ -139,12 +148,56 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     val alertVibrationEnabled: StateFlow<Boolean> = repository.alertVibrationFlow
     val gameExitAlarmEnabled: StateFlow<Boolean> = repository.gameExitAlarmFlow
 
+    private val dateChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            repository.refreshDayBounds()
+        }
+    }
+    private var dateReceiverRegistered = false
+
     init {
         engine.attachExitAlarmContext(application)
         engine.attachStrategyNotificationManager(notificationManager)
-        viewModelScope.launch {
-            repository.ensureInitialized()
+        runCatching {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_DATE_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+                addAction(Intent.ACTION_TIME_CHANGED)
+            }
+            application.registerReceiver(dateChangeReceiver, filter)
+            dateReceiverRegistered = true
+        }.onFailure { err ->
+            com.example.diagnostics.AppDiagnostics.recordNonFatalCrash(
+                application,
+                "BetManagerViewModel.registerDateReceiver",
+                err
+            )
         }
+        viewModelScope.launch {
+            runCatching {
+                repository.refreshDayBounds()
+                repository.ensureInitialized()
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                com.example.diagnostics.AppDiagnostics.recordNonFatalCrash(
+                    application,
+                    "BetManagerViewModel.ensureInitialized",
+                    err
+                )
+            }
+        }
+    }
+
+    override fun onCleared() {
+        if (dateReceiverRegistered) {
+            runCatching { getApplication<Application>().unregisterReceiver(dateChangeReceiver) }
+            dateReceiverRegistered = false
+        }
+        super.onCleared()
+    }
+
+    fun refreshDayRollover() {
+        repository.refreshDayBounds()
     }
 
     fun selectPatternGameId(gameId: String) {
@@ -153,43 +206,71 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun saveCustomStrategy(strategy: CustomPatternStrategy) {
         viewModelScope.launch {
-            val crashes = repository.getCrashRecords()
-            val latestCrashKey = crashes.lastOrNull()?.dedupKey
-            val baselineKey = if (latestCrashKey != null) "baseline_${strategy.id}_$latestCrashKey" else null
-            val stratToSave = strategy.copy(
-                currentlyReached = false,
-                currentlyApproaching = false,
-                lastEvaluatedRecordKey = latestCrashKey,
-                lastTriggeredOccurrenceKey = baselineKey ?: strategy.lastTriggeredOccurrenceKey
-            )
-            val savedId = repository.saveCustomStrategy(stratToSave)
-            val resolvedId = if (strategy.id == 0L) savedId else strategy.id
-            repository.log(
-                LogCategory.STRATEGY,
-                "Saved strategy: ${strategy.name}",
-                strategy.summaryDescription()
-            )
-            // Re-evaluate against current crash history for display and establish safe live baseline
-            if (crashes.isNotEmpty()) {
+            try {
                 val cfg = repository.getConfig()
-                val allStrategies = repository.getCustomStrategies()
-                val batch = patternDetectionEngine.evaluateStrategiesOnCrashRecords(
-                    strategies = allStrategies,
-                    crashRecords = crashes,
-                    lowThreshold = cfg.lowThreshold,
-                    bigThreshold = cfg.bigThreshold
+                val existing = repository.getCustomStrategies()
+                val validation = StrategyRangeValidator.validate(
+                    candidate = strategy,
+                    existing = existing,
+                    configuredLowThreshold = cfg.lowThreshold,
+                    configuredBigThreshold = cfg.bigThreshold
                 )
-                batch.updatedStrategies.filter { it.id == resolvedId }.forEach {
-                    repository.updateCustomStrategy(it)
+                if (!validation.isValid) {
+                    val reason = validation.blockingErrors.joinToString("; ")
+                    repository.log(LogCategory.ERROR, "Rejected invalid strategy: ${strategy.name}", reason)
+                    return@launch
                 }
-                repository.recordPatternOccurrences(batch.newOccurrences)
-                // Consume past occurrence signatures so they cannot trigger automatic bets
-                batch.events.forEach { ev ->
-                    repository.saveConsumedTriggerSignature(ev.occurrenceKey)
-                    engine.markSignatureConsumed(ev.occurrenceKey)
+
+                val crashes = repository.getCrashRecords()
+                val latestCrashKey = crashes.lastOrNull()?.dedupKey
+                val baselineKey = if (latestCrashKey != null) "baseline_${strategy.id}_$latestCrashKey" else null
+                val stratToSave = strategy.copy(
+                    currentlyReached = false,
+                    currentlyApproaching = false,
+                    lastEvaluatedRecordKey = latestCrashKey,
+                    lastTriggeredOccurrenceKey = baselineKey ?: strategy.lastTriggeredOccurrenceKey
+                )
+                val savedId = repository.saveCustomStrategy(stratToSave)
+                val resolvedId = if (strategy.id == 0L) savedId else strategy.id
+                repository.log(
+                    LogCategory.STRATEGY,
+                    "Saved strategy: ${strategy.name}",
+                    strategy.summaryDescription()
+                )
+                // Re-evaluate against current crash history for display and establish safe live baseline
+                if (crashes.isNotEmpty()) {
+                    val allStrategies = repository.getCustomStrategies()
+                    val batch = patternDetectionEngine.evaluateStrategiesOnCrashRecords(
+                        strategies = allStrategies,
+                        crashRecords = crashes,
+                        lowThreshold = cfg.lowThreshold,
+                        bigThreshold = cfg.bigThreshold
+                    )
+                    batch.updatedStrategies.filter { it.id == resolvedId }.forEach {
+                        repository.updateCustomStrategy(it)
+                    }
+                    repository.recordPatternOccurrences(batch.newOccurrences)
+                    // Consume past occurrence signatures so they cannot trigger automatic bets
+                    batch.events.forEach { ev ->
+                        repository.saveConsumedTriggerSignature(ev.occurrenceKey)
+                        engine.markSignatureConsumed(ev.occurrenceKey)
+                    }
                 }
+                baselineKey?.let { engine.markSignatureConsumed(it) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                com.example.diagnostics.AppDiagnostics.recordNonFatalCrash(
+                    getApplication(),
+                    "BetManagerViewModel.saveCustomStrategy",
+                    err
+                )
+                repository.log(
+                    LogCategory.ERROR,
+                    "Failed saving strategy: ${strategy.name}",
+                    err.message ?: err.javaClass.simpleName
+                )
             }
-            baselineKey?.let { engine.markSignatureConsumed(it) }
         }
     }
 
@@ -369,7 +450,7 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun toggleKeepScreenAwake(enabled: Boolean) {
-        repository.setKeepScreenAwakeEnabled(enabled)
+        updateConfig(resetEngineProgression = false) { it.copy(keepScreenAwake = enabled) }
     }
 
     fun toggleAlarmHighSignal(enabled: Boolean) {
@@ -430,7 +511,15 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        getApplication<Application>().startActivity(intent)
+        runCatching {
+            getApplication<Application>().startActivity(intent)
+        }.onFailure { err ->
+            com.example.diagnostics.AppDiagnostics.recordNonFatalCrash(
+                getApplication(),
+                "BetManagerViewModel.openAccessibilitySettings",
+                err
+            )
+        }
     }
 
     fun updateBaseStake(value: Double) {
@@ -598,8 +687,7 @@ class BetManagerViewModel(application: Application) : AndroidViewModel(applicati
         transform: (StrategyConfig) -> StrategyConfig
     ) {
         viewModelScope.launch {
-            val current = repository.getConfig()
-            repository.saveConfig(transform(current))
+            repository.updateConfig(transform)
             engine.syncStakeWithConfig(resetProgression = resetEngineProgression)
         }
     }

@@ -1,0 +1,327 @@
+VERSION 09 — Internal engine stop diagnostic audit
+ Evidence-based report only. No wagering / stake / recovery formula changes. Device tests not executed in this environment; findings are from code paths in betmanager-v1 (09).
+
+───
+
+Symptom
+
+App UI stays open; Start/Stop and Auto look “on” or ready, while monitoring / auto-bet processing has stopped.
+
+───
+
+A. Engine lifecycle (what can desync UI vs processing)
+
+State that matters
+
+
+Symbol
+Role
+
+EngineUiState.isRunning
+UI Start/Stop label (Stop when true)
+
+EngineUiState.handAutoBetEnabled
+UI Auto switch (prefs-backed)
+
+EngineUiState.serviceConnected
+Accessibility attached
+
+EngineUiState.monitorStatusLabel / statusLine
+Status text
+
+sessionIntentionallyStopped
+Hard stop / safety / user stop
+
+isStarting
+Start in progress
+
+pausedByAccessibilityInterruption
+Soft pause for reconnect
+
+scheduler.heartbeatJob
+Actual scan loop
+
+startJob / reconnectResumeJob / gameReconnectionJob
+Lifecycle jobs
+
+
+
+UI binding
+
+• Home Start/Stop: engineState.isRunning → SimpleHomeScreen / overlay startStopButton
+• Auto: engineState.handAutoBetEnabled only → does not requireisRunning
+• ViewModel toggle: if (isRunning) stop else start
+
+Transitions that leave “enabled” look while inactive
+
+1. Auto ON while engine stopped (primary UX false positive)
+◦ setHandAutoBetEnabled writes prefs + EngineUiState.handAutoBetEnabled.
+◦ Does not clear when stop() / safety stop / pause runs (stop sets isRunning = false but Auto can stay ON).
+◦ Accessibility content scans even allow:
+isRunning || handAutoBetEnabled || hasActiveBetLock || ACO
+ (ScreenEarnerAccessibilityService)
+◦ Evidence: Auto can show enabled while isRunning == false and heartbeat is stopped → user reads “still active.”
+
+2. setHandAutoBetEnabled(true) auto-calls start()
+◦ AutomationEngine.setHandAutoBetEnabled: if enabled && serviceConnected && !isRunning → start().
+◦ If start() returns early (scheduler == null / betSequence == null), status becomes "Error: Accessibility service not connected" but Auto stays ON.
+◦ Evidence: Auto enabled, Start still “Start”, no LIVE heartbeat.
+
+3. pauseForAccessibilityInterruption
+◦ Stops heartbeat, cancels startJob / reconnectResumeJob, nulls scheduler when detached, sets isRunning = false, monitorStatusLabel = "Reconnecting".
+◦ Correctly turns Start back to “Start”, but Auto remains ON and snapshot keeps wasAutomationRunning = true.
+◦ Resume only via reconnectResumeJob on reconnect; if reconnect never completes, UI can show Auto ON + “Reconnecting” forever with no processing.
+
+4. triggerFailClosedSafetyStop
+◦ Sets sessionIntentionallyStopped = true, isRunning = false, stops heartbeat, persists setStoppedInvalidBalanceOrStake, label "Safety Stopped".
+◦ Auto flag not cleared. Resume blocked if flag stays set.
+◦ Evidence: processing dead; Auto can still look enabled.
+
+5. isRunning == true but heartbeat dead
+◦ Heartbeat is only (re)started in start() success path and ensureHeartbeatAlive (periodic tick + accessibility reconnected).
+◦ ScanScheduler.setMode(SETUP) does not cancel heartbeat; only stopHeartbeat() does.
+◦ If something calls stopHeartbeat() without clearing isRunning (or heartbeat job dies and watchdog does not run), UI shows Stop (running) while no S4 scans run.
+◦ ensureHeartbeatAlive no-ops when !isRunning || isStarting || sessionIntentionallyStopped || isAppExited || isHeartbeatActive.
+
+6. onAccessibilityInterrupt
+◦ Logs only; does not pause or stop. Real pause is pauseForAccessibilityInterruption / detachAccessibility on unbind.
+◦ Interrupt alone is not the silent stop.
+
+7. start() early return
+◦ if (isRunning || isStarting) return — second Start ignored.
+◦ Missing scheduler: status error, isRunning stays false; Auto may still be true.
+
+───
+
+B. Recovery interruptions
+
+
+Check
+Finding
+Functions
+
+Recovery starts but never completes
+Possible: gameReconnectionJob cancelled by start(), stop(), triggerFailClosedSafetyStop, or new reconnect
+scheduleGameReconnection, start, stop, triggerFailClosedSafetyStop
+
+Game visible but session stays paused
+isRunning false after pause; resume needs start(fromReconnect=true) from reconnectResumeJob with scheduler != null
+pauseForAccessibilityInterruption, attach/reconnect path ~1850–1880
+
+Reconnect jobs cancelled
+Explicit cancel on start/stop/safety/pause
+Same as above
+
+Stale snapshot overwrites
+On init/restore: sessionIntentionallyStopped = appExited \|\| snapshot.intentionallyStopped; progression prefers authoritative prefs; recovery state normalized to RECOVERY_PENDING
+restore block ~1288–1390
+
+Recovery status vs engine status
+Pause sets RECOVERY_PENDING + isRunning=false; engine “Stop” label vs recovery “Reconnecting” can disagree with Auto ON
+pauseForAccessibilityInterruption state update
+
+Missing game classification persists
+lockedSessionGameId / snapshot identity can keep recovery / reconnect logic oriented at old game
+session lock fields + GameSessionRecoveryManager
+
+
+
+Evidence: After detach, snapshot is forced sessionActive=true, intentionallyStopped=false, wasAutomationRunning=true even though isRunning=false. That is intentional for resume, but if accessibility never returns a live scheduler, UI/recovery claim “resumable” while monitoring is off.
+
+───
+
+C. Silent failures
+
+
+Mechanism
+Behaviour
+Risk
+
+Heartbeat catch in ScanScheduler
+Errors passed to onHeartbeatError; loop continues unless job cancelled
+Temporary scan fail OK; cancel without isRunning=false → silent dead loop
+
+start() initial scan catch
+Logs and continues to heartbeat
+OK if heartbeat starts; not silent full stop
+
+ACO monitor catch
+Logs, continues
+OK
+
+triggerFailClosedSafetyStop
+Not silent — sets Safety Stopped + prefs flag
+Persistent until cleared
+
+repository.isStoppedInvalidBalanceOrStake()
+Blocks start(fromReconnect=true)
+Auto/reconnect look “ready” but start aborts
+
+Service onUnbind → detachAccessibility
+Pause or full stop
+If preserve path, processing stops until resume
+
+CancellationException
+Rethrown in several places; startJob finally only clears isStarting
+If cancelled after isRunning=true and before heartbeat, depends on whether pause/stop also ran
+
+
+
+No full stack traces from a live device in this audit; the persistent stop classes are: safety prefs flag, sessionIntentionallyStopped, detached scheduler with no successful start(), dead heartbeat with stale isRunning.
+
+───
+
+D. Root cause (ranked)
+
+R1 — Dual “enabled” signals (main UX bug)
+• Start = isRunning
+• Auto = handAutoBetEnabled (independent)
+ User sees Auto (and sometimes overall “armed”) while the engine is not running and heartbeat is off.
+
+R2 — Soft pause / detach
+pauseForAccessibilityInterruption correctly stops processing (isRunning=false, stopHeartbeat, optional scheduler=null) but leaves Auto ON and a resumable snapshot. If resume never succeeds, UI stays “armed.”
+
+R3 — Fail-closed sticky flag
+ Safety stop clears isRunning but not Auto; isStoppedInvalidBalanceOrStake blocks later auto-resume.
+
+R4 — Heartbeat not part of displayed “running”
+ UI does not require scheduler.isHeartbeatActive. Theoretical: isRunning==true + inactive heartbeat → looks running, no work.
+
+R5 — Auto-bet toggle calls start()
+ Couples Auto to start without coupling stop/safety to Auto off → asymmetric state.
+
+───
+
+E. What is not the cause
+
+• BetSequence / stake progression math
+• Pattern detection logic itself
+• Compose navigation
+• Overlay WM flicker (separate issue)
+
+───
+
+F. Operational status visibility (gap)
+
+UiPresentationMapper.resolveSystemState roughly:
+
+• Safety → BLOCKED_SAFETY
+• !serviceConnected || !isRunning → STOPPED
+• recovery flow → FINDING_GAME
+• else watching / in-round / ACO setup
+
+Missing for the reported bug:
+
+• No state for “Auto ON but not running”
+• No state for “Running but heartbeat inactive / scan stale” as a first-class engine flag
+• Auto control does not reflect isRunning / heartbeat
+
+So the UI can show Auto enabled and not clearly show “monitoring inactive.”
+
+───
+
+G. Tests (code-path expectations; not executed on device)
+
+
+#
+Scenario
+Expected if fixed
+Current risk
+
+1
+Service unbind
+isRunning=false, heartbeat stopped, status Reconnecting/Disconnected
+Auto stays ON
+
+2
+Temporary scan error
+Heartbeat continues
+OK if job alive
+
+3
+Recovery interrupted
+Job cancel; status not “Watching”
+Snapshot still resumable
+
+4
+Engine cancel during start
+isStarting=false; not stuck running
+Depends on cancel timing
+
+5
+Stale session restore
+Authoritative progression wins; stop if exited
+OK-ish; recovery pending sticky
+
+6
+Safety stop
+isRunning=false, Safety label
+Auto still ON
+
+7
+UI vs engine
+Start label ↔ isRunning; Auto should not imply running
+Fails today
+
+8
+Restart + reconnect
+start(fromReconnect) only with scheduler
+Blocked by safety flag / null scheduler
+
+
+
+───
+
+H. Affected files / functions
+
+
+File
+Functions / areas
+
+AutomationEngine.kt
+start, stop, stopForExit, setHandAutoBetEnabled, pauseForAccessibilityInterruption, detachAccessibility, onAccessibilityConnected resume, triggerFailClosedSafetyStop, ensureHeartbeatAlive, startConfiguredHeartbeat, processScreenMap / handleScreenEvent
+
+ScanScheduler.kt
+startHeartbeat, stopHeartbeat, isHeartbeatActive, setMode
+
+ScreenEarnerAccessibilityService.kt
+content-scan gate (isRunning \|\| handAutoBetEnabled), cleanup / detachAccessibility
+
+SimpleHomeScreen.kt / FloatingHandsOverlayManager.kt
+Start from isRunning; Auto from handAutoBetEnabled
+
+UiPresentationState.kt
+resolveSystemState — no “armed but inactive”
+
+BetManagerRepository.kt
+isStoppedInvalidBalanceOrStake, hand-auto prefs, session snapshot
+
+
+
+───
+
+I. Direct fix direction (diagnostic recommendation only — no code in this pass)
+
+Without changing wagering logic:
+
+1. Treat “operationally active” as
+isRunning && serviceConnected && scheduler != null && heartbeat active
+ (and not safety-stopped). Drive Start/Stop and primary status from that.
+
+2. Auto toggle must not imply monitoring
+◦ Either: Auto only applies while isRunning (UI: Auto disabled/off when stopped), or
+◦ Label Auto as “Auto when running” and force status Paused / Not monitoring when Auto ON && !isRunning.
+
+3. On stop / safety stop / fail-closed: optionally turn off Auto or keep Auto but force status text that monitoring is stopped (do not look “fully enabled”).
+
+4. On pause/detach: keep current preserve behaviour, but UI must show Reconnecting / Disconnected, not Watching; block Auto from looking like live betting.
+
+5. Watchdog: if isRunning && !isHeartbeatActive → restart heartbeat or force isRunning=false + visible error (no silent dead running).
+
+6. Do not clear safety stops automatically; only surface them clearly and clear Auto’s “active” appearance.
+
+───
+
+Bottom line
+
+Internal processing stops mainly via pause/detach, explicit stop, fail-closed safety, or dead/missing heartbeat. The app still looks enabled because handAutoBetEnabled is independent of isRunning, Auto can stay ON after stops, content-scan gates still treat Auto as active, and status UI does not require a live heartbeat. That mismatch is the evidence-backed root of “Start/Auto look enabled while the engine is not processing.”

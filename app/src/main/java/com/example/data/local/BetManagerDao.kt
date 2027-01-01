@@ -5,6 +5,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import com.example.data.model.AlarmProfileEntity
 import com.example.data.model.CrashRecord
@@ -20,6 +21,31 @@ import com.example.data.model.StrategyConfig
 import com.example.data.model.StrategyRule
 import com.example.data.model.TargetObservationCycleEntity
 import kotlinx.coroutines.flow.Flow
+
+data class DailyOutcomeSummary(
+    val confirmedWins: Int = 0,
+    val confirmedLosses: Int = 0,
+    val confirmedProfit: Double = 0.0,
+    val pendingOrUnverifiedCount: Int = 0,
+    val observationOnlyCount: Int = 0
+)
+
+enum class RoundWriteStatus {
+    INSERTED,
+    PROMOTED_TO_CONFIRMED,
+    PROMOTED_TO_NO_BET,
+    DUPLICATE_CONFIRMED_SKIPPED,
+    DUPLICATE_UNVERIFIED_SKIPPED
+}
+
+data class RoundWriteResult(
+    val rowId: Long,
+    val status: RoundWriteStatus,
+    val previousWon: Boolean? = null,
+    val previousStake: Double? = null,
+    val newWon: Boolean? = null,
+    val newStake: Double? = null
+)
 
 @Dao
 interface BetManagerDao {
@@ -62,20 +88,129 @@ interface BetManagerDao {
     @Query("SELECT * FROM round_records ORDER BY timestampMs DESC, id DESC LIMIT 200")
     fun observeRecentRounds(): Flow<List<RoundRecord>>
 
-    @Query("SELECT * FROM round_records WHERE stakePlaced IS NOT NULL AND stakePlaced > 0 ORDER BY timestampMs DESC, id DESC LIMIT 5")
+    @Query("SELECT * FROM round_records WHERE stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL ORDER BY timestampMs DESC, id DESC LIMIT 5")
     fun observeLastFiveBetResults(): Flow<List<RoundRecord>>
 
-    @Query("SELECT * FROM round_records ORDER BY timestampMs DESC, id DESC LIMIT 50")
+    @Query("SELECT * FROM round_records WHERE stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NULL ORDER BY timestampMs DESC, id DESC LIMIT 20")
+    fun observeRecentUnverifiedBets(): Flow<List<RoundRecord>>
+
+    @Query("SELECT * FROM round_records ORDER BY timestampMs DESC, id DESC LIMIT 200")
     suspend fun getRecentRoundsOnce(): List<RoundRecord>
 
-    @Query("SELECT COALESCE(SUM(profitDelta), 0.0) FROM round_records WHERE timestampMs >= :dayStartMs AND stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL")
-    fun observeTodayProfit(dayStartMs: Long): Flow<Double>
+    @Query("SELECT * FROM round_records WHERE timestampMs >= :dayStartMs AND timestampMs < :dayEndMs ORDER BY timestampMs ASC, id ASC")
+    suspend fun getRoundsInRangeOnce(dayStartMs: Long, dayEndMs: Long): List<RoundRecord>
 
-    @Query("SELECT COALESCE(SUM(profitDelta), 0.0) FROM round_records WHERE timestampMs >= :dayStartMs AND stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL")
-    suspend fun getTodayProfitOnce(dayStartMs: Long): Double
+    @Query("SELECT roundId FROM round_records WHERE roundId LIKE :prefixLike")
+    suspend fun getRoundIdsWithPrefix(prefixLike: String): List<String>
+
+    @Query("SELECT * FROM round_records WHERE roundId = :roundId ORDER BY id DESC LIMIT 1")
+    suspend fun findRoundByRoundId(roundId: String): RoundRecord?
+
+    @Query("SELECT COALESCE(SUM(profitDelta), 0.0) FROM round_records WHERE timestampMs >= :dayStartMs AND timestampMs < :dayEndMs AND stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL")
+    fun observeTodayProfitInRange(dayStartMs: Long, dayEndMs: Long): Flow<Double>
+
+    @Query("SELECT COALESCE(SUM(profitDelta), 0.0) FROM round_records WHERE timestampMs >= :dayStartMs AND timestampMs < :dayEndMs AND stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL")
+    suspend fun getTodayProfitInRangeOnce(dayStartMs: Long, dayEndMs: Long): Double
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won = 1 THEN 1 ELSE 0 END), 0) AS confirmedWins,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won = 0 THEN 1 ELSE 0 END), 0) AS confirmedLosses,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL THEN profitDelta ELSE 0.0 END), 0.0) AS confirmedProfit,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NULL THEN 1 ELSE 0 END), 0) AS pendingOrUnverifiedCount,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NULL OR stakePlaced <= 0 THEN 1 ELSE 0 END), 0) AS observationOnlyCount
+        FROM round_records
+        WHERE timestampMs >= :dayStartMs AND timestampMs < :dayEndMs
+    """)
+    fun observeDailyOutcomeSummary(dayStartMs: Long, dayEndMs: Long): Flow<DailyOutcomeSummary>
+
+    @Query("""
+        SELECT
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won = 1 THEN 1 ELSE 0 END), 0) AS confirmedWins,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won = 0 THEN 1 ELSE 0 END), 0) AS confirmedLosses,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL THEN profitDelta ELSE 0.0 END), 0.0) AS confirmedProfit,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NULL THEN 1 ELSE 0 END), 0) AS pendingOrUnverifiedCount,
+            COALESCE(SUM(CASE WHEN stakePlaced IS NULL OR stakePlaced <= 0 THEN 1 ELSE 0 END), 0) AS observationOnlyCount
+        FROM round_records
+        WHERE timestampMs >= :dayStartMs AND timestampMs < :dayEndMs
+    """)
+    suspend fun getDailyOutcomeSummaryOnce(dayStartMs: Long, dayEndMs: Long): DailyOutcomeSummary
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRound(round: RoundRecord): Long
+
+    @Update
+    suspend fun updateRound(round: RoundRecord)
+
+    @Transaction
+    suspend fun insertRoundSafelyWithStatus(round: RoundRecord): RoundWriteResult {
+        val cleanId = round.roundId.trim()
+        if (cleanId.isNotEmpty()) {
+            val existing = findRoundByRoundId(cleanId)
+            if (existing != null) {
+                if (existing.won != null) {
+                    // Never overwrite or duplicate an already-confirmed win/loss record.
+                    return RoundWriteResult(
+                        rowId = existing.id,
+                        status = RoundWriteStatus.DUPLICATE_CONFIRMED_SKIPPED,
+                        previousWon = existing.won,
+                        previousStake = existing.stakePlaced,
+                        newWon = round.won,
+                        newStake = round.stakePlaced
+                    )
+                }
+                if (round.won != null && round.stakePlaced != null && round.stakePlaced > 0.0) {
+                    // Promote an unverified/pending record only when a confirmed outcome arrives.
+                    updateRound(round.copy(id = existing.id, roundId = cleanId))
+                    return RoundWriteResult(
+                        rowId = existing.id,
+                        status = RoundWriteStatus.PROMOTED_TO_CONFIRMED,
+                        previousWon = existing.won,
+                        previousStake = existing.stakePlaced,
+                        newWon = round.won,
+                        newStake = round.stakePlaced
+                    )
+                }
+                if (round.won == null &&
+                    round.stakePlaced == null &&
+                    round.strategyName == "NO BET" &&
+                    existing.stakePlaced != null &&
+                    existing.stakePlaced > 0.0
+                ) {
+                    // Resolve a previously unverified placed-bet row to NO BET so it stops counting as pending.
+                    updateRound(round.copy(id = existing.id, roundId = cleanId))
+                    return RoundWriteResult(
+                        rowId = existing.id,
+                        status = RoundWriteStatus.PROMOTED_TO_NO_BET,
+                        previousWon = existing.won,
+                        previousStake = existing.stakePlaced,
+                        newWon = null,
+                        newStake = null
+                    )
+                }
+                return RoundWriteResult(
+                    rowId = existing.id,
+                    status = RoundWriteStatus.DUPLICATE_UNVERIFIED_SKIPPED,
+                    previousWon = existing.won,
+                    previousStake = existing.stakePlaced,
+                    newWon = round.won,
+                    newStake = round.stakePlaced
+                )
+            }
+        }
+        val insertedId = insertRound(round.copy(roundId = cleanId))
+        return RoundWriteResult(
+            rowId = insertedId,
+            status = RoundWriteStatus.INSERTED,
+            previousWon = null,
+            previousStake = null,
+            newWon = round.won,
+            newStake = round.stakePlaced
+        )
+    }
+
+    @Transaction
+    suspend fun insertRoundSafely(round: RoundRecord): Long = insertRoundSafelyWithStatus(round).rowId
 
     @Query("SELECT * FROM diagnostic_logs ORDER BY timestampMs DESC, id DESC LIMIT 300")
     fun observeLogs(): Flow<List<DiagnosticLogEntry>>
@@ -89,8 +224,8 @@ interface BetManagerDao {
     @Query("DELETE FROM diagnostic_logs")
     suspend fun clearLogs()
 
-    // ---- session wipe (app closed / exited / fresh launch) ----
-    @Query("DELETE FROM round_records WHERE NOT (stakePlaced IS NOT NULL AND stakePlaced > 0 AND won IS NOT NULL AND timestampMs >= :dayStartMs)")
+    // ---- session wipe (preserve today's settled AND today's placed pending/unverified records) ----
+    @Query("DELETE FROM round_records WHERE NOT (stakePlaced IS NOT NULL AND stakePlaced > 0 AND timestampMs >= :dayStartMs)")
     suspend fun clearUnsettledAndHistoricalRounds(dayStartMs: Long)
 
     @Query("DELETE FROM round_records")
@@ -143,11 +278,41 @@ interface BetManagerDao {
     @Query("SELECT * FROM pattern_occurrences ORDER BY triggerTimestampMs ASC, id ASC")
     suspend fun getPatternOccurrences(): List<PatternOccurrenceRecord>
 
+    @Query("SELECT id FROM pattern_occurrences WHERE occurrenceKey = :occurrenceKey LIMIT 1")
+    suspend fun findPatternOccurrenceIdByKey(occurrenceKey: String): Long?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPatternOccurrence(record: PatternOccurrenceRecord): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPatternOccurrences(records: List<PatternOccurrenceRecord>)
+
+    @Transaction
+    suspend fun insertPatternOccurrenceIfAbsent(record: PatternOccurrenceRecord): Long {
+        if (record.occurrenceKey.isBlank()) {
+            return insertPatternOccurrence(record)
+        }
+        val existingId = findPatternOccurrenceIdByKey(record.occurrenceKey)
+        if (existingId != null) return existingId
+        return insertPatternOccurrence(record)
+    }
+
+    @Transaction
+    suspend fun insertPatternOccurrencesIfAbsent(records: List<PatternOccurrenceRecord>): Int {
+        if (records.isEmpty()) return 0
+        var inserted = 0
+        val seenInBatch = HashSet<String>(records.size)
+        for (record in records) {
+            val key = record.occurrenceKey.trim()
+            if (key.isNotEmpty()) {
+                if (!seenInBatch.add(key)) continue
+                if (findPatternOccurrenceIdByKey(key) != null) continue
+            }
+            insertPatternOccurrence(record.copy(occurrenceKey = key))
+            inserted++
+        }
+        return inserted
+    }
 
     @Query("SELECT * FROM crash_records ORDER BY crashTimestamp ASC, id ASC")
     fun observeCrashRecords(): Flow<List<CrashRecord>>

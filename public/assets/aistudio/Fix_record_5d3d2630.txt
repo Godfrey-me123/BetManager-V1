@@ -1,0 +1,126 @@
+TARGETED BUG FIX — WIN/LOSS RECORDS AND BALANCE ACCOUNTING
+Project: betmanager-v1 (04).zip
+IMPORTANT
+The application is already working well. Do not rebuild it, redesign it, or change unrelated functionality.
+Fix only the intermittent result-detection, record-persistence and balance-accounting inconsistencies described below.
+1. INVESTIGATE THE MAIN FAILURE
+Sometimes:
+• A win is visibly detected but the daily record is missing or later disappears.
+• A loss is visibly detected but the daily record is missing or later disappears.
+• The displayed balance increases or decreases, but the application does not consistently preserve the correct transaction.
+• A later state update appears to overwrite an earlier result.
+• The dashboard and database sometimes disagree.
+Find the actual root cause before editing.
+2. TRACE THE COMPLETE RESULT PIPELINE
+Inspect these files first:
+• AutomationEngine.kt
+• BetSequence.kt
+• BetManagerDao.kt
+• BetManagerRepository.kt
+• BetManagerViewModel.kt
+• StrategyEvaluator.kt
+• PatternDetectionEngine.kt
+• GameSessionRecoveryManager.kt
+• Related database entities and state models.
+Trace:
+1. Result detection.
+2. Result classification.
+3. Balance observation.
+4. Result persistence.
+5. Database update.
+6. Daily win/loss calculation.
+7. Dashboard refresh.
+8. Session restart and lifecycle restoration.
+Identify where a valid result can be lost, overwritten, duplicated or incorrectly classified.
+3. PREVENT RECORDS FROM DISAPPEARING
+Ensure that:
+• Confirmed results are persisted reliably.
+• A later pending or unverified state cannot overwrite a confirmed result.
+• Duplicate callbacks do not create duplicate transactions.
+• Database updates are atomic where multiple related values must change together.
+• Concurrent updates cannot silently overwrite newer information.
+• UI refreshes do not clear valid persisted records.
+• App restarts do not erase today's records.
+• Historical records remain intact.
+4. CORRECT BALANCE ACCOUNTING
+Trace every balance observation and update.
+Check:
+• Whether increases and decreases are detected consistently.
+• Whether OCR or screen-reading results are incorrectly interpreted.
+• Whether old balance observations are reused.
+• Whether a balance update is applied twice.
+• Whether a stale observation overwrites a newer balance.
+• Whether transaction amounts and resulting balances are confused.
+• Whether failed observations are incorrectly treated as valid zero values.
+Keep actual observed balance, transaction history and calculated reporting values distinct.
+Do not invent a balance when the screen observation is uncertain.
+5. DAILY REPORTING
+Verify that today's totals are calculated from persisted confirmed records.
+Check:
+• Today's wins.
+• Today's losses.
+• Total confirmed transaction changes.
+• Current recorded balance.
+• Correct date and timezone handling.
+• Consistency between dashboard and database.
+Pending and unverified outcomes must remain separately identifiable.
+6. DIAGNOSTICS
+Add focused logs for:
+• Detected outcome.
+• Previous recorded state.
+• New recorded state.
+• Balance before observation.
+• Newly observed balance.
+• Database transaction result.
+• Duplicate-event rejection.
+• Rejected stale updates.
+• Failed persistence operations.
+Do not silently catch and ignore errors.
+7. TESTS REQUIRED
+Test:
+1. A confirmed win remains recorded after subsequent state updates.
+2. A confirmed loss remains recorded after subsequent state updates.
+3. Balance increases are recorded accurately.
+4. Balance decreases are recorded accurately.
+5. Duplicate events are not counted twice.
+6. Unverified observations do not overwrite confirmed results.
+7. Today's records survive app restart.
+8. Dashboard and database totals remain consistent.
+9. Concurrent updates do not erase valid records.
+10. Missing or unreadable balance observations do not create false transactions.
+8. STRICT CHANGE CONTROL
+• Preserve the existing application architecture.
+• Preserve existing settings and stored records.
+• Do not change unrelated UI, overlays, OCR configuration or application lifecycle behaviour.
+• Do not introduce a new strategy or betting system.
+• Do not rewrite working components unnecessarily.
+• Modify only files demonstrated to be responsible for these specific defects.
+9. FINAL REPORT
+Provide:
+• Exact root cause of each confirmed issue.
+• Responsible files and functions.
+• Exact changes made.
+• Tests executed and their results.
+• Any remaining unverified issue.
+The goal is reliable result persistence and accurate balance accounting without disturbing the parts of the application that already work.
+10. BASE-STake VALUE INTEGRITY AND RESET VERIFICATION
+Inspect the base-stake configuration and all state transitions that read, store, display or modify its value.
+Investigate why the displayed amount can remain different from the configured base value after a session state changes.
+Verify:
+1. The configured base value is persisted correctly.
+2. The stored base value is not accidentally overwritten by a temporary calculated value.
+3. The UI displays the actual persisted configuration.
+4. Session restoration does not replace the configured value with stale data.
+5. Database and ViewModel state remain consistent.
+6. Failed or incomplete observations cannot silently modify the stored base value.
+7. Repeated callbacks cannot produce conflicting state.
+8. Configuration changes are distinguishable from temporary display values.
+Explicit verification test:
+• Read the configured base value.
+• Read the currently persisted value.
+• Read the displayed value.
+• Compare all three.
+• Report any mismatch with the responsible file, function and state transition.
+• Verify that the configured value remains intact after app restart and ordinary session-state changes.
+Do not implement automatic stake changes, loss recovery or betting progression. Limit changes to configuration integrity, accurate state reporting and diagnostics.
+Do not mark this test as passed unless the actual persisted values have been checked.

@@ -336,4 +336,129 @@ class KeyboardDismissAndOverlayFreshTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse("Explicit user hide must hide overlay", manager.isVisible)
     }
+
+    @Test
+    fun ensureImeDismissed_and_closeKeyboardSettle_sendAtMostOneBackWhileImeAnimatingOpen() = runBlocking {
+        val platform = object : DriverPlatform by FakeKeyboardPlatform(imeOpenAfterSetText = false, closeImeOnBack = false) {
+            var clockMs = 10_000L
+            var backs = 0
+            override fun hasImeWindow(): Boolean = true
+            override fun performGlobalBack(): Boolean {
+                backs++
+                return true
+            }
+            override fun currentTimeMs(): Long {
+                clockMs += 25L
+                return clockMs
+            }
+        }
+        val driver = AutoTouchDriver(platform)
+
+        val dismissed = driver.ensureImeDismissed(timeoutMs = 200L)
+        assertFalse("IME remained open in fake platform so ensureImeDismissed should return false", dismissed)
+        assertEquals("ensureImeDismissed must send at most ONE Back while IME is animating closed", 1, platform.backs)
+
+        // Cascading closeKeyboardAndWaitLayoutSettleDetailed immediately afterwards must NOT send another Back.
+        val settleResult = driver.closeKeyboardAndWaitLayoutSettleDetailed(
+            settleIntervalMs = 10L,
+            timeoutMs = 120L
+        )
+        assertEquals(null, settleResult.scan)
+        assertEquals("Cascading settle must NOT burst a second Back within cooldown window", 1, platform.backs)
+    }
+
+    @Test
+    fun closeKeyboardAndWaitLayoutSettleDetailed_ignoresStaleScanImeWhenLiveImeClosed() = runBlocking {
+        val staleScanPlatform = object : DriverPlatform {
+            override val ownPackageName: String = "com.example"
+            var backCalls = 0
+            override fun scanScreen(): ScreenMap = ScreenMap(
+                timestampMs = 1_000L,
+                packageName = "com.betpawa.app",
+                gameName = "Aviator",
+                phase = GamePhase.BETTING_OPEN,
+                betButton = UiTarget(
+                    nodeId = "btn_bet",
+                    bounds = RectBounds(500, 1200, 900, 1360),
+                    text = "BET 10.00",
+                    isClickable = true,
+                    isEnabled = true,
+                    isVisible = true
+                ),
+                hasImeWindow = true // stale scan flag
+            )
+            override fun findNode(query: String, editableOnly: Boolean): UiTarget? = null
+            override fun findFocusedInput(): UiTarget? = null
+            override fun refreshNode(nodeId: String, expectedBounds: RectBounds?, preferredViewId: String?): UiTarget? = null
+            override fun hasImeWindow(): Boolean = false // live IME is already closed
+            override fun performNodeClick(nodeId: String): Boolean = true
+            override fun performSetText(nodeId: String, text: String): Boolean = true
+            override suspend fun dispatchTapGesture(x: Float, y: Float, durationMs: Long): Boolean = true
+            override fun performGlobalBack(): Boolean {
+                backCalls++
+                return true
+            }
+            override fun currentTimeMs(): Long = 1_000L
+        }
+        val driver = AutoTouchDriver(staleScanPlatform)
+        val result = driver.closeKeyboardAndWaitLayoutSettleDetailed(settleIntervalMs = 8L, timeoutMs = 150L)
+        assertTrue("Expected layout settle to succeed when live IME is closed", result.scan != null)
+        assertEquals("Must send 0 Back events when live IME is closed despite stale scan.hasImeWindow", 0, staleScanPlatform.backCalls)
+    }
+
+    @Test
+    fun repeatedKeyboardOpenDismissCycles_sendExactlyOneBackPerOpen_andKeepOverlayVisible() = runBlocking {
+        val platform = FakeKeyboardPlatform(imeOpenAfterSetText = false, closeImeOnBack = true)
+        val driver = AutoTouchDriver(platform)
+        val manager = FloatingHandsOverlayManager(
+            context = context,
+            repository = repository,
+            onBetHandTapped = {},
+            onBetHandDraggedTo = {},
+            onToggleHandAutoBet = {},
+            onToggleStartStop = {},
+            onStakeStep = {},
+            onOpenApp = {},
+            onExitApp = {}
+        )
+        manager.isKeyboardVisibleProvider = { platform.imeVisible }
+        manager.showByUser()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue("Overlay must start visible", manager.isVisible)
+
+        repeat(5) { cycle ->
+            platform.nowMs += 1_000L
+            platform.imeVisible = true
+            assertTrue("Cycle $cycle: IME should be visible before dismiss", driver.hasImeWindow())
+            val ok = driver.ensureImeDismissed(timeoutMs = 200L)
+            assertTrue("Cycle $cycle: IME should close cleanly", ok)
+            assertEquals("Cycle $cycle: expected exactly 1 Back per keyboard open", cycle + 1, platform.backCalls)
+            assertTrue("Cycle $cycle: overlay must remain visible after dismiss", manager.isVisible)
+        }
+    }
+
+    @Test
+    fun editOcrFieldViaKeyboard_routesBackThroughGuardedPerformGlobalBack() = runBlocking {
+        val platform = FakeKeyboardPlatform(imeOpenAfterSetText = false, closeImeOnBack = false)
+        platform.imeVisible = true
+        val driver = AutoTouchDriver(platform)
+
+        // Dispatch a guarded Back first so cooldown is armed.
+        val first = driver.performGlobalBack("test.initial")
+        assertEquals(com.example.service.ClickOutcome.CLICKED_NODE, first.outcome)
+        assertEquals(1, platform.backCalls)
+
+        // A second guarded Back within cooldown while IME is still animating closed must be refused.
+        val second = driver.performGlobalBack("AutoTouchDriver.editOcrFieldViaKeyboard")
+        assertEquals(com.example.service.ClickOutcome.REFUSED_DISABLED, second.outcome)
+        assertEquals("Guarded cooldown must prevent second Back during close animation", 1, platform.backCalls)
+
+        // Once IME is observed closed, reopening allows a new single Back.
+        platform.imeVisible = false
+        assertFalse(driver.hasImeWindow())
+        platform.imeVisible = true
+        val third = driver.performGlobalBack("AutoTouchDriver.editOcrFieldViaKeyboard")
+        assertEquals(com.example.service.ClickOutcome.CLICKED_NODE, third.outcome)
+        assertEquals(2, platform.backCalls)
+    }
 }

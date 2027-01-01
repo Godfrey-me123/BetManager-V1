@@ -239,12 +239,18 @@ data class StrategyConfig(
         val safeGrowthPct = balanceGrowthRecalcPercentage.takeIf { it.isFinite() && it > 0.0 } ?: 20.0
         val safeDropPct = balanceDropRecalcPercentage.takeIf { it.isFinite() && it > 0.0 } ?: 40.0
         val safeMinPermitted = minPermittedBaseStake.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+        val normalizedGameAco = gameAutoCashOutEnabled
+        val normalizedTimedAco = if (normalizedGameAco) false else timedAutoCashOutEnabled
         return copy(
+            resetAfterWin = true,
             lossProgressionEnabled = afterLoss != AfterLossMode.KEEP,
             lossProgressionMode = syncedMode,
             lossProgressionAddAmount = addAmount.coerceAtLeast(0.0),
             isMartingaleEnabled = afterLoss != AfterLossMode.KEEP,
             targetMultiplier = cashOutTarget.coerceAtLeast(1.01),
+            gameAutoCashOutEnabled = normalizedGameAco,
+            timedAutoCashOutEnabled = normalizedTimedAco,
+            isAutoCashOutEnabled = normalizedGameAco || normalizedTimedAco,
             timedAutoCashOutSeconds = safeTimedSeconds,
             startingBalance = safeStartingBal,
             baseStakePercentage = safeBaseStakePct,

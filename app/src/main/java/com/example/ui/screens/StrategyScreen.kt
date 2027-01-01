@@ -149,6 +149,12 @@ fun StrategyScreen(
     var preselectedSubtype by remember { mutableStateOf(MultiplierRuleSubtype.STANDARD_THRESHOLD) }
     var showCustomBuilder by remember { mutableStateOf(false) }
 
+    val hasValidUserStrategy = remember(customStrategies) {
+        customStrategies.any {
+            !it.isDefaultPatternDefinition() &&
+                StrategyRangeValidator.validate(it, emptyList()).isValid
+        }
+    }
     val orderedStrategies = remember(customStrategies, selectedGroupFilter) {
         val sorted = customStrategies.sortedWith(compareBy<CustomPatternStrategy> { it.sortOrder }.thenBy { it.id })
         if (selectedGroupFilter == null) sorted else sorted.filter { it.effectiveGroup() == selectedGroupFilter }
@@ -239,6 +245,7 @@ fun StrategyScreen(
                                 }
                                 CustomStrategyItemCard(
                                     strategy = strategy,
+                                    isPausedByUserStrategy = strategy.isDefaultPatternDefinition() && hasValidUserStrategy,
                                     occurrences = stratOccurrences,
                                     canMoveUp = idx > 0,
                                     canMoveDown = idx < orderedStrategies.lastIndex,
@@ -602,6 +609,7 @@ fun StrategyScreen(
 @Composable
 private fun CustomStrategyItemCard(
     strategy: CustomPatternStrategy,
+    isPausedByUserStrategy: Boolean = false,
     occurrences: List<PatternOccurrenceRecord>,
     canMoveUp: Boolean,
     canMoveDown: Boolean,
@@ -614,12 +622,13 @@ private fun CustomStrategyItemCard(
 ) {
     val statusText = when {
         !strategy.isEnabled -> "DISABLED"
+        isPausedByUserStrategy -> "PAUSED"
         strategy.currentlyReached -> "DETECTED"
         strategy.currentlyApproaching -> "APPROACHING"
         else -> "MONITORING"
     }
     val statusColor = when {
-        !strategy.isEnabled -> MaterialTheme.colorScheme.onSurfaceVariant
+        !strategy.isEnabled || isPausedByUserStrategy -> MaterialTheme.colorScheme.onSurfaceVariant
         strategy.currentlyReached -> ActionStartEmerald
         strategy.currentlyApproaching -> ActionCashOutAmber
         else -> PrimaryCobalt
@@ -650,23 +659,57 @@ private fun CustomStrategyItemCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = strategy.name,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = strategy.name,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (strategy.isDefaultPatternDefinition()) {
+                            Surface(
+                                color = (if (isPausedByUserStrategy || !strategy.isEnabled) MaterialTheme.colorScheme.onSurfaceVariant else ActionStartEmerald).copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    (if (isPausedByUserStrategy || !strategy.isEnabled) MaterialTheme.colorScheme.onSurfaceVariant else ActionStartEmerald).copy(alpha = 0.4f)
+                                )
+                            ) {
+                                Text(
+                                    text = if (isPausedByUserStrategy || !strategy.isEnabled) "DEFAULT · PAUSED" else "DEFAULT · ACTIVE",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isPausedByUserStrategy || !strategy.isEnabled) MaterialTheme.colorScheme.onSurfaceVariant else ActionStartEmerald,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = "${strategy.effectiveGroup().displayTitle} · Target: ${strategy.targetGameId.uppercase(Locale.US)}",
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = PrimaryCobalt
                     )
+                    val cardValidation = remember(strategy) {
+                        StrategyRangeValidator.validate(strategy, emptyList())
+                    }
                     Text(
                         text = strategy.summaryDescription(),
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (!cardValidation.isValid) {
+                        Text(
+                            text = "Invalid config: ${cardValidation.blockingErrors.firstOrNull().orEmpty()}",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ActionStopRed
+                        )
+                    }
                 }
                 Switch(
                     checked = strategy.isEnabled,

@@ -33,7 +33,8 @@ data class StakeProgressionResult(
     val consecutiveLosses: Int,
     val shouldStop: Boolean,
     val stopReason: String? = null,
-    val recoveryDeficit: Double = 0.0
+    val recoveryDeficit: Double = 0.0,
+    val wasApplied: Boolean = true
 )
 
 /**

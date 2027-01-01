@@ -1,0 +1,101 @@
+You are fixing SOURCE-OF-TRUTH duplication in BetManager (Android Kotlin). Goal: one authority per fact, no behavior change to successful bet/ACO/pattern/recovery flows. Minimal, surgical edits. Do not refactor unrelated code.
+
+PRODUCT RULES (LOCKED)
+• Win always resets stake to base (resetAfterWin is always true).
+• Loss progression is decided only by StrategyConfig.afterLoss + addAmount.
+• Authoritative live stake/loss streak/deficit is SharedPreferences AuthoritativeProgression (versioned).
+• Room StrategyConfig is authority for user settings: baseStake, afterLoss, addAmount, limits, showFloatingHand, keepScreenAwake, cash-out targets/modes, strategies-related config.
+• Hand auto-bet authority is SharedPreferences KEY_HAND_AUTO_BET only.
+• App intentional exit authority is SharedPreferences KEY_APP_EXITED only; engine isRunning is process-local.
+
+FILES YOU MAY EDIT
+• app/src/main/java/com/example/data/local/BetManagerRepository.kt
+• app/src/main/java/com/example/data/model/StrategyConfig.kt
+• app/src/main/java/com/example/data/model/GameSessionModels.kt (only comments + ensure snapshot is not treated as progression/stop authority in helpers if any)
+• app/src/main/java/com/example/data/engine/AutomationEngine.kt (only places that READ/WRITE duplicate SoT; do not rewrite bet/settlement pipelines)
+• app/src/main/java/com/example/service/ScreenEarnerAccessibilityService.kt (exit flag + keepScreenAwake/showFloatingHand reads only)
+• app/src/main/java/com/example/ui/BetManagerViewModel.kt (only if it writes keepScreenAwake/handAutoBet to the wrong store)
+• app/src/main/java/com/example/ui/screens/SimpleSettingsScreen.kt / SimpleHomeScreen.kt only if a toggle currently writes prefs instead of config for keepScreenAwake, or writes a second store for the same toggle
+
+DO NOT EDIT
+• BetSequence.kt, AutoCashOutEnforcer.kt, AutoTouchDriver.kt, FloatingHandsOverlayManager.kt (except if a single read must switch to repository config for keep awake — prefer fix at service/engine)
+• PatternDetectionEngine, StrategyEvaluator, ScanScheduler, OCR, Compose navigation structure, Room schema migrations unless absolutely required (prefer no migration: keep columns, stop using legacy fields for decisions)
+
+================================================================================
+WORK ITEM 1 — PROGRESSION: ONE WRITER
+Authority: BetManagerRepository.getAuthoritativeProgression / saveAuthoritativeProgression (prefs + version).
+
+In AutomationEngine:
+• All decisions for next stake, consecutive losses, recovery deficit MUST go through repository get/save AuthoritativeProgression (already mostly true).
+• When saving GameSessionSnapshot, set currentStake/consecutiveLosses/recoveryDeficit FROM the latest AuthoritativeProgression, never the reverse for decisions.
+• On restore/start: load progression from getAuthoritativeProgression(baseStake); do NOT prefer snapshot progression over authoritative when they disagree. Snapshot may still store the numbers as a mirror for debugging/UI.
+• Remove any path that updates snapshot stake/losses/deficit WITHOUT also updating AuthoritativeProgression first (or immediately after in the same critical section with progression lock).
+
+Do not change StakeCalculator formulas.
+
+================================================================================
+WORK ITEM 2 — STOP / EXIT: ONE PERSISTED FLAG
+Authority: repository.isAppExited() / setAppExited().
+
+• ScreenEarnerAccessibilityService.exited must always mirror repository.isAppExited() (set both together on full exit; clear both together on relaunch/start). Never gate long-running logic on service.exited alone if prefs say otherwise.
+• Engine sessionIntentionallyStopped is process-local only for the current stop; on stop(), set sessionIntentionallyStopped=true AND persist intentional stop consistently (setAppExited or dedicated intentional-stop if already used — do not invent a third prefs key; use existing KEY_APP_EXITED as the persisted “user stopped/exited” authority already in code).
+• GameSessionSnapshot.intentionallyStopped / sessionActive / wasAutomationRunning: write them as mirrors of engine+prefs for restore UI, but decision gates in engine for “may auto-resume / may reconnect / may run ACO monitor” must use: !repository.isAppExited() && engine running flags — not snapshot.intentionallyStopped as a second veto when prefs say not exited.
+• Tighten existing checks that currently require ALL of: sessionIntentionallyStopped, isAppExited(), AccessibilityService.exited. After fix, prefer isAppExited() + sessionIntentionallyStopped; service.exited must equal isAppExited().
+
+Do not remove recovery manager; only remove contradictory stop sources.
+
+================================================================================
+WORK ITEM 3 — HAND AUTO-BET: ONE STORE
+Authority: repository.setHandAutoBetEnabled / isHandAutoBetEnabled / handAutoBetFlow.
+
+• engine.setHandAutoBetEnabled must only call repository.setHandAutoBetEnabled and then mirror into EngineUiState.
+• Snapshot.handAutoBetEnabled is mirror only when saving session; on restore, apply repository.isHandAutoBetEnabled() into engine state, not snapshot value if they differ.
+• Overlay continues to display EngineUiState / OverlayInfo only.
+
+================================================================================
+WORK ITEM 4 — KEEP SCREEN AWAKE: ROOM ONLY
+Authority: StrategyConfig.keepScreenAwake in Room.
+
+• Remove use of KEY_KEEP_SCREEN_AWAKE prefs as authority: 
+◦ setKeepScreenAwakeEnabled / isKeepScreenAwakeEnabled / keepScreenAwakeFlow should read/write via config (updateConfig { copy(keepScreenAwake = ...) }) OR delete prefs API and point all callers at updateConfig/getConfig.
+• AccessibilityService / overlay applyKeepScreenAwake must use config.keepScreenAwake from the same flow already combined for OverlayInfo (d.config or engine-provided config), not a separate prefs flow.
+• If keepScreenAwakeFlow is kept temporarily, it must be derived from configFlow.map { it.keepScreenAwake }, not a second prefs write.
+
+No schema migration required.
+
+================================================================================
+WORK ITEM 5 — SHOW FLOATING HAND: ROOM + SESSION HIDE ONLY
+Authority: StrategyConfig.showFloatingHand.
+
+• Service must not treat lastConfigShowFloatingHand as a second long-term authority; it may cache for change detection only.
+• userHidden remains valid for explicit hide until user shows again; it must not overwrite Room.
+• exited/hideByUser on full exit may hide overlays; on relaunch, show preference comes from config.showFloatingHand.
+
+================================================================================
+WORK ITEM 6 — STRATEGYCONFIG PROGRESSION + CASH-OUT NORMALIZATION
+In StrategyConfig.normalized() (already partially present):
+• Force lossProgressionEnabled / isMartingaleEnabled derived from afterLoss only (already intended).
+• Force cash-out bools consistent with a single mode: if both game and timed true, prefer GAME_ACO; if neither, MANUAL.
+• resetAfterWin always true in normalized() and repository save/get (keep product rule).
+
+Grep and eliminate decision reads of isMartingaleEnabled / lossProgressionEnabled outside normalized/UI labels; decisions use afterLoss only.
+
+================================================================================
+WORK ITEM 7 — REPOSITORY SAVE PATHS
+• saveConfig / updateConfig: always normalized().copy(resetAfterWin = true).
+• saveGameSessionSnapshot: when building snapshot from engine, fill progression fields from getAuthoritativeProgression; fill handAutoBet from isHandAutoBetEnabled(); fill intentionallyStopped from isAppExited() || !running as appropriate mirror — never invent divergent values.
+• clear/wipe paths: clear authoritative progression and session snapshot together when full exit wipe is intended (existing wipe already removes progression keys — keep that).
+
+================================================================================
+CONSTRAINTS
+• No new dependencies, no large renames, no new Room entities.
+• Do not change BetSequence verification steps, ACO ensureConfiguredAndVerified algorithm, or pattern matching.
+• Do not “fix” overlay flicker here unless a SoT read is required.
+• Preserve public method names used by UI where possible; body may redirect to the single store.
+• After changes, these must still work: Start/Stop, place bet, loss double/add, win reset base, ACO ensure, session recovery launch, overlay toggles for auto-bet, settings base stake and afterLoss.
+
+DELIVERABLE
+1. Implement the work items above with minimal diffs.
+2. Short summary listing each fact → final SoT file/API.
+3. List every call site you redirected (old store → new store).
+4. Do not leave two writers for progression, exit, hand auto-bet, or keepScreenAwake.

@@ -1,0 +1,114 @@
+FULL APP INSPECTION AND CORRECTION PROMPT — BETMANAGER V1 (04)
+OBJECTIVE
+Inspect the entire supplied Android project ZIP before making changes. Identify and correct the failures affecting daily records, strategy configuration, pattern detection, state synchronization and general automation reliability.
+Do not assume the existing implementation is correct. Trace the actual code paths and verify every finding against the source.
+1. DAILY WIN/LOSS RECORDKEEPING
+Investigate why today's wins and losses are not recorded correctly.
+Inspect:
+• BetManagerDao.kt
+• BetManagerRepository.kt
+• AutomationEngine.kt
+• BetManagerViewModel.kt
+• Related Room entities and database migrations.
+Check:
+• Whether every completed event is saved.
+• Whether win, loss, pending and unverified outcomes are distinguished.
+• Whether records are accidentally excluded from today's totals.
+• Whether dates and timezone boundaries are handled correctly.
+• Whether database writes fail silently.
+• Whether UI observers receive updated database values.
+• Whether records are duplicated, overwritten or lost after app restart.
+Ensure reporting accurately reflects confirmed records. Never convert an unverified result into a confirmed win or loss.
+2. STRATEGY CONFIGURATION AND DEFAULTS
+Inspect the existing strategy configuration system and identify why patterns are not detected or respected.
+When no user-created strategies exist, configure these two default pattern definitions for non-wagering pattern recognition:
+Strategy 1
+• Purple
+Strategy 2
+• Purple
+• Blue
+• Blue
+• Blue
+Requirements:
+• Defaults must only be used when no valid user-created strategies are saved.
+• User-created strategies must take priority.
+• Do not overwrite or delete user-created strategies.
+• Do not create duplicate defaults every time the application starts.
+• Persist configuration consistently.
+• Ensure the UI displays the actual active configuration.
+• Validate sequence order and pattern length.
+• Handle incomplete or invalid configurations safely.
+3. PATTERN DETECTION RELIABILITY
+Inspect the complete pattern-detection pipeline.
+Verify:
+• Events are read in the correct chronological order.
+• Pattern comparisons use the correct sequence.
+• Detection does not skip valid events.
+• Duplicate events are not counted twice.
+• Detection state survives normal app lifecycle changes.
+• A new event does not incorrectly reuse an old detection result.
+• Invalid or incomplete data is clearly identified.
+• Pattern results are consistent between the database, engine and UI.
+Keep pattern recognition separate from automated wagering decisions.
+4. STATE SYNCHRONIZATION
+Trace the relationship between:
+• Room database.
+• Repository.
+• ViewModel.
+• Automation engine.
+• Accessibility service.
+• UI screens.
+Identify stale state, disconnected settings, incorrect observers, race conditions, coroutine failures and state resets.
+Every displayed status must correspond to actual persisted application state.
+5. ERROR HANDLING AND DIAGNOSTICS
+Do not silently swallow exceptions.
+Add useful diagnostics for:
+• Failed database writes.
+• Missing configuration.
+• Invalid pattern definitions.
+• Failed pattern recognition.
+• Unexpected service termination.
+• Application lifecycle interruptions.
+• Failed state synchronization.
+Logs should identify the responsible component and operation without exposing sensitive information.
+6. REQUIRED TESTS
+Add or update tests covering:
+1. Daily records across date boundaries.
+2. Confirmed versus unverified outcomes.
+3. Empty strategy configuration.
+4. Loading the two default pattern definitions.
+5. User-created strategies taking priority.
+6. Strategy configuration persistence after restart.
+7. Correct pattern ordering.
+8. Duplicate event handling.
+9. Database-to-UI synchronization.
+10. Recovery from interrupted application lifecycle operations.
+7. FILES TO INSPECT
+Start with these files and follow their actual dependencies:
+• AutomationEngine.kt
+• BetSequence.kt
+• StakeCalculator.kt
+• BetManagerDao.kt
+• BetManagerRepository.kt
+• BetManagerViewModel.kt
+• BetManagerRoot.kt
+• SimpleHomeScreen.kt
+• ScreenEarnerAccessibilityService.kt
+• Related Room entities, configuration models, database classes and tests.
+Do not assume these are the only responsible files.
+8. DELIVERY REQUIREMENTS
+Before changing anything:
+• Inspect the entire ZIP.
+• Identify the actual root causes.
+• List each affected file.
+• Explain how the failure occurs.
+• Identify disconnected or conflicting components.
+After permitted changes:
+• Provide a complete list of modified files.
+• Explain each change.
+• Run relevant unit tests and build checks.
+• Report failed tests honestly.
+• Verify that existing user settings and stored records are preserved.
+• Provide the corrected project ZIP.
+Do not rewrite unrelated components, remove existing functionality, conceal errors, or claim success without verification.
+IMPORTANT: Keep this task limited to accurate recordkeeping, configuration integrity, pattern recognition and general application reliability. Do not implement automatic wagering, stake doubling or gambling loss-recovery behaviour.

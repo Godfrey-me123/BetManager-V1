@@ -87,6 +87,7 @@ class ScanScheduler(
         recoveryIntervalMs: Long = 750L,
         missingGameProvider: (() -> Boolean)? = null,
         missingGameIntervalMs: Long = 2000L,
+        onHeartbeatError: ((Throwable) -> Unit)? = null,
         onHeartbeatScan: suspend (ScreenMap) -> Unit
     ) {
         stopHeartbeat()
@@ -107,13 +108,20 @@ class ScanScheduler(
                     else -> effectiveInterval
                 }
                 delay(waitMs)
-                val map = runScan(
-                    reason = ScanReason.HEARTBEAT_S4,
-                    preferredBetPanelBounds = preferredBetPanelBoundsProvider?.invoke(),
-                    preferredCashOutPanelBounds = preferredCashOutPanelBoundsProvider?.invoke(),
-                    skipOcr = false
-                )
-                onHeartbeatScan(map)
+                try {
+                    val map = runScan(
+                        reason = ScanReason.HEARTBEAT_S4,
+                        preferredBetPanelBounds = preferredBetPanelBoundsProvider?.invoke(),
+                        preferredCashOutPanelBounds = preferredCashOutPanelBoundsProvider?.invoke(),
+                        skipOcr = false
+                    )
+                    onHeartbeatScan(map)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    onHeartbeatError?.invoke(err)
+                    delay(250L)
+                }
             }
         }
     }

@@ -1,0 +1,80 @@
+CRITICAL: INVESTIGATE SILENT APPLICATION CLOSURE
+Inspect the entire supplied Android project and identify why the application unexpectedly closes without displaying a warning or error.
+OBSERVED BEHAVIOUR
+The application is running normally, then suddenly disappears. There is no visible warning, confirmation or error message. The user must reopen it.
+Determine whether this is:
+• An uncaught application exception.
+• Android process termination.
+• Memory pressure or resource exhaustion.
+• Activity destruction.
+• Accessibility service failure.
+• An unintended full-exit callback.
+• A coroutine or background-service failure.
+• A database or initialization failure.
+• A lifecycle or navigation defect.
+1. INVESTIGATE EXIT PATHS
+Inspect:
+• MainActivity.kt
+• BetManagerViewModel.kt
+• ScreenEarnerAccessibilityService.kt
+• ScreenEarnerOverlayService.kt
+• AutomationEngine.kt
+• AutoTouchDriver.kt
+Trace every caller of:
+• finishAffinity()
+• finishAndRemoveTask()
+• finish()
+• performFullExit()
+• finishFromExit()
+• ACTION_EXIT_APP
+Determine whether any normal application event accidentally invokes an intentional exit pathway.
+2. INVESTIGATE CRASHES
+Inspect:
+• Uncaught exceptions.
+• Main-thread exceptions.
+• Coroutine failures.
+• Database exceptions.
+• Null references.
+• Illegal state exceptions.
+• Out-of-memory conditions.
+• Service initialization failures.
+• Activity recreation.
+• Resource leaks.
+Do not assume that an exception caught by a local try/catch means the application is protected from crashes elsewhere.
+3. DIAGNOSTICS
+Implement reliable crash and lifecycle diagnostics.
+Capture:
+• Crash timestamp.
+• Exception type.
+• Full stack trace.
+• Last application lifecycle event.
+• Active screen.
+• Whether the application was intentionally exiting.
+• Whether the accessibility service was connected.
+• Whether the process was recreated.
+• Available memory information.
+• Relevant background-service state.
+Persist diagnostic information so it survives application process termination.
+Use Android-compatible crash reporting and log collection.
+Do not swallow exceptions or conceal failures.
+4. PROTECT EXISTING FUNCTIONALITY
+• Do not redesign the application.
+• Do not change working interfaces.
+• Do not modify unrelated features.
+• Do not automatically restart the application as a substitute for fixing crashes.
+• Do not disable services to hide the problem.
+• Preserve existing overlay and application lifecycle behaviour.
+5. TESTING
+Test repeated application launches, background/foreground transitions, screen changes, keyboard dismissal, service interruptions and database operations.
+Verify that normal navigation never triggers full application exit.
+Verify that actual crashes are distinguishable from Android process termination and intentional user exits.
+FINAL REPORT
+Provide:
+1. Exact root cause, if established.
+2. Responsible files and functions.
+3. Evidence supporting the diagnosis.
+4. Whether the application is crashing or being terminated.
+5. Changes made.
+6. Regression test results.
+7. Any unresolved risks.
+Do not declare the issue fixed without reproducible verification.
